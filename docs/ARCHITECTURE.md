@@ -1070,6 +1070,15 @@ Code: `monitor/mod.rs` (engine, `Supervisor`), `monitor/eventlog.rs` (wevtapi wr
   reported once; a console 4779 that accompanies an RDP takeover is folded into it. 4625 failed
   logons are read for LogonTypes 2, 3, 7, 8, 10, 11, 12 and 13; 1102 (log cleared) becomes a
   security alert; 4719 triggers an audit-policy re-check.
+* Identity checks are not sign-ins (`identity_check_program`, the `active` map): a 4624/4625
+  whose ProcessName is not one of Windows' logon hosts (winlogon, lsass, svchost, LogonUI,
+  consent, services) was made by a program verifying the user (browser password manager,
+  passkey, "Verify it's you"). Such logons are ignored, and failed ones are reported only as a
+  burst (`APP_FAILURE_BURST` = 10 within 10 min). A failed local logon (type 2/7/11) without an
+  account name is a Windows Hello face/fingerprint miss and is ignored. A type 2/11 logon of an
+  account that is signed in and was not locked since its reported logon is a re-verification and
+  is ignored. 4800 (locked), 4802 (screen saver) and a reported logoff end that state, with a
+  12-hour safety net.
 * OpenSSH (`ssh.rs`): only the `payload` field is parsed — `Accepted <method> for <user> from
   <ip> …`, `Failed …`, `Invalid user …`, MaxAuthTries lines (in `OpenSSH/Admin`, read by a second,
   independent subscription), disconnects and post-authentication connection ends; `user: …`

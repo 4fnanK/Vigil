@@ -14,7 +14,19 @@
 //!   takeover is folded into it: when it arrives after the RDP logon it is dropped, when it
 //!   arrives first it is held back for [`RDP_WINDOW_SECS`] (see [`LogonTracker::take_expired`])
 //!   and dropped if the RDP logon follows;
-//! * 4719 (system audit policy changed) makes the monitor re-check the logon audit policy.
+//! * 4719 (system audit policy changed) makes the monitor re-check the logon audit policy;
+//! * not every logon event is somebody signing in. Programs that verify the user's identity
+//!   (browser password managers, passkeys, "verify it's you" prompts) make Windows log
+//!   interactive / cached logons too, and Windows Hello logs a failed logon WITHOUT an account
+//!   name whenever the face or fingerprint is not recognised. Therefore:
+//!   - a logon performed by an ordinary program (ProcessName is not one of Windows' own logon
+//!     hosts) is an identity check, not a sign-in. Failed checks are reported only as a burst
+//!     ([`APP_FAILURE_BURST`] within [`APP_FAILURE_WINDOW_SECS`]: someone guessing passwords
+//!     through a program);
+//!   - a failed local logon (type 2/7/11) without an account name is not reported;
+//!   - a type 2/11 logon of an account that is already signed in and not locked since its
+//!     reported logon is an identity check, not a new sign-in. 4800 (workstation locked), 4802
+//!     (screen saver) and a reported logoff end that state, so the next unlock is reported.
 
 use std::collections::HashMap;
 
@@ -39,7 +51,7 @@ pub const SECURITY_QUERY: &str = concat!(
     " or Data[@Name='LogonType']='8' or Data[@Name='LogonType']='10' or Data[@Name='LogonType']='11'",
     " or Data[@Name='LogonType']='12' or Data[@Name='LogonType']='13']]</Select>",
     "<Select Path=\"Security\">*[System[Provider[@Name='Microsoft-Windows-Security-Auditing'] and (EventID=4647",
-    " or EventID=4719 or EventID=4778 or EventID=4779)]]</Select>",
+    " or EventID=4719 or EventID=4778 or EventID=4779 or EventID=4800 or EventID=4802)]]</Select>",
     "<Select Path=\"Security\">*[System[Provider[@Name='Microsoft-Windows-Eventlog'] and EventID=1102]]</Select>",
     "<Suppress Path=\"Security\">*[EventData[Data[@Name='TargetDomainName']='Window Manager'",
     " or Data[@Name='TargetDomainName']='Font Driver Host' or Data[@Name='VirtualAccount']='%%1842']]</Suppress>",
@@ -59,6 +71,17 @@ const TWIN_WINDOW_SECS: i64 = 5;
 const LOGOFF_TTL_SECS: i64 = 120;
 /// Upper bound of every tracking map.
 const MAX_TRACKED: usize = 256;
+/// How long after its reported logon an account counts as "signed in and unlocked" when no
+/// lock / logoff was seen (a safety net in case a lock event is missing).
+const ACTIVE_WINDOW_SECS: i64 = 12 * 3600;
+/// Failed identity checks by one program that are reported as a burst ...
+pub const APP_FAILURE_BURST: u32 = 10;
+/// ... within this window.
+pub const APP_FAILURE_WINDOW_SECS: i64 = 600;
+/// Processes through which Windows itself signs people in (console, Remote Desktop, Windows
+/// Hello, UAC credential prompts). A logon by any other program is an identity check.
+const WINDOWS_LOGON_HOSTS: [&str; 6] =
+    ["winlogon.exe", "lsass.exe", "svchost.exe", "logonui.exe", "consent.exe", "services.exe"];
 /// Window in which an RDP/unlock logon (4624), its session reconnect (4778) and the console
 /// disconnect (4779) of an RDP takeover describe ONE user action.
 pub const RDP_WINDOW_SECS: i64 = 10;
@@ -96,6 +119,21 @@ pub fn is_human_sid(sid: &str) -> bool {
 pub fn process_is_sshd(path: &str) -> bool {
     let name = path.trim().rsplit(['\\', '/']).next().unwrap_or("");
     name.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("sshd"))
+}
+
+/// The program (file name) behind a logon when it is NOT one of Windows' own logon hosts, i.e. an
+/// application verifying the user's credentials. `None` for Windows' hosts and for `-` / empty
+/// (network logons).
+pub fn identity_check_program(path: &str) -> Option<String> {
+    let path = path.trim();
+    if path.is_empty() || path == "-" {
+        return None;
+    }
+    let name = path.rsplit(['\\', '/']).next().unwrap_or(path).trim();
+    if name.is_empty() || WINDOWS_LOGON_HOSTS.iter().any(|h| name.eq_ignore_ascii_case(h)) {
+        return None;
+    }
+    Some(name.to_string())
 }
 
 /// Parse `0x5e5d7` (hex) or a plain decimal number.
@@ -268,6 +306,10 @@ pub struct LogonTracker {
     marks: HashMap<String, SessionMark>,
     /// Console disconnects waiting for a possible RDP takeover.
     held: Vec<HeldEvent>,
+    /// SID → time of the last reported logon while the account is signed in and not locked.
+    active: HashMap<String, i64>,
+    /// Program → (window start, failed identity checks in the window).
+    app_failures: HashMap<String, (i64, u32)>,
     /// Latest event time classified so far.
     latest: i64,
     seq: u64,
@@ -283,6 +325,8 @@ impl LogonTracker {
             logoffs: HashMap::new(),
             marks: HashMap::new(),
             held: Vec::new(),
+            active: HashMap::new(),
+            app_failures: HashMap::new(),
             latest: 0,
             seq: 0,
         }
@@ -379,6 +423,7 @@ impl LogonTracker {
             4719 => Outcome::AuditPolicyChanged,
             4778 => self.reconnect(ev, unix),
             4779 => self.disconnect(ev, unix),
+            4800 | 4802 => self.locked(ev),
             _ => Outcome::Ignore("unhandled event id"),
         };
         self.prune(unix);
@@ -403,6 +448,14 @@ impl LogonTracker {
         }
         if self.logoffs.len() > MAX_TRACKED {
             self.logoffs.clear();
+        }
+        self.active.retain(|_, t| now - *t <= ACTIVE_WINDOW_SECS);
+        if self.active.len() > MAX_TRACKED {
+            self.active.clear();
+        }
+        self.app_failures.retain(|_, (start, _)| now - *start <= APP_FAILURE_WINDOW_SECS);
+        if self.app_failures.len() > MAX_TRACKED {
+            self.app_failures.clear();
         }
     }
 
@@ -482,6 +535,9 @@ impl LogonTracker {
         if process_is_sshd(ev.field("ProcessName")) {
             return Outcome::Ignore("sshd logon (reported by the SSH monitor)");
         }
+        if identity_check_program(ev.field("ProcessName")).is_some() {
+            return Outcome::Ignore("identity check by a program (not a Windows sign-in)");
+        }
         let id = parse_num(ev.field("TargetLogonId")).unwrap_or(0);
         let linked = parse_num(ev.field("TargetLinkedLogonId")).unwrap_or(0);
         if linked != 0 && id != 0 {
@@ -509,6 +565,14 @@ impl LogonTracker {
             }
             return Outcome::Ignore("collapsed with a logon of the same account a moment ago");
         }
+        if matches!(lt, 2 | 11)
+            && self.active.get(&sid).is_some_and(|&at| (0..=ACTIVE_WINDOW_SECS).contains(&(unix - at)))
+        {
+            // The account is signed in and was not locked since: Windows Hello / a password
+            // prompt verified the user for a program ("verify it's you"), nobody signed in.
+            return Outcome::Ignore("identity check while the account is signed in and unlocked");
+        }
+        self.active.insert(sid.clone(), unix);
         self.recent.insert(sid, Recent { time: unix, logon_type: lt, ids: ids.clone() });
         if is_session_type(lt) {
             self.track(&ids, &user, &method);
@@ -545,11 +609,34 @@ impl LogonTracker {
         if name.eq_ignore_ascii_case("FakeUser") && domain.eq_ignore_ascii_case("FakeDomain") {
             return Outcome::Ignore("OpenSSH FakeUser probe");
         }
+        if meaningful(name).is_none() && matches!(lt, 2 | 7 | 11) {
+            // Windows Hello did not recognise a face / finger, or a background check: nobody
+            // typed a password for an account here.
+            return Outcome::Ignore("failed local logon without an account name (Windows Hello miss)");
+        }
         let status = parse_num(ev.field("Status")).and_then(|v| u32::try_from(v).ok()).unwrap_or(0);
         let sub = parse_num(ev.field("SubStatus")).and_then(|v| u32::try_from(v).ok()).unwrap_or(0);
+        let mut method = logon_type_label(lt).to_string();
+        let mut reason = failure_reason(status, sub);
+        if let Some(program) = identity_check_program(ev.field("ProcessName")) {
+            // A program checked a password (e.g. a browser's password manager). Only a burst is
+            // worth an alert: someone guessing passwords through a program.
+            let key = program.to_lowercase();
+            let entry = self.app_failures.entry(key).or_insert((unix, 0));
+            if unix - entry.0 > APP_FAILURE_WINDOW_SECS || unix < entry.0 {
+                *entry = (unix, 0);
+            }
+            entry.1 += 1;
+            if entry.1 != APP_FAILURE_BURST {
+                return Outcome::Ignore("failed identity check by a program (not a Windows sign-in)");
+            }
+            method = format!("Password check by {program}");
+            reason =
+                format!("{reason} ({APP_FAILURE_BURST} failed attempts in {} minutes)", APP_FAILURE_WINDOW_SECS / 60);
+        }
         let user = self.display_user(name, domain, &ev.computer);
-        let mut d = self.details(NotificationKind::FailedLogin, user, logon_type_label(lt).to_string(), unix);
-        d.reason = Some(failure_reason(status, sub));
+        let mut d = self.details(NotificationKind::FailedLogin, user, method, unix);
+        d.reason = Some(reason);
         d.source_ip = source_ip(ev.field("IpAddress"));
         d.source_host = self.source_host(ev.field("WorkstationName"), &ev.computer);
         Outcome::Event(d)
@@ -563,6 +650,7 @@ impl LogonTracker {
         let Some(t) = self.untrack(id) else {
             return Outcome::Ignore("logoff of a session that was not reported");
         };
+        self.active.remove(ev.field("TargetUserSid").trim());
         for g in &t.group {
             self.logoffs.insert(*g, unix);
         }
@@ -575,6 +663,7 @@ impl LogonTracker {
         if !is_human_sid(ev.field("TargetUserSid")) {
             return Outcome::Ignore("not a user account");
         }
+        self.active.remove(ev.field("TargetUserSid").trim());
         let id = parse_num(ev.field("TargetLogonId")).unwrap_or(0);
         if id != 0 && self.logoffs.contains_key(&id) {
             return Outcome::Ignore("logoff already reported");
@@ -594,6 +683,13 @@ impl LogonTracker {
         let mut d = self.details(NotificationKind::Logout, user, method, unix);
         d.reason = Some("User-initiated logoff".to_string());
         Outcome::Event(d)
+    }
+
+    /// 4800 (workstation locked) / 4802 (screen saver started): the next logon of this account
+    /// is an unlock worth reporting.
+    fn locked(&mut self, ev: &EventRecord) -> Outcome {
+        self.active.remove(ev.field("TargetUserSid").trim());
+        Outcome::Ignore("workstation locked (not reported)")
     }
 
     fn session_source(&self, ev: &EventRecord, d: &mut EventDetails) {
@@ -990,6 +1086,112 @@ mod tests {
         assert!(ignored(&classify(&mut t, &e)));
     }
 
+    fn failed(rec: u64, time: &str, user: &str, process: &str, lt: &str) -> String {
+        security_event(
+            4625,
+            rec,
+            time,
+            &[
+                ("TargetUserSid", "S-1-0-0"),
+                ("TargetUserName", user),
+                ("TargetDomainName", "DESKTOP-01"),
+                ("Status", "0xc000006d"),
+                ("SubStatus", "0xc000006a"),
+                ("LogonType", lt),
+                ("ProcessName", process),
+            ],
+        )
+    }
+
+    const CHROME: &str = r"C:\Program Files\Google\Chrome\Application\chrome.exe";
+    const SVCHOST: &str = r"C:\Windows\System32\svchost.exe";
+
+    #[test]
+    fn identity_check_programs() {
+        assert_eq!(identity_check_program(CHROME).as_deref(), Some("chrome.exe"));
+        assert_eq!(identity_check_program(r" C:\Apps\Tool.EXE ").as_deref(), Some("Tool.EXE"));
+        for host in [SVCHOST, r"C:\Windows\System32\lsass.exe", r"C:\Windows\System32\WINLOGON.EXE", "-", "", " "] {
+            assert_eq!(identity_check_program(host), None, "{host}");
+        }
+        assert_eq!(identity_check_program(r"C:\Windows\System32\consent.exe"), None, "UAC credential prompt");
+    }
+
+    /// A browser's password manager / passkey check logs an interactive logon: not a sign-in.
+    /// Its failed checks are silent unless they come as a burst (password guessing).
+    #[test]
+    fn identity_checks_by_programs_are_not_sign_ins() {
+        let mut t = LogonTracker::new("DESKTOP-01");
+        assert!(ignored(&classify(&mut t, &L4624 { process: CHROME, ..Default::default() }.xml())));
+        assert!(ignored(&classify(&mut t, &L4624 { process: CHROME, lt: 11, id: "0x9", ..Default::default() }.xml())));
+        for i in 0..APP_FAILURE_BURST - 1 {
+            assert!(ignored(&classify(&mut t, &failed(100 + u64::from(i), T0, "alex", CHROME, "2"))));
+        }
+        let d = event(classify(&mut t, &failed(200, T0, "alex", CHROME, "2")));
+        assert_eq!(d.kind, NotificationKind::FailedLogin);
+        assert_eq!(d.method, "Password check by chrome.exe");
+        assert_eq!(d.reason.as_deref(), Some("Wrong password (10 failed attempts in 10 minutes)"));
+        assert!(ignored(&classify(&mut t, &failed(201, T0, "alex", CHROME, "2"))), "one alert per burst");
+        // a new window starts counting again
+        assert!(ignored(&classify(&mut t, &failed(202, "2026-11-25T06:50:00Z", "alex", CHROME, "2"))));
+    }
+
+    /// Windows Hello logs a failed logon WITHOUT an account name for every face / finger it does
+    /// not recognise; a wrong password for an account is still reported.
+    #[test]
+    fn nameless_hello_misses_are_not_reported() {
+        let mut t = LogonTracker::new("DESKTOP-01");
+        for (rec, user, lt) in [(1, "-", "2"), (2, "", "2"), (3, "-", "11"), (4, "-", "7")] {
+            assert!(ignored(&classify(&mut t, &failed(rec, T0, user, SVCHOST, lt))), "{user:?} {lt}");
+        }
+        let d = event(classify(&mut t, &failed(5, T0, "alex", SVCHOST, "2")));
+        assert_eq!((d.user.as_str(), d.method.as_str()), ("alex", "Interactive"));
+        assert_eq!(d.reason.as_deref(), Some("Wrong password"));
+        // a nameless NETWORK failure (a probe from another machine) is still reported
+        let d = event(classify(&mut t, &failed(6, T0, "-", "-", "3")));
+        assert_eq!((d.user.as_str(), d.method.as_str()), ("(unknown)", "Network"));
+    }
+
+    /// One sign-in, then Windows Hello verifies the user for a program a minute later (a cached
+    /// logon by svchost): one alert. After a lock or a sign-out the next logon is reported again.
+    #[test]
+    fn identity_check_while_signed_in_is_not_a_second_login() {
+        let mut t = LogonTracker::new("DESKTOP-01");
+        let login = |t: &mut LogonTracker, id: &str, lt: u32, time: &str| {
+            classify(t, &L4624 { id, lt, time, ..Default::default() }.xml())
+        };
+        let d = event(login(&mut t, "0x10", 11, "2026-11-25T11:32:01Z"));
+        assert_eq!(d.method, "Cached credentials");
+        assert!(ignored(&login(&mut t, "0x11", 11, "2026-11-25T11:33:03Z")), "verification a minute later");
+        assert!(ignored(&login(&mut t, "0x12", 2, "2026-11-25T14:00:00Z")), "hours later, still unlocked");
+        // locked (4800) → the next unlock is a real one
+        let lock = security_event(
+            4800,
+            50,
+            "2026-11-25T15:00:00Z",
+            &[("TargetUserSid", ADMIN_SID), ("TargetUserName", "alex"), ("TargetLogonId", "0x10")],
+        );
+        assert!(ignored(&classify(&mut t, &lock)));
+        assert!(matches!(login(&mut t, "0x13", 11, "2026-11-25T15:10:00Z"), Outcome::Event(_)));
+        // the screen saver (4802) also ends it
+        let saver = security_event(4802, 51, "2026-11-25T15:20:00Z", &[("TargetUserSid", ADMIN_SID)]);
+        assert!(ignored(&classify(&mut t, &saver)));
+        assert!(matches!(login(&mut t, "0x14", 11, "2026-11-25T15:30:00Z"), Outcome::Event(_)));
+        // signing out (4647) ends it
+        let out = security_event(
+            4647,
+            52,
+            "2026-11-25T16:00:00Z",
+            &[("TargetUserSid", ADMIN_SID), ("TargetUserName", "alex"), ("TargetLogonId", "0x14")],
+        );
+        assert!(matches!(classify(&mut t, &out), Outcome::Event(_)));
+        assert!(matches!(login(&mut t, "0x15", 2, "2026-11-25T16:05:00Z"), Outcome::Event(_)));
+        // an unlock (type 7) is always reported; so is Remote Desktop
+        assert!(matches!(login(&mut t, "0x16", 7, "2026-11-25T16:10:00Z"), Outcome::Event(_)));
+        assert!(matches!(login(&mut t, "0x17", 10, "2026-11-25T16:20:00Z"), Outcome::Event(_)));
+        // the safety net: without any lock event the state ends after ACTIVE_WINDOW_SECS
+        assert!(matches!(login(&mut t, "0x18", 11, "2026-11-26T05:00:00Z"), Outcome::Event(_)));
+    }
+
     #[test]
     fn failed_logons() {
         let mut t = LogonTracker::new("DESKTOP-01");
@@ -1314,7 +1516,7 @@ mod tests {
             let comparisons = body.matches('=').count();
             assert!(comparisons < 20, "too many expressions ({comparisons}): {body}");
         }
-        for id in ["4624", "4625", "4634", "4647", "4719", "4778", "4779", "1102"] {
+        for id in ["4624", "4625", "4634", "4647", "4719", "4778", "4779", "4800", "4802", "1102"] {
             assert!(q.contains(&format!("EventID={id}")), "{id}");
         }
         // failed logons of service/batch/new-credential types are filtered server-side
