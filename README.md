@@ -620,6 +620,20 @@ An alert that was delivered more than a minute after its event gets a note such 
 | 🚪 SSH SESSION CLOSED | End of an SSH session |
 | ⚠️ FAILED LOGIN ALERTS SUPPRESSED | Sent when more than 10 failed-login alerts (Windows and SSH together) would be sent within 10 minutes. It replaces the extra alerts with one count. |
 
+**Not reported as logins.** Windows also logs a logon whenever something only *verifies* who you
+are. Vigil filters these out so that one sign-in gives one alert:
+
+- **Identity checks by programs.** For example, a browser's password manager, a passkey or a
+  "Verify it's you" prompt checking your Windows password, PIN or Windows Hello. A logon made by
+  an ordinary program instead of Windows' own sign-in processes is ignored. Ten or more failed
+  checks by one program within 10 minutes are still reported, as a possible password-guessing
+  attempt.
+- **Windows Hello misses.** Windows logs a failed logon *without an account name* whenever the
+  camera or fingerprint reader does not recognise someone.
+- **Re-verification while you are signed in.** A second logon of an account that is already
+  signed in and has not been locked since is ignored. Locking the PC, the screen saver and
+  signing out end this, so the next unlock is reported again.
+
 **Security alerts.** These are always kept in the chat.
 
 | Alert | When |

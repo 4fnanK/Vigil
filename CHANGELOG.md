@@ -5,6 +5,21 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.2] - 2026-11-30
+
+### Fixed
+
+- False **FAILED WINDOWS LOGIN** alerts with the user *(unknown)*: Windows Hello logs a failed
+  logon without an account name whenever it does not recognise a face or finger, for example when
+  a browser shows a "Verify it's you" prompt. These are no longer reported.
+- A single sign-in could be reported twice as **NEW WINDOWS LOGIN** (*Cached credentials*): the
+  second one was a program verifying the user (browser password manager, passkey, Windows Hello).
+  Logons made by ordinary programs, and repeated logons of an account that is signed in and not
+  locked, are no longer reported as sign-ins. Locking the PC (event 4800), the screen saver (4802)
+  and signing out reset this, so the next unlock is still reported.
+- Failed password checks by a program are reported only as a burst (10 within 10 minutes), as a
+  possible password-guessing attempt.
+
 ## [1.0.1] - 2026-11-27
 
 ### Changed
@@ -60,5 +75,6 @@ First public release (as Predator Remote Controller).
 - **Build and release tooling.** `scripts/build.ps1`, `scripts/test.ps1` and `scripts/measure.ps1`,
   CI on GitHub Actions, and tag-triggered releases with SHA-256 checksums.
 
+[1.0.2]: https://github.com/4fnanK/Vigil/releases/tag/v1.0.2
 [1.0.1]: https://github.com/4fnanK/Vigil/releases/tag/v1.0.1
 [1.0.0]: https://github.com/4fnanK/Vigil/releases/tag/v1.0.0
