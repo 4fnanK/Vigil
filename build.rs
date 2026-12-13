@@ -161,10 +161,12 @@ const SERVICE_BIN: &str = "predator-service";
 ///   queries (status screens, lock/logout, session-change events), not used at startup.
 /// * `shell32` — only the interactive setup's elevation prompt (`ShellExecuteExW` "runas"); the
 ///   service never calls it, so shell32 (and what it pulls in) is never mapped into the service.
+/// * `gdi32` (D3DKMT GPU statistics) — only the short-lived `perf-helper` child process of
+///   `/performance` calls it; the service never maps it (nor what it pulls in).
 ///
 /// All of them are System32 DLLs present on every supported Windows 10/11 installation. A DLL
 /// that is not imported at all only produces a linker warning (LNK4199), never an error.
-const DELAY_LOAD_DLLS: [&str; 11] = [
+const DELAY_LOAD_DLLS: [&str; 12] = [
     "winhttp.dll",
     "ole32.dll",
     "oleaut32.dll",
@@ -176,6 +178,7 @@ const DELAY_LOAD_DLLS: [&str; 11] = [
     "userenv.dll",
     "wtsapi32.dll",
     "shell32.dll",
+    "gdi32.dll",
 ];
 
 /// The loader resolves the service's static imports (secur32, crypt32, iphlpapi, wevtapi, bcrypt,
@@ -218,6 +221,7 @@ mod delay_load_tests {
             "version.dll",
             "userenv.dll",
             "shell32.dll",
+            "gdi32.dll",
         ] {
             assert!(args.contains(&format!("/DELAYLOAD:{dll}")), "{dll} must be delay-loaded");
         }

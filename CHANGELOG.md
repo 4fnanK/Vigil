@@ -5,6 +5,23 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.0] - 2026-12-13
+
+### Added
+
+- **`/performance`** (also `/perf`, the **📈 Performance** button and the top of `/status`):
+  - A live snapshot of CPU (total, user, kernel, available) and every GPU. Each GPU shows its
+    name, busiest engine, temperature and memory, numbered like Task Manager.
+  - Memory, temperatures (ACPI thermal zones and GPUs, in °C and °F) and every drive: used and
+    free space, model, SSD/HDD/RAID, active time and read/write speed.
+  - Network upload and download rates.
+  - Everything is detected live on any PC, with nothing hardcoded.
+- The snapshot is measured on demand by a short-lived helper process: about 1 second and about
+  2 MB, then it exits. The service never loads the graphics or counter libraries, and nothing
+  runs between calls.
+- New feature switch **Performance Information** (`performance_info`, on by default) and the
+  command-line command `performance`.
+
 ## [1.0.2] - 2026-11-30
 
 ### Fixed
@@ -75,6 +92,7 @@ First public release (as Predator Remote Controller).
 - **Build and release tooling.** `scripts/build.ps1`, `scripts/test.ps1` and `scripts/measure.ps1`,
   CI on GitHub Actions, and tag-triggered releases with SHA-256 checksums.
 
+[1.1.0]: https://github.com/4fnanK/Vigil/releases/tag/v1.1.0
 [1.0.2]: https://github.com/4fnanK/Vigil/releases/tag/v1.0.2
 [1.0.1]: https://github.com/4fnanK/Vigil/releases/tag/v1.0.1
 [1.0.0]: https://github.com/4fnanK/Vigil/releases/tag/v1.0.0

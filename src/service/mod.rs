@@ -41,6 +41,10 @@ pub fn main_entry() -> i32 {
         // Child process of the service (network info): no logging, no data directory.
         return crate::sys::network::ssid_helper_main();
     }
+    if inv.command == Command::PerfHelper {
+        // Child process of the service (/performance): no logging, no data directory.
+        return crate::sys::perf::perf_helper_main();
+    }
     if inv.verbose && !matches!(inv.command, Command::Console(_) | Command::RunService) {
         crate::logging::init_stderr_only(true);
     }
@@ -101,6 +105,8 @@ pub fn main_entry() -> i32 {
         Command::Console(opts) => console::run(&data, opts, inv.verbose),
         Command::RestartHelper => commands::restart_helper(&data),
         Command::SsidHelper => return crate::sys::network::ssid_helper_main(),
+        Command::PerfHelper => return crate::sys::perf::perf_helper_main(),
+        Command::Performance => commands::performance(),
         Command::ExtractTray(path) => setup::extract_tray(path),
     };
     match result {

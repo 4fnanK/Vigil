@@ -242,6 +242,9 @@ impl SystemActions for ObservedSystem {
     fn battery(&self) -> Result<BatteryInfo, String> {
         self.inner.battery()
     }
+    fn performance(&self) -> Result<crate::sys::perf::PerfReport, String> {
+        self.inner.performance()
+    }
     fn tailscale_status(&self) -> TailscaleStatus {
         let s = self.inner.tailscale_status();
         self.remember(&s);

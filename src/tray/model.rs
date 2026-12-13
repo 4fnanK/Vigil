@@ -1385,7 +1385,7 @@ mod tests {
         assert_eq!(MenuAction::from_id(ID_EXIT), Some(MenuAction::Exit));
         assert_eq!(MenuAction::from_id(ID_PAIR_USER), Some(MenuAction::PairUser));
         assert_eq!(MenuAction::from_id(ID_TELEGRAM_USERS), Some(MenuAction::TelegramUsers));
-        for bad in [0, 8, 99, 109, 150, 199, 209, 300, u32::MAX] {
+        for bad in [0, 8, 99, 110, 150, 199, 210, 300, u32::MAX] {
             assert_eq!(MenuAction::from_id(bad), None, "id {bad}");
         }
     }
@@ -1467,7 +1467,7 @@ mod tests {
             MenuEntry::Submenu { label, enabled, items } => {
                 assert_eq!(label, "Feature Settings");
                 assert!(*enabled);
-                assert_eq!(items.len(), 9);
+                assert_eq!(items.len(), Feature::ALL.len());
             }
             other => panic!("expected submenu, got {other:?}"),
         }
@@ -1673,7 +1673,7 @@ mod tests {
             assert!(text.contains(needle), "missing {needle:?} in:\n{text}");
         }
         assert!(!text.contains("Telegram users:"));
-        assert_eq!(text.matches('✓').count() + text.matches('✗').count(), 9);
+        assert_eq!(text.matches('✓').count() + text.matches('✗').count(), Feature::ALL.len());
         assert_eq!(text.matches("Tailscale:").count(), 1);
 
         let mut s = running();

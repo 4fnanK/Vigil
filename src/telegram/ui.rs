@@ -15,6 +15,7 @@ use crate::context::MonitorState;
 use crate::features::{Feature, FeatureSet};
 use crate::notify::format::{esc, fmt_short_datetime, fmt_time_relative};
 use crate::notify::{EventDetails, NotificationKind};
+use crate::sys::perf::{DiskStats, GpuKind, MediaKind, PerfReport};
 use crate::sys::{
     AcStatus, BatteryInfo, ConnectionType, InternetStatus, NetworkInfo, PowerAction, ServiceState, SessionInfo,
     SystemStatus, TailscaleOpResult, TailscaleStatus,
@@ -80,11 +81,21 @@ pub enum Nav {
     Features,
     Tailscale,
     Help,
+    Performance,
 }
 
 impl Nav {
-    pub const ALL: [Nav; 8] =
-        [Nav::Main, Nav::Status, Nav::Network, Nav::Battery, Nav::History, Nav::Features, Nav::Tailscale, Nav::Help];
+    pub const ALL: [Nav; 9] = [
+        Nav::Main,
+        Nav::Status,
+        Nav::Network,
+        Nav::Battery,
+        Nav::History,
+        Nav::Features,
+        Nav::Tailscale,
+        Nav::Help,
+        Nav::Performance,
+    ];
 
     /// Callback data (`nav:main`, ...).
     pub fn data(self) -> &'static str {
@@ -97,6 +108,7 @@ impl Nav {
             Nav::Features => "nav:feat",
             Nav::Tailscale => "nav:ts",
             Nav::Help => "nav:help",
+            Nav::Performance => "nav:perf",
         }
     }
 
@@ -320,7 +332,7 @@ pub struct MenuView {
 pub fn main_keyboard() -> InlineKeyboardMarkup {
     use CallbackAction as A;
     InlineKeyboardMarkup::new(vec![
-        vec![nav_btn("📊 System Status", Nav::Status)],
+        vec![nav_btn("📊 System Status", Nav::Status), nav_btn("📈 Performance", Nav::Performance)],
         vec![nav_btn("🌐 Network", Nav::Network), nav_btn("🔋 Battery", Nav::Battery)],
         vec![nav_btn("📜 Login History", Nav::History), nav_btn("⚙️ Features", Nav::Features)],
         vec![btn("⏻ Shutdown", A::Power(PowerAction::Shutdown)), btn("🔄 Restart", A::Power(PowerAction::Restart))],
@@ -365,6 +377,8 @@ pub struct StatusView {
     pub dry_run: bool,
     pub now_unix: i64,
     pub version: String,
+    /// Live performance block (`None` when Performance Information is switched off).
+    pub performance: Option<Result<PerfReport, String>>,
 }
 
 fn station_label(station: &str) -> String {
@@ -401,6 +415,15 @@ pub fn status_screen(v: &StatusView) -> Screen {
         s.push_str(dry_run_banner());
         s.push('\n');
     }
+    match &v.performance {
+        Some(Ok(p)) => {
+            s.push('\n');
+            s.push_str(&perf_block(p, MAX_STATUS_VOLUMES));
+            s.push_str("━━━━━━━━━━━━━━━━━━");
+        }
+        Some(Err(e)) => s.push_str(&format!("\n❌ Live performance unavailable: {}\n", esc(e, MAX_LONG))),
+        None => {}
+    }
     s.push_str(&format!("\n🖥 Computer: <code>{}</code>", esc(&st.computer, MAX_SHORT)));
     let os = if st.os_version.trim().is_empty() { "Windows (version unknown)" } else { st.os_version.as_str() };
     s.push_str(&format!("\n🪟 OS: {}", esc(os, MAX_MEDIUM)));
@@ -436,6 +459,245 @@ pub fn status_screen(v: &StatusView) -> Screen {
         }
     }
     (s, Some(refresh_back_keyboard(Nav::Status)))
+}
+
+// ───────────────────────────── performance ─────────────────────────────
+
+/// Most drives listed on the performance screen / in the status screen (the rest are counted).
+const MAX_PERF_VOLUMES: usize = 10;
+const MAX_STATUS_VOLUMES: usize = 6;
+
+/// `31.84 GB` — binary units, like Task Manager.
+pub fn fmt_bytes(b: u64) -> String {
+    const K: f64 = 1024.0;
+    let v = b as f64;
+    if v >= K * K * K * K {
+        format!("{:.2} TB", v / (K * K * K * K))
+    } else if v >= K * K * K {
+        format!("{:.2} GB", v / (K * K * K))
+    } else if v >= K * K {
+        format!("{:.1} MB", v / (K * K))
+    } else if v >= K {
+        format!("{:.0} KB", v / K)
+    } else {
+        format!("{b} B")
+    }
+}
+
+/// `731 B/s`, `7.77 KB/s`, `16.4 KB/s`, `120 MB/s` (three significant digits).
+pub fn fmt_rate(bps: f64) -> String {
+    let bps = if bps.is_finite() && bps > 0.0 { bps } else { 0.0 };
+    if bps < 1000.0 {
+        return format!("{bps:.0} B/s");
+    }
+    let mut v = bps / 1024.0;
+    let units = ["KB/s", "MB/s", "GB/s"];
+    for (i, unit) in units.iter().enumerate() {
+        if v < 1000.0 || i + 1 == units.len() {
+            return if v < 10.0 {
+                format!("{v:.2} {unit}")
+            } else if v < 100.0 {
+                format!("{v:.1} {unit}")
+            } else {
+                format!("{v:.0} {unit}")
+            };
+        }
+        v /= 1024.0;
+    }
+    format!("{v:.0} GB/s")
+}
+
+fn fmt_pct(v: f64) -> String {
+    format!("{:.1}%", if v.is_finite() { v.clamp(0.0, 100.0) } else { 0.0 })
+}
+
+/// `74.9 °C (166.8 °F)`.
+pub fn fmt_temp(c: f64) -> String {
+    format!("{c:.1} °C ({:.1} °F)", crate::sys::perf::celsius_to_fahrenheit(c))
+}
+
+fn media_label(d: &DiskStats) -> String {
+    let media = match d.media {
+        MediaKind::Ssd => "SSD",
+        MediaKind::Hdd => "HDD",
+        MediaKind::Unknown => "Disk",
+    };
+    if d.bus.trim().is_empty() { media.to_string() } else { format!("{media} ({})", esc(&d.bus, 32)) }
+}
+
+/// Branch glyphs of a tree item: (`├`/`└`, continuation for its children).
+fn branch(last: bool) -> (&'static str, &'static str) {
+    if last { ("└", "   ") } else { ("├", "│  ") }
+}
+
+/// The widget-style performance tree (CPU, GPU, Memory, Temperature, Storage, Network).
+pub fn perf_block(r: &PerfReport, max_volumes: usize) -> String {
+    let mut s = String::with_capacity(1600);
+    if let Some(c) = &r.cpu {
+        s.push_str(&format!(
+            "🧠 <b>CPU: {}</b>\n├ User: {}\n├ Kernel: {}\n└ Available: {}\n",
+            fmt_pct(c.total_pct),
+            fmt_pct(c.user_pct),
+            fmt_pct(c.kernel_pct),
+            fmt_pct(100.0 - c.total_pct)
+        ));
+    }
+    if !r.gpus.is_empty() {
+        let n = r.gpus.len() as f64;
+        let avg = r.gpus.iter().map(|g| g.utilization_pct).sum::<f64>() / n;
+        let max = r.gpus.iter().map(|g| g.utilization_pct).fold(0.0, f64::max);
+        s.push_str(&format!("🎮 <b>GPU</b>\n├ Average: {}\n├ Maximum: {}\n", fmt_pct(avg), fmt_pct(max)));
+        for (i, g) in r.gpus.iter().enumerate() {
+            let (b, cont) = branch(i + 1 == r.gpus.len());
+            let mut line = format!("{b} GPU {} · {}: {}", g.index, esc(&g.name, MAX_SHORT), fmt_pct(g.utilization_pct));
+            if let Some(e) = g.busiest_engine.as_deref().filter(|e| !e.is_empty()) {
+                line.push_str(&format!(" ({})", esc(e, 32)));
+            }
+            if let Some(t) = g.temperature_c {
+                line.push_str(&format!(" · {t:.0} °C"));
+            }
+            s.push_str(&line);
+            s.push('\n');
+            if g.kind == GpuKind::Discrete && g.dedicated_total > 0 {
+                s.push_str(&format!(
+                    "{cont}└ Dedicated memory: {} / {}\n",
+                    fmt_bytes(g.dedicated_used),
+                    fmt_bytes(g.dedicated_total)
+                ));
+            } else if g.shared_used > 0 {
+                s.push_str(&format!("{cont}└ Shared memory in use: {}\n", fmt_bytes(g.shared_used)));
+            }
+        }
+    }
+    if let Some(m) = &r.memory {
+        s.push_str(&format!(
+            "🧮 <b>Memory: {:.0}%</b>\n├ Total: {}\n├ Used: {}\n└ Available: {}\n",
+            m.used_pct(),
+            fmt_bytes(m.total),
+            fmt_bytes(m.used()),
+            fmt_bytes(m.available)
+        ));
+    }
+    let mut sensors: Vec<(String, f64)> = Vec::new();
+    for (i, z) in r.thermal_zones_c.iter().enumerate() {
+        let name =
+            if r.thermal_zones_c.len() == 1 { "Thermal zone".to_string() } else { format!("Thermal zone {}", i + 1) };
+        sensors.push((name, *z));
+    }
+    for g in &r.gpus {
+        if let Some(t) = g.temperature_c {
+            sensors.push((format!("GPU {}", g.index), t));
+        }
+    }
+    s.push_str("🌡 <b>Temperature</b>\n");
+    if sensors.is_empty() {
+        s.push_str("└ <i>No temperature sensor reported by this PC</i>\n");
+    } else {
+        let avg = sensors.iter().map(|(_, t)| t).sum::<f64>() / sensors.len() as f64;
+        let max = sensors.iter().map(|(_, t)| *t).fold(f64::MIN, f64::max);
+        s.push_str(&format!("├ Average: {}\n├ Maximum: {}\n", fmt_temp(avg), fmt_temp(max)));
+        let list: Vec<String> = sensors.iter().map(|(n, t)| format!("{n} {t:.0} °C")).collect();
+        s.push_str(&format!("└ Sensors: {}\n", list.join(" · ")));
+    }
+    if !r.volumes.is_empty() {
+        s.push_str("💽 <b>Storage</b>\n");
+        let shown = r.volumes.len().min(max_volumes);
+        let more = r.volumes.len() - shown;
+        // activity and speed are per physical disk: shown once, under its first volume
+        let mut disks_shown: Vec<u32> = Vec::new();
+        for (i, v) in r.volumes.iter().take(shown).enumerate() {
+            let (b, cont) = branch(i + 1 == shown && more == 0);
+            let label = if v.label.trim().is_empty() { String::new() } else { format!(" {}", esc(&v.label, 32)) };
+            s.push_str(&format!("{b} <b>{}:</b>{label} · {}\n", esc(&v.letter, 2), fmt_pct(v.used_pct())));
+            s.push_str(&format!("{cont}├ Used: {}\n", fmt_bytes(v.used())));
+            match &v.disk {
+                Some(d) => {
+                    s.push_str(&format!("{cont}├ Available: {}\n", fmt_bytes(v.free)));
+                    let model = if d.model.trim().is_empty() {
+                        String::new()
+                    } else {
+                        format!(" · {}", esc(&d.model, MAX_SHORT))
+                    };
+                    let first_on_disk = !disks_shown.contains(&d.number);
+                    disks_shown.push(d.number);
+                    match (d.active_pct, d.read_bps, d.write_bps) {
+                        (Some(a), Some(rd), Some(wr)) if first_on_disk => {
+                            s.push_str(&format!("{cont}├ {}{model}\n", media_label(d)));
+                            s.push_str(&format!(
+                                "{cont}└ Disk {} · Active {a:.0}% · Read {} · Write {}\n",
+                                d.number,
+                                fmt_rate(rd),
+                                fmt_rate(wr)
+                            ));
+                        }
+                        _ => s.push_str(&format!("{cont}└ {}{model}\n", media_label(d))),
+                    }
+                }
+                None => s.push_str(&format!("{cont}└ Available: {}\n", fmt_bytes(v.free))),
+            }
+        }
+        if more > 0 {
+            s.push_str(&format!("└ … and {more} more\n"));
+        }
+    }
+    if !r.network.is_empty() {
+        let sent: f64 = r.network.iter().map(|n| n.sent_bps).sum();
+        let recv: f64 = r.network.iter().map(|n| n.received_bps).sum();
+        if r.network.len() == 1 {
+            s.push_str(&format!("🌐 <b>Network</b> · {}\n", esc(&r.network[0].name, MAX_SHORT)));
+            s.push_str(&format!("├ Sent: {}\n└ Received: {}\n", fmt_rate(sent), fmt_rate(recv)));
+        } else {
+            s.push_str("🌐 <b>Network</b>\n");
+            s.push_str(&format!("├ Sent: {}\n├ Received: {}\n", fmt_rate(sent), fmt_rate(recv)));
+            for (i, n) in r.network.iter().enumerate() {
+                let (b, _) = branch(i + 1 == r.network.len());
+                s.push_str(&format!(
+                    "{b} {}: ↑ {} · ↓ {}\n",
+                    esc(&n.name, MAX_SHORT),
+                    fmt_rate(n.sent_bps),
+                    fmt_rate(n.received_bps)
+                ));
+            }
+        }
+    }
+    for note in &r.notes {
+        s.push_str(&format!("⚠️ <i>{}</i>\n", esc(note, MAX_MEDIUM)));
+    }
+    s
+}
+
+/// `/performance`: the live snapshot plus what measuring it cost.
+/// `service_private`: the service's own private memory (`None` outside the service, e.g. CLI).
+pub fn performance_screen(r: &Result<PerfReport, String>, computer: &str, service_private: Option<u64>) -> Screen {
+    let mut s = format!("📈 <b>LIVE PERFORMANCE</b> · <code>{}</code>\n━━━━━━━━━━━━━━━━━━\n", esc(computer, MAX_SHORT));
+    match r {
+        Ok(p) => {
+            s.push_str(&perf_block(p, MAX_PERF_VOLUMES));
+            let service = service_private.map(|b| format!(" · service {}", fmt_bytes(b))).unwrap_or_default();
+            s.push_str(&format!(
+                "\n⏱ <i>Measured over {:.1} s · sampler used {} (now closed){service}</i>",
+                p.sample_ms as f64 / 1000.0,
+                fmt_bytes(p.helper_peak_private),
+            ));
+        }
+        Err(e) => s.push_str(&format!("❌ Could not measure the performance: {}", esc(e, MAX_LONG))),
+    }
+    (s, Some(refresh_back_keyboard(Nav::Performance)))
+}
+
+/// Plain text of a screen (console / command line): tags removed, entities decoded.
+pub fn plain_text(html: &str) -> String {
+    let mut out = String::with_capacity(html.len());
+    let mut in_tag = false;
+    for c in html.chars() {
+        match c {
+            '<' => in_tag = true,
+            '>' if in_tag => in_tag = false,
+            _ if !in_tag => out.push(c),
+            _ => {}
+        }
+    }
+    out.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&amp;", "&")
 }
 
 // ───────────────────────────── network ─────────────────────────────
@@ -811,7 +1073,8 @@ pub fn help_screen_with(confirm_secs: u64, stale_secs: u64, clean_after: Option<
         "❓ <b>HELP — VIGIL REMOTE CONTROL</b>\n\
          \n<b>Information</b>\n\
          /menu — control panel with buttons\n\
-         /status — system status\n\
+         /status — system status with live performance\n\
+         /performance — live CPU, GPU, memory, temperature, disk and network\n\
          /network — network information\n\
          /battery — battery status\n\
          /history — last 10 login events\n\
@@ -1128,7 +1391,7 @@ mod tests {
             "nav:",
             "nav:xyz",
             "ft:",
-            "ft:9",
+            "ft:10",
             "ft:99",
             "ft:-1",
             "ft:01x",
@@ -1191,7 +1454,7 @@ mod tests {
         assert_eq!(
             rows,
             vec![
-                vec!["nav:status"],
+                vec!["nav:status", "nav:perf"],
                 vec!["nav:net", "nav:bat"],
                 vec!["nav:hist", "nav:feat"],
                 vec!["pw:shutdown", "pw:restart"],
@@ -1726,6 +1989,7 @@ mod tests {
             dry_run: true,
             now_unix: T,
             version: "1.0.0".into(),
+            performance: None,
         };
         let (s, kb) = status_screen(&v);
         for needle in [
@@ -1775,5 +2039,187 @@ mod tests {
             }
             assert!(sc.0.chars().count() < 4096);
         }
+    }
+
+    fn sample_perf() -> PerfReport {
+        use crate::sys::perf::{CpuStats, GpuStats, MemoryStats, NetStats, VolumeStats};
+        PerfReport {
+            sample_ms: 1040,
+            cpu: Some(CpuStats {
+                total_pct: 16.5,
+                user_pct: 9.6,
+                kernel_pct: 6.9,
+                logical_cpus: 8,
+                ..Default::default()
+            }),
+            memory: Some(MemoryStats {
+                total: 32 * 1024 * 1024 * 1024,
+                available: 18 * 1024 * 1024 * 1024,
+                ..Default::default()
+            }),
+            gpus: vec![
+                GpuStats {
+                    index: 0,
+                    name: "Example <iGPU>".into(),
+                    kind: GpuKind::Integrated,
+                    utilization_pct: 3.2,
+                    busiest_engine: Some("3D".into()),
+                    shared_used: 256 * 1024 * 1024,
+                    ..Default::default()
+                },
+                GpuStats {
+                    index: 1,
+                    name: "Example dGPU".into(),
+                    kind: GpuKind::Discrete,
+                    utilization_pct: 0.0,
+                    temperature_c: Some(49.0),
+                    dedicated_used: 512 * 1024 * 1024,
+                    dedicated_total: 6 * 1024 * 1024 * 1024,
+                    ..Default::default()
+                },
+            ],
+            thermal_zones_c: vec![75.0],
+            volumes: vec![
+                VolumeStats {
+                    letter: "C".into(),
+                    label: "System".into(),
+                    total: 1000,
+                    free: 138,
+                    disk: Some(DiskStats {
+                        number: 1,
+                        model: "Example SSD 1TB".into(),
+                        media: MediaKind::Ssd,
+                        bus: "RAID".into(),
+                        active_pct: Some(2.0),
+                        read_bps: Some(742.0 * 1024.0),
+                        write_bps: Some(447.0 * 1024.0),
+                    }),
+                },
+                VolumeStats { letter: "D".into(), total: 1000, free: 255, disk: None, ..Default::default() },
+            ],
+            network: vec![NetStats {
+                name: "Wi-Fi".into(),
+                kind: "Wi-Fi".into(),
+                sent_bps: 16.4 * 1024.0,
+                received_bps: 645.0,
+                link_bps: 0,
+            }],
+            helper_peak_private: 2 * 1024 * 1024 + 300 * 1024,
+            helper_peak_working_set: 9 * 1024 * 1024,
+            notes: vec![],
+        }
+    }
+
+    #[test]
+    fn performance_formatting_helpers() {
+        assert_eq!(fmt_bytes(34_182_582_272), "31.84 GB");
+        assert_eq!(fmt_bytes(512 * 1024 * 1024), "512.0 MB");
+        assert_eq!(fmt_bytes(1536), "2 KB");
+        assert_eq!(fmt_bytes(12), "12 B");
+        assert_eq!(fmt_rate(731.0), "731 B/s");
+        assert_eq!(fmt_rate(7.77 * 1024.0), "7.77 KB/s");
+        assert_eq!(fmt_rate(16.4 * 1024.0), "16.4 KB/s");
+        assert_eq!(fmt_rate(120.0 * 1024.0 * 1024.0), "120 MB/s");
+        assert_eq!(fmt_rate(-5.0), "0 B/s");
+        assert_eq!(fmt_rate(f64::NAN), "0 B/s");
+        assert_eq!(fmt_temp(75.0), "75.0 °C (167.0 °F)");
+        assert_eq!(plain_text("<b>A &amp; B</b> &lt;x&gt; &quot;q&quot;"), "A & B <x> \"q\"");
+    }
+
+    #[test]
+    fn performance_screen_layout() {
+        let (s, kb) = performance_screen(&Ok(sample_perf()), "MY-PC", Some(2_516_582));
+        assert!(s.starts_with("📈 <b>LIVE PERFORMANCE</b> · <code>MY-PC</code>\n"), "{s}");
+        for line in [
+            "🧠 <b>CPU: 16.5%</b>",
+            "├ User: 9.6%",
+            "├ Kernel: 6.9%",
+            "└ Available: 83.5%",
+            "🎮 <b>GPU</b>",
+            "├ Average: 1.6%",
+            "├ Maximum: 3.2%",
+            "├ GPU 0 · Example &lt;iGPU&gt;: 3.2% (3D)",
+            "│  └ Shared memory in use: 256.0 MB",
+            "└ GPU 1 · Example dGPU: 0.0% · 49 °C",
+            "   └ Dedicated memory: 512.0 MB / 6.00 GB",
+            "🧮 <b>Memory: 44%</b>",
+            "├ Total: 32.00 GB",
+            "├ Used: 14.00 GB",
+            "└ Available: 18.00 GB",
+            "🌡 <b>Temperature</b>",
+            "├ Average: 62.0 °C (143.6 °F)",
+            "├ Maximum: 75.0 °C (167.0 °F)",
+            "└ Sensors: Thermal zone 75 °C · GPU 1 49 °C",
+            "💽 <b>Storage</b>",
+            "├ <b>C:</b> System · 86.2%",
+            "│  ├ Used: 862 B",
+            "│  ├ Available: 138 B",
+            "│  ├ SSD (RAID) · Example SSD 1TB",
+            "│  └ Disk 1 · Active 2% · Read 742 KB/s · Write 447 KB/s",
+            "└ <b>D:</b> · 74.5%",
+            "   ├ Used: 745 B",
+            "   └ Available: 255 B",
+            "🌐 <b>Network</b> · Wi-Fi",
+            "├ Sent: 16.4 KB/s",
+            "└ Received: 645 B/s",
+            "⏱ <i>Measured over 1.0 s · sampler used 2.3 MB (now closed) · service 2.4 MB</i>",
+        ] {
+            assert!(s.lines().any(|l| l == line), "missing line {line:?} in\n{s}");
+        }
+        assert!(s.len() < 4096);
+        let kb = kb.unwrap();
+        let data: Vec<&str> = kb.inline_keyboard.iter().flatten().filter_map(|b| b.callback_data.as_deref()).collect();
+        assert_eq!(data, vec!["nav:perf", "nav:main"]);
+        let (e, _) = performance_screen(&Err("timeout <x>".into()), "MY-PC", None);
+        assert!(e.contains("❌ Could not measure the performance: timeout &lt;x&gt;"), "{e}");
+    }
+
+    #[test]
+    fn performance_degrades_per_section() {
+        // nothing measurable: only the temperature line explains itself
+        let s = perf_block(&PerfReport { notes: vec!["GPU: no adapters".into()], ..Default::default() }, 10);
+        assert_eq!(
+            s,
+            "🌡 <b>Temperature</b>\n└ <i>No temperature sensor reported by this PC</i>\n⚠️ <i>GPU: no adapters</i>\n"
+        );
+        // many drives: the list is capped and the rest counted
+        let mut r = sample_perf();
+        r.volumes = (0..12)
+            .map(|i| crate::sys::perf::VolumeStats {
+                letter: char::from(b'D' + i).to_string(),
+                total: 10,
+                free: 5,
+                ..Default::default()
+            })
+            .collect();
+        let s = perf_block(&r, 6);
+        assert!(s.contains("└ … and 6 more"), "{s}");
+        // several network adapters: totals plus one line each
+        r.network.push(crate::sys::perf::NetStats { name: "Ethernet".into(), sent_bps: 1024.0, ..Default::default() });
+        let s = perf_block(&r, 6);
+        assert!(s.contains("🌐 <b>Network</b>\n├ Sent: 17.4 KB/s\n├ Received: 645 B/s\n├ Wi-Fi: ↑ 16.4 KB/s · ↓ 645 B/s\n└ Ethernet: ↑ 1.00 KB/s · ↓ 0 B/s\n"), "{s}");
+    }
+
+    #[test]
+    fn status_shows_live_performance_first() {
+        let base = StatusView {
+            sys: SystemStatus { computer: "MY-PC".into(), ..Default::default() },
+            telegram: "online".into(),
+            security: MonitorState::Disabled,
+            ssh: MonitorState::Disabled,
+            audit_policy: None,
+            queued: 0,
+            delivered: 0,
+            dry_run: false,
+            now_unix: T,
+            version: "1.0.0".into(),
+            performance: Some(Ok(sample_perf())),
+        };
+        let (s, _) = status_screen(&base);
+        let cpu = s.find("🧠 <b>CPU: 16.5%</b>").expect("performance block");
+        let computer = s.find("🖥 Computer:").unwrap();
+        assert!(cpu < computer, "live performance comes first:\n{s}");
+        let (off, _) = status_screen(&StatusView { performance: None, ..base });
+        assert!(!off.contains("CPU:"), "feature off: no block");
     }
 }

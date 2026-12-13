@@ -100,10 +100,15 @@ pub(crate) enum Command {
         tailscale: bool,
     },
     Console(ConsoleOptions),
+    /// Print a live performance snapshot (the `/performance` screen as plain text).
+    Performance,
     RestartHelper,
     /// Internal (not in the usage text): resolve the Wi-Fi SSID in a short-lived child process
     /// and print one JSON line (keeps COM/WinRT out of the service process).
     SsidHelper,
+    /// Internal (not in the usage text): take one performance snapshot in a short-lived child
+    /// process and print one JSON line (keeps gdi32/win32u out of the service process).
+    PerfHelper,
     /// Internal diagnostic (not in the usage text): write the embedded tray program to a new
     /// file and verify it (used by scripts/build.ps1).
     ExtractTray(PathBuf),
@@ -311,6 +316,8 @@ pub(crate) fn parse(argv: &[String]) -> Result<Invocation, String> {
         "console" => Command::Console(ConsoleOptions { token_file, stdin_commands }),
         "restart-helper" => Command::RestartHelper,
         "ssid-helper" => Command::SsidHelper,
+        "perf-helper" => Command::PerfHelper,
+        "performance" | "perf" => Command::Performance,
         "extract-tray" => match positionals.as_slice() {
             [path] => Command::ExtractTray(PathBuf::from(path)),
             _ => return Err("usage: extract-tray PATH".into()),
@@ -370,6 +377,8 @@ SETTINGS (Administrator)
 
 DIAGNOSTICS
   selftest [--tailscale]      Read-only health report (--tailscale also queries Tailscale)
+  performance                 Live CPU, GPU, memory, temperature, disk and network snapshot
+                              (the same as /performance in Telegram; measured over 1 second)
   console [--token-file F] [--stdin-commands] [--dry-run]
                               Run the service in the foreground (Ctrl+C or end of input stops).
                               Console mode ALWAYS simulates power/lock/logout/Tailscale up+down.
@@ -421,6 +430,10 @@ mod tests {
         );
         assert_eq!(cmd(&["restart-helper", "--data-dir", "C:\\x"]), Command::RestartHelper);
         assert_eq!(cmd(&["ssid-helper"]), Command::SsidHelper);
+        assert_eq!(cmd(&["perf-helper"]), Command::PerfHelper);
+        assert!(!usage().contains("perf-helper"), "internal command stays out of the usage text");
+        assert_eq!(cmd(&["performance"]), Command::Performance);
+        assert_eq!(cmd(&["perf"]), Command::Performance);
         assert!(p(&["ssid-helper", "extra"]).is_err());
         assert!(!usage().contains("ssid-helper"), "internal command stays out of the usage text");
         assert!(!usage().contains("extract-tray"), "internal command stays out of the usage text");
