@@ -9,6 +9,7 @@
 
 pub mod battery;
 pub mod network;
+pub mod perf;
 pub mod power;
 pub mod privilege;
 pub mod process;
@@ -242,6 +243,11 @@ pub trait SystemActions: Send + Sync {
     fn tailscale_up(&self) -> TailscaleOpResult;
     fn tailscale_down(&self) -> TailscaleOpResult;
     fn system_status(&self) -> SystemStatus;
+    /// Real-time performance snapshot (CPU, GPUs, memory, temperatures, storage, network),
+    /// measured on demand by the short-lived `perf-helper` child process (~1 s).
+    fn performance(&self) -> Result<perf::PerfReport, String> {
+        Err("performance information is not available here".into())
+    }
     /// True when power, lock, logout and Tailscale up/down are simulated.
     fn is_dry_run(&self) -> bool;
 }
@@ -318,6 +324,10 @@ impl SystemActions for RealSystem {
 
     fn battery(&self) -> Result<BatteryInfo, String> {
         battery::battery_info()
+    }
+
+    fn performance(&self) -> Result<perf::PerfReport, String> {
+        perf::performance()
     }
 
     fn tailscale_status(&self) -> TailscaleStatus {

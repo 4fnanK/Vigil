@@ -47,6 +47,9 @@ Licensed under the [MIT License](LICENSE).
   and disconnects, sign-outs, failed sign-ins, SSH logins, failed SSH logins, closed SSH
   sessions, and a clearing of the Security log. The alerts come from the Windows Security log
   (events 4624, 4625, 4634, 4647, 4778, 4779 and 1102) and the OpenSSH event logs.
+- **Live performance on demand:** `/performance` (and the top of `/status`) shows CPU, every GPU,
+  memory, temperatures, every drive and the network, measured over one second like Task Manager.
+  Nothing runs between calls.
 - **Remote control from Telegram:** system status, network, battery and login history. Lock and
   log off run at once. Shutdown, restart, sleep and hibernate wait for a one-time confirmation
   button.
@@ -57,7 +60,7 @@ Licensed under the [MIT License](LICENSE).
 - **Works offline:** while the PC has no internet, alerts are kept on disk and delivered later
   with their original time. Commands and button presses that arrive late are not carried out.
 - **Tidy chat:** menus and replies delete themselves. Login, logout and security alerts stay.
-- **Nine feature switches,** which you can change from Telegram, the tray icon or the command line.
+- **Ten feature switches,** which you can change from Telegram, the tray icon or the command line.
 - **Tray icon** for the signed-in user, with status, feature toggles and pairing.
 - **One file with guided setup:** double-click, confirm the UAC prompt, paste the bot token, pair
   your account. Run the file again for the management menu: update, change the token, manage
@@ -375,7 +378,8 @@ A few general rules:
 | Command | What it does | Confirmation | Needs feature |
 |---|---|---|---|
 | `/menu`, `/start` | Opens the control panel (main menu) | No | — |
-| `/status` | System status: computer, Windows version, uptime, service memory and CPU time, Telegram and monitor state, audit policy, queued and delivered alerts, signed-in sessions | No | — |
+| `/status` | The live performance block (see below), then the system status: computer, Windows version, uptime, service memory and CPU time, Telegram and monitor state, audit policy, queued and delivered alerts, signed-in sessions | No | — (the live block needs Performance Information) |
+| `/performance`, `/perf` | Live performance: CPU, GPUs, memory, temperatures, drives, network (see [Performance screen](#performance-screen)) | No | Performance Information |
 | `/network` | Connection type, Wi-Fi name (SSID), IP address, internet state, VPN | No | Network Information |
 | `/battery` | Battery level, charging state, AC power, time left, battery saver | No | Battery Information |
 | `/history` | The last 10 login events (Windows and SSH) | No | — |
@@ -412,7 +416,7 @@ If a feature is switched off, its commands and buttons reply with, for example,
 🔐 Login monitor: 🟢 Active · SSH: 🟢 Active
 📬 Queued alerts: 0
 
-[📊 System Status]
+[📊 System Status]  [📈 Performance]
 [🌐 Network]        [🔋 Battery]
 [📜 Login History]  [⚙️ Features]
 [⏻ Shutdown]        [🔄 Restart]
@@ -425,6 +429,7 @@ If a feature is switched off, its commands and buttons reply with, for example,
 | Button | What it does | Confirmation |
 |---|---|---|
 | 📊 System Status | Opens the status screen (same as `/status`) | No |
+| 📈 Performance | Opens the live performance screen (same as `/performance`) | No |
 | 🌐 Network | Opens the network screen (same as `/network`) | No |
 | 🔋 Battery | Opens the battery screen (same as `/battery`). A PC without a battery shows `🔌 No battery detected — this PC runs on AC power.` | No |
 | 📜 Login History | Shows the last 10 login events, newest first | No |
@@ -441,6 +446,76 @@ If a feature is switched off, its commands and buttons reply with, for example,
 In dry-run mode, the header also shows
 `🧪 DRY-RUN mode — power, lock, logout and Tailscale up/down are simulated.` (see
 [Settings](#settings)).
+
+### Performance screen
+
+`/performance`, `/perf` and **📈 Performance** measure the PC for one second, the same way Task
+Manager does, and show the result. `/status` starts with the same block.
+
+```
+📈 LIVE PERFORMANCE · DESKTOP-01
+━━━━━━━━━━━━━━━━━━
+🧠 CPU: 16.5%
+├ User: 9.6%
+├ Kernel: 6.9%
+└ Available: 83.5%
+🎮 GPU
+├ Average: 1.6%
+├ Maximum: 3.2%
+├ GPU 0 · Intel(R) Iris(R) Xe Graphics: 3.2% (3D)
+│  └ Shared memory in use: 256.0 MB
+└ GPU 1 · NVIDIA GeForce RTX 4070 Laptop GPU: 0.0% · 49 °C
+   └ Dedicated memory: 512.0 MB / 8.00 GB
+🧮 Memory: 44%
+├ Total: 15.73 GB
+├ Used: 6.92 GB
+└ Available: 8.81 GB
+🌡 Temperature
+├ Average: 62.0 °C (143.6 °F)
+├ Maximum: 75.0 °C (167.0 °F)
+└ Sensors: Thermal zone 75 °C · GPU 1 49 °C
+💽 Storage
+├ C: System · 61.4%
+│  ├ Used: 291.20 GB
+│  ├ Available: 183.06 GB
+│  ├ SSD (NVMe) · Example SSD 1TB
+│  └ Disk 1 · Active 2% · Read 742 KB/s · Write 447 KB/s
+└ D: Data · 38.0%
+   ├ Used: 353.81 GB
+   ├ Available: 577.69 GB
+   ├ HDD · Example HDD 1TB
+   └ Disk 0 · Active 0% · Read 0 B/s · Write 0 B/s
+🌐 Network · Wi-Fi
+├ Sent: 12.3 KB/s
+└ Received: 48.6 KB/s
+
+⏱ Measured over 1.0 s · sampler used 2.0 MB (now closed) · service 2.4 MB
+
+[🔄 Refresh]  [⬅️ Back]
+```
+
+Everything is detected on the PC at the moment you ask, so the screen fits any computer: any
+number of GPUs from any vendor, every fixed or removable drive, the network adapters that are
+connected. A section that a PC cannot report is left out or says so.
+
+| Section | What it shows | Where it comes from |
+|---|---|---|
+| CPU | Total, user and kernel time, and what is left | Windows' CPU time counters, sampled twice, one second apart |
+| GPU | Average and maximum over all GPUs, then each GPU with Windows' name for it, its busiest engine (3D, Copy, Video Decode …), its temperature when the driver reports one, and its memory | The same graphics-kernel statistics Task Manager uses. GPU numbers match Task Manager. |
+| Memory | Total, used and available physical memory | Windows' memory status |
+| Temperature | Average and maximum over all sensors, then each sensor | The PC's ACPI thermal zones (Windows' *Thermal Zone Information* counters) and the GPU temperatures |
+| Storage | Each drive: used and free space, the disk model and SSD or HDD (with RAID/NVMe/USB); for each physical disk (shown once, under its first drive) the active time and read and write speed | Volume information and the disk performance counters behind Task Manager's disk graphs |
+| Network | Upload and download rate of each connected network adapter, and the total | The adapters' byte counters, sampled twice |
+
+**How light it is.** Nothing runs between calls, and nothing is kept. Each call starts a small
+helper process (the same program, with a fixed internal argument) that measures for one second,
+sends one line back and exits. The service itself only reads that line and never loads the
+graphics or performance-counter libraries. The footer shows the measured cost of the call: about
+2 MB in the helper, for about one second.
+
+**What it deliberately does not read.** It does not read the CPU package temperature, which
+needs a kernel driver. It does not read disk SMART or temperature data either: that is a
+pass-through command to the drive, and some RAID drivers can hang on it.
 
 ### Status, Network, Battery and Login History screens
 
@@ -467,7 +542,7 @@ without the Windows location permission. Wi-Fi BSSIDs and scan results are never
 
 ### Features screen
 
-The screen lists all nine features with 🟢 (on) or 🔴 (off), followed by one toggle button per
+The screen lists all ten features with 🟢 (on) or 🔴 (off), followed by one toggle button per
 feature, two per row, and **[⬅️ Back]**. A tap switches the feature at once and shows a short
 notice such as *SSH Monitoring disabled*. No confirmation is needed.
 
@@ -482,6 +557,7 @@ notice such as *SSH Monitoring disabled*. No confirmation is needed.
 | Network | Network Information (`network_info`) | On | `/network` is refused |
 | Battery | Battery Information (`battery_info`) | On | `/battery` is refused |
 | Tailscale | Tailscale Management (`tailscale_management`) | On | `/tailscale` and its buttons are refused |
+| Performance | Performance Information (`performance_info`) | On | `/performance` is refused and `/status` has no live block |
 
 `/features` keeps working even when every other feature is off.
 
@@ -798,7 +874,7 @@ the Telegram connection and a Tailscale line, such as
 | **Pair Telegram User…** | Creates a 10-minute pairing code for a *User* account and shows the code and link. A notification appears when the account has paired, or when the code expired or was invalidated. |
 | **Telegram Users…** | Lists the paired accounts. To remove one, use `/users` in Telegram or the management menu. |
 | **Disable/Enable Login Monitoring, SSH Monitoring, Notifications, Power Management, Tailscale** | Quick switches, each labelled with what a click does. A check mark shows that the feature is on. *Notifications* is the *Login Notifications* feature. |
-| **Feature Settings ▸** | All nine features, with check marks |
+| **Feature Settings ▸** | All ten features, with check marks |
 | **Start Service (admin)…** | Only shown while the service is not running. Starts it after a UAC prompt. |
 | **Restart Service** | Restarts the service. Greyed out unless it is running. |
 | **Exit Tray Application** | Closes the tray icon only. The service keeps running. |
@@ -829,6 +905,7 @@ an elevated PowerShell and say so when they do not have it. Run `help` for the f
 | `set-owner-sid (--user NAME \| --sid SID)` | *Administrator.* Sets the Windows account that may use the tray icon |
 | `features [list \| enable KEY \| disable KEY]` | Lists the feature switches, or changes one (*Administrator*). Keys are listed in [Features screen](#features-screen). |
 | `audit (status \| enable \| restore)` | *Administrator.* Shows the logon audit policy, turns on what login alerts need, or puts back the policy saved at installation |
+| `performance` | Prints the live performance snapshot, the same as `/performance` in Telegram. Needs no administrator rights. |
 | `selftest [--tailscale]` | A health report that changes nothing: configuration, permissions, event-log access and Telegram reachability. `--tailscale` also queries Tailscale. Run it elevated so it can check the protected data folder. |
 | `console [--token-file F] [--stdin-commands] [--dry-run]` | Runs the service in the foreground for testing. It **always** simulates power, lock, logout and Tailscale Up/Down. See [docs/BUILDING.md](docs/BUILDING.md#console-mode). |
 | `version` / `help` | Prints the version, or the usage text |
@@ -851,7 +928,7 @@ then `start`, or use **Restart Service** in the tray menu.
 
 | Key | Default | Meaning |
 |---|---|---|
-| `features` | see [Features screen](#features-screen) | On/off state of the nine features. Easier to change with `/features`, the tray icon or `features enable/disable`. |
+| `features` | see [Features screen](#features-screen) | On/off state of the ten features. Easier to change with `/features`, the tray icon or `features enable/disable`. |
 | `stale_command_secs` | `300` | Commands that change something and are older than this many seconds are ignored |
 | `confirm_timeout_secs` | `60` | How long a shutdown, restart, sleep or hibernate confirmation stays valid |
 | `lifecycle_notifications` | `true` | Send the VIGIL ONLINE, GOING OFFLINE and RESUMED notices |
@@ -881,7 +958,8 @@ A complete file looks like this:
     "network_info": true,
     "power_management": true,
     "ssh_monitoring": true,
-    "tailscale_management": true
+    "tailscale_management": true,
+    "performance_info": true
   },
   "dry_run": false,
   "stale_command_secs": 300,
@@ -944,6 +1022,10 @@ a Windows 11 x64 PC: 10 minutes at idle, both login monitors active, Telegram on
 The numbers on your PC depend on the hardware, the Windows build and the other software.
 `scripts\measure.ps1` measures the installed service and tray icon on your own PC: CPU, memory,
 threads and handles (see [docs/BUILDING.md](docs/BUILDING.md#measuring-the-footprint)).
+
+`/performance` costs nothing while it is not used. A call starts a helper process for about one
+second, which peaks at about 2 MB of private memory and then exits. The service's own memory does
+not grow.
 
 How it stays this small:
 

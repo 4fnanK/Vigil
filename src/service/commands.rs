@@ -160,6 +160,16 @@ fn read_token(input: &TokenInput) -> Result<Secret, String> {
     }
 }
 
+/// `performance`: one live snapshot, printed like the Telegram screen (plain text). Needs no
+/// data directory and no administrator rights.
+pub(crate) fn performance() -> Result<(), String> {
+    let r = crate::sys::perf::performance();
+    // no "service" figure here: this process is the command line, not the service
+    let (html, _) = crate::telegram::ui::performance_screen(&r, &crate::sys::sysinfo::computer_name(), None);
+    println!("{}", crate::telegram::ui::plain_text(&html));
+    r.map(|_| ())
+}
+
 /// Map a getMe failure to an actionable message (never containing the token).
 pub(crate) fn describe_token_error(e: &TgError) -> String {
     match e {

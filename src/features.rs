@@ -1,4 +1,4 @@
-//! The nine individually switchable features.
+//! The ten individually switchable features.
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -14,11 +14,12 @@ pub enum Feature {
     NetworkInfo,
     BatteryInfo,
     TailscaleManagement,
+    PerformanceInfo,
 }
 
 impl Feature {
     /// Display order (also the index used in Telegram callback data).
-    pub const ALL: [Feature; 9] = [
+    pub const ALL: [Feature; 10] = [
         Feature::LoginMonitoring,
         Feature::SshMonitoring,
         Feature::LoginNotifications,
@@ -28,6 +29,7 @@ impl Feature {
         Feature::NetworkInfo,
         Feature::BatteryInfo,
         Feature::TailscaleManagement,
+        Feature::PerformanceInfo,
     ];
 
     /// Stable machine key (settings file, IPC).
@@ -42,6 +44,7 @@ impl Feature {
             Feature::NetworkInfo => "network_info",
             Feature::BatteryInfo => "battery_info",
             Feature::TailscaleManagement => "tailscale_management",
+            Feature::PerformanceInfo => "performance_info",
         }
     }
 
@@ -57,6 +60,7 @@ impl Feature {
             Feature::NetworkInfo => "Network Information",
             Feature::BatteryInfo => "Battery Information",
             Feature::TailscaleManagement => "Tailscale Management",
+            Feature::PerformanceInfo => "Performance Information",
         }
     }
 
@@ -72,6 +76,7 @@ impl Feature {
             Feature::NetworkInfo => "Network",
             Feature::BatteryInfo => "Battery",
             Feature::TailscaleManagement => "Tailscale",
+            Feature::PerformanceInfo => "Performance",
         }
     }
 
@@ -98,12 +103,12 @@ impl Feature {
 /// take their default, so the format is forward/backward compatible.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FeatureSet {
-    enabled: [bool; 9],
+    enabled: [bool; 10],
 }
 
 impl Default for FeatureSet {
     fn default() -> Self {
-        let mut enabled = [true; 9];
+        let mut enabled = [true; 10];
         for f in Feature::ALL {
             enabled[f.index()] = f.default_enabled();
         }

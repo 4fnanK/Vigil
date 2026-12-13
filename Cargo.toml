@@ -1,6 +1,6 @@
 [package]
 name = "predator"
-version = "1.0.2"
+version = "1.1.0"
 edition = "2024"
 rust-version = "1.88"
 description = "Vigil - lightweight Windows remote control and login monitor via Telegram"
@@ -43,6 +43,7 @@ schannel = "0.1.30"
 [dependencies.windows-sys]
 version = "0.61"
 features = [
+    "Wdk_Graphics_Direct3D",
     "Win32_Foundation",
     "Win32_Globalization",
     "Win32_Graphics_Gdi",
@@ -65,8 +66,10 @@ features = [
     "Win32_System_IO",
     "Win32_System_JobObjects",
     "Win32_System_LibraryLoader",
+    "Win32_System_Ioctl",
     "Win32_System_Memory",
     "Win32_System_Pipes",
+    "Win32_System_Performance",
     "Win32_System_Power",
     "Win32_System_ProcessStatus",
     "Win32_System_Registry",

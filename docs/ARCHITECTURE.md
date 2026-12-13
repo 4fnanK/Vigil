@@ -66,8 +66,9 @@ transport (§16). `serde`/`serde_json` for JSON. Nothing else at runtime.
 `build.rs` delay-loads, for `predator-service` only, the DLLs that are needed on demand:
 `winhttp` (HTTPS proxy fallback only, §16), `ole32`, `oleaut32`, `combase`,
 `api-ms-win-core-winrt-l1-1-0`, `wlanapi` (SSID helper only), `powrprof` (power), `version`
-(Tailscale CLI version), `userenv` (processes in a user session), `wtsapi32` (session queries)
-and `shell32` (only the interactive setup's elevation prompt). DLLs on the idle path
+(Tailscale CLI version), `userenv` (processes in a user session), `wtsapi32` (session queries),
+`shell32` (only the interactive setup's elevation prompt) and `gdi32` (D3DKMT GPU statistics, only
+in the `perf-helper` child of `/performance`). DLLs on the idle path
 (`kernel32`, `advapi32`, `wevtapi`, `iphlpapi`, `ntdll`, and for the direct HTTPS transport
 `ws2_32`, `secur32` and `crypt32`) stay static imports; a unit test in `build.rs` pins both
 lists (§18).
@@ -114,7 +115,8 @@ usable token, for which the poller's idle wait ends once at the trim's due time.
 Child processes of the service (all created under `sys::process::SPAWN_LOCK`, never through a
 shell, fixed arguments): `tailscale.exe status --json --peers=false | up | down` (plain
 `status --json` only for a CLI without `--peers`), `predator-tray.exe --lock` in a user session,
-`predator-service.exe ssid-helper` (8 s timeout), the detached `predator-service.exe
+`predator-service.exe ssid-helper` (8 s timeout), `predator-service.exe perf-helper` (12 s
+timeout, 64 KB output cap; `/performance` and `/status`), the detached `predator-service.exe
 restart-helper --data-dir <root>`, and the Tailscale app `tailscale-ipn.exe` (no arguments),
 started by `/tailscale up` in the active user's session with `session::launch_in_session` (no job,
 no wait, user environment; it keeps running on its own, §13). The interactive setup is a separate
@@ -179,7 +181,7 @@ Program files: `<ProgramFilesDir>\Predator` (read from
 |---|---|
 | `config` | `Settings`, `SettingsStore` (atomic writes, change listeners, re-read when another process replaced the file), `AuthorizedUser`, `UserRole`, `MAX_AUTHORIZED_USERS` |
 | `pairing` | `PairingSlot`: the single active one-time pairing code and its brute-force limits |
-| `features` | the nine feature switches (`Feature`, `FeatureSet`) |
+| `features` | the ten feature switches (`Feature`, `FeatureSet`) |
 | `context` | `AppContext` shared by every service thread; `emit_event`, `emit_system`, `emit_security`, `emit_notice` |
 | `notify` | `EventDetails`, `Notification`, the persistent queue (`queue.rs`), the login history (`history.rs`), Telegram-HTML rendering (`format.rs`) |
 | `monitor` | event-log subscriptions and their supervisor (`mod.rs`, `eventlog.rs`), classification (`logon.rs`, `ssh.rs`, `xml.rs`), audit policy (`audit.rs`) |
@@ -229,8 +231,8 @@ Invariants that the rest of the code relies on:
   child processes of the service: the discovered `tailscale.exe` (fixed argument lists:
   `status --json --peers=false`, legacy `status --json`, bare `up`, bare `down`), the Tailscale
   app `tailscale-ipn.exe` next to it (no arguments, `session::launch_in_session` only), our own
-  `predator-tray.exe --lock`, our own `predator-service.exe ssid-helper` and our own
-  `predator-service.exe restart-helper`. Every spawn holds `sys::process::SPAWN_LOCK`; handles are
+  `predator-tray.exe --lock`, our own `predator-service.exe ssid-helper`, our own
+  `predator-service.exe perf-helper` and our own `predator-service.exe restart-helper`. Every spawn holds `sys::process::SPAWN_LOCK`; handles are
   only made inheritable while that lock is held. The only foreign processes ever terminated are
   `tailscale-ipn.exe` instances whose image lies in the Tailscale install folder and
   `tailscaled.exe` instances that outlive the stopped `Tailscale` service (§13); setup terminates
@@ -444,13 +446,14 @@ backlogged `cf:<nonce>` also takes and discards the matching pending confirmatio
 `cx:*` and `um:ls` work normally. Messages ignore the flag (their date drives the stale rule).
 
 ### Commands
-`/start`, `/menu` → main menu · `/help` · `/status` · `/network` · `/battery` · `/history` ·
+`/start`, `/menu` → main menu · `/help` · `/status` (live performance block first) ·
+`/performance` `/perf` (live performance, §11) · `/network` · `/battery` · `/history` ·
 `/features` · `/shutdown` `/restart` `/sleep` `/hibernate` (confirmation) · `/lock` `/logout`
 (immediate) · `/cancel` · `/clear` (delete every tracked short-lived message of this chat now,
 §12) · `/tailscale` (status + buttons) · `/tailscale status|up|down` · `/users` (paired accounts;
 admins can remove them) · `/pair CODE` (only meaningful for a new account, §6).
-The `setMyCommands` list (`Bot::command_list`) registers `menu status network battery history
-features tailscale lock logout shutdown restart sleep hibernate cancel clear users pair help`.
+The `setMyCommands` list (`Bot::command_list`) registers `menu status performance network battery
+history features tailscale lock logout shutdown restart sleep hibernate cancel clear users pair help`.
 Commands may have a `@botname` suffix (`/status@YourPcBot`) — it is stripped.
 Unknown command → `❓ Unknown command. Send /help for the list.` `/tailscale <other>` → usage
 text. Plain text → `ℹ️ I only understand commands. Open the control panel with /menu or see
@@ -517,7 +520,7 @@ Sleep/hibernate: the result says `💤 DESKTOP-01 is going to sleep now.` /
 ```
 Keyboard (callback data in parentheses):
 ```
-[📊 System Status (nav:status)]
+[📊 System Status (nav:status)] [📈 Performance (nav:perf)]
 [🌐 Network (nav:net)] [🔋 Battery (nav:bat)]
 [📜 Login History (nav:hist)] [⚙️ Features (nav:feat)]
 [⏻ Shutdown (pw:shutdown)] [🔄 Restart (pw:restart)]
@@ -535,7 +538,12 @@ stops (errors ignored). Disabled features: button presses and commands reply
 `🧪 <i>DRY-RUN mode — power, lock, logout and Tailscale up/down are simulated.</i>`
 
 ### Screens
-* **System status**: computer, OS version, uptime (boot), service uptime and version, service RAM
+* **Live performance** (`nav:perf`, gated by Performance Information): the `perf_block` tree —
+  CPU, GPUs, memory, temperatures, drives (activity once per physical disk), network — and a
+  footer with the sample length, the helper's peak memory and the service's own memory.
+  Refresh/Back.
+* **System status**: the same live block first (when Performance Information is on), then
+  computer, OS version, uptime (boot), service uptime and version, service RAM
   (private + working set, in MB with 1 decimal), service CPU time, Telegram status, monitors
   state, audit policy state, queued and delivered alerts, signed-in sessions (user ·
   Console/RDP · state · client address · 🔒 if locked; at most 10), dry-run banner if enabled.
@@ -651,11 +659,14 @@ HH:MM and HH:MM") when the window closes or with the next failure.
   `install [--start]`, `uninstall [--keep-audit-policy] [--purge-data]`, `start`, `stop`,
   `status`, `set-token [--file PATH | --stdin] [--no-verify]` (hidden prompt without options),
   `set-owner-sid (--user NAME | --sid S)`, `features [list | enable KEY | disable KEY]`,
-  `audit (status|enable|restore)`, `selftest [--tailscale]`,
+  `audit (status|enable|restore)`, `selftest [--tailscale]`, `performance` (the `/performance`
+  screen as plain text, no administrator rights needed),
   `console [--token-file F] [--stdin-commands] [--dry-run]`, `version`, `help`; common options
   `--data-dir DIR` and `--verbose`/`-v`. Internal (not in the usage text): `restart-helper`,
-  `ssid-helper`, `extract-tray PATH` (used by `scripts/build.ps1`) and `setup --invoking-sid SID`
-  (the elevated relaunch). `ssid-helper` is dispatched right after parsing, before any logging or
+  `ssid-helper`, `perf-helper`, `extract-tray PATH` (used by `scripts/build.ps1`) and
+  `setup --invoking-sid SID` (the elevated relaunch). `perf-helper` is dispatched like
+  `ssid-helper` and returns `sys::perf::perf_helper_main()` (one JSON `PerfReport` line).
+  `ssid-helper` is dispatched right after parsing, before any logging or
   data-directory setup, and returns `sys::network::ssid_helper_main()` (exit code 0, one JSON line
   `{"ssid":string|null,"note":string|null}` on stdout; extra arguments are rejected).
   `setup`, `install`, `uninstall`, `start` and `stop` refuse `--data-dir` (the service always
@@ -1041,7 +1052,7 @@ Disable|Enable SSH Monitoring      "Enable X" while off, greyed "Enable/Disable 
 Disable|Enable Notifications       state is unknown. Notifications = Login Notifications,
 Disable|Enable Power Management    Tailscale = Tailscale Management
 Disable|Enable Tailscale
-Feature Settings ▸             (all 9 features by name with check marks)
+Feature Settings ▸             (all 10 features by name with check marks)
 ───────────
 Start Service (admin)…         (only while stopped/paused/unknown; greyed when not installed;
                                 ShellExecute "runas" <exe dir>\predator-service.exe start)
@@ -1083,6 +1094,48 @@ Code: `monitor/mod.rs` (engine, `Supervisor`), `monitor/eventlog.rs` (wevtapi wr
   <ip> …`, `Failed …`, `Invalid user …`, MaxAuthTries lines (in `OpenSSH/Admin`, read by a second,
   independent subscription), disconnects and post-authentication connection ends; `user: …`
   wrappers and `[preauth]`/`[postauth]` suffixes of newer OpenSSH builds are handled.
+
+### Live performance (`/performance`, `sys/perf.rs`)
+
+* **On demand only.** `SystemActions::performance` runs `predator-service.exe perf-helper`
+  through `process::run_with_timeout_capped`: a hidden child in a kill-on-close job, with a
+  12 s timeout and a 64 KB output cap. The helper takes two snapshots one second apart, prints
+  one JSON line (`PerfReport`) and exits. The service only parses and re-validates that line
+  (`sanitize`) and keeps nothing.
+* **Isolation.** gdi32/win32u (D3DKMT) are delay-loaded (`build.rs`) and called only in the
+  helper, so they are never mapped into the service. The service's working set is trimmed after
+  the burst as usual.
+* **Sources:**
+  - CPU: `GetSystemTimes` (kernel time includes idle time).
+  - Memory: `GlobalMemoryStatusEx` and `GetPerformanceInfo`.
+  - GPUs:
+    - `D3DKMTEnumAdapters2`, skipping software and display-only adapters, sorted by LUID like
+      Task Manager.
+    - Names from `KMTQAITYPE_DRIVER_DESCRIPTION`.
+    - Engine running times from `D3DKMTQueryStatistics`; utilization is the busiest engine, and
+      engine names come from `NODEMETADATA`.
+    - Memory from the segment statistics.
+    - Temperature from the physical-adapter statistics.
+  - Thermal zones: the PerfLib V2 consumer API (`PerfOpenQueryHandle` / `PerfAddCounters` /
+    `PerfQueryCounterData`) on Windows' *Thermal Zone Information* counter set.
+    - The counter IDs are resolved by English name.
+    - The set has a well-known GUID, with a lookup by name as a fallback.
+    - PDH was measured at +3.8 MB and about 1 s for the same read, PerfLib V2 at +0.04 MB and
+      14 ms.
+  - Storage:
+    - `GetDiskFreeSpaceExW` per fixed or removable volume.
+    - `IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS` to find the disk.
+    - `IOCTL_STORAGE_QUERY_PROPERTY` for the model, bus and seek penalty.
+    - `IOCTL_DISK_PERFORMANCE` sampled twice, for active time and read/write rates.
+    - Devices are opened with no access rights.
+  - Network: `GetIfTable2Ex` octet counters of hardware adapters that are up.
+* **Not read, on purpose:**
+  - Disk SMART/temperature pass-through: some RAID drivers hang on it, and a hard system freeze
+    was observed while it was being probed.
+  - The CPU package temperature: it needs a kernel driver.
+  - WMI.
+* **Measured cost:** about 1.1 s per call. The helper peaks at about 2 MB of private memory. The
+  service is unchanged at idle.
 
 ### Reading model
 * One **pull-mode** subscription per channel (`Security`, `OpenSSH/Operational`, `OpenSSH/Admin`),
@@ -1547,7 +1600,7 @@ remaining techniques remove smaller, steady costs.
 * **Resources**: `build.rs` writes `.res` files directly (RT_ICON/RT_GROUP_ICON, RT_VERSION,
   RT_MANIFEST — no rc.exe) and links them with `cargo:rustc-link-arg-bin=<bin>=<path.res>`. A
   missing icon only produces a warning (so `icongen` can bootstrap); a corrupt one is an error.
-* **Linker options for `predator-service`**: `/DELAYLOAD:<dll>` for the 11 DLLs in
+* **Linker options for `predator-service`**: `/DELAYLOAD:<dll>` for the 12 DLLs in
   `DELAY_LOAD_DLLS` (§1), `/IGNORE:4199` (a delay-loaded DLL without imports in a test harness is
   informational only), `/DEPENDENTLOADFLAG:0x800` (§9) and `delayimp.lib`.
 * **`embed-tray`** feature: see §9. `build.rs` re-runs when `PREDATOR_EMBED_TRAY` or the tray

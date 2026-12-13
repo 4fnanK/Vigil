@@ -127,6 +127,7 @@ fn classify(name: &str, args: &str) -> Command {
         "start" | "menu" => Command::Show(Nav::Main),
         "help" => Command::Show(Nav::Help),
         "status" => Command::Show(Nav::Status),
+        "performance" | "perf" => Command::Show(Nav::Performance),
         "network" => Command::Show(Nav::Network),
         "battery" => Command::Show(Nav::Battery),
         "history" => Command::Show(Nav::History),
@@ -348,7 +349,8 @@ impl Bot {
     pub fn command_list() -> Vec<(&'static str, &'static str)> {
         vec![
             ("menu", "Open the control panel"),
-            ("status", "System status"),
+            ("status", "System status with live performance"),
+            ("performance", "Live CPU, GPU, memory, temperature, disk and network"),
             ("network", "Network information"),
             ("battery", "Battery status"),
             ("history", "Recent logins"),
@@ -1007,6 +1009,13 @@ impl Bot {
             Nav::Tailscale => {
                 self.gate(Feature::TailscaleManagement).unwrap_or_else(|| ui::tailscale_screen(&sys.tailscale_status()))
             }
+            Nav::Performance => self.gate(Feature::PerformanceInfo).unwrap_or_else(|| {
+                ui::performance_screen(
+                    &sys.performance(),
+                    &ctx.computer_name,
+                    Some(crate::sys::sysinfo::process_memory().0),
+                )
+            }),
             Nav::Help => {
                 let s = ctx.settings.get();
                 ui::help_screen_with(s.confirm_timeout_secs, s.stale_command_secs, ctx.auto_clean_after())
@@ -1051,6 +1060,7 @@ impl Bot {
             dry_run: self.inner.sys.is_dry_run(),
             now_unix: now_unix(),
             version: crate::VERSION.to_string(),
+            performance: ctx.settings.feature(Feature::PerformanceInfo).then(|| self.inner.sys.performance()),
         })
     }
 
@@ -1611,6 +1621,25 @@ mod tests {
                 ssid: Some("HomeNet".into()),
                 ipv4: Some("192.168.1.5".into()),
                 internet: InternetStatus::Connected,
+                ..Default::default()
+            })
+        }
+        fn performance(&self) -> Result<crate::sys::perf::PerfReport, String> {
+            self.record("performance".into());
+            Ok(crate::sys::perf::PerfReport {
+                sample_ms: 1000,
+                cpu: Some(crate::sys::perf::CpuStats {
+                    total_pct: 12.5,
+                    user_pct: 8.0,
+                    kernel_pct: 4.5,
+                    ..Default::default()
+                }),
+                memory: Some(crate::sys::perf::MemoryStats {
+                    total: 16 << 30,
+                    available: 8 << 30,
+                    ..Default::default()
+                }),
+                thermal_zones_c: vec![55.0],
                 ..Default::default()
             })
         }
@@ -2179,6 +2208,7 @@ mod tests {
             (Nav::Features, "VIGIL FEATURES"),
             (Nav::Tailscale, "TAILSCALE"),
             (Nav::Help, "HELP"),
+            (Nav::Performance, "LIVE PERFORMANCE"),
         ];
         assert_eq!(expected.len(), Nav::ALL.len());
         for (nav, needle) in expected {
@@ -2511,6 +2541,7 @@ mod tests {
         let cases: Vec<(Feature, Vec<&str>, Vec<&str>)> = vec![
             (Feature::NetworkInfo, vec!["/network"], vec!["nav:net"]),
             (Feature::BatteryInfo, vec!["/battery"], vec!["nav:bat"]),
+            (Feature::PerformanceInfo, vec!["/performance", "/perf"], vec!["nav:perf"]),
             (
                 Feature::TailscaleManagement,
                 vec!["/tailscale", "/tailscale status", "/tailscale up", "/tailscale down"],
@@ -2542,6 +2573,48 @@ mod tests {
                 assert!(h.bot.pending_nonce().is_none());
             }
         }
+    }
+
+    /// `/performance`, `/perf` and the button measure once each and show the live snapshot;
+    /// `/status` starts with the same block, and only measures while the feature is on.
+    #[test]
+    fn performance_command_button_and_status() {
+        let h = harness();
+        h.cmd("/performance");
+        let text = h.tg.last_text();
+        assert!(text.starts_with("📈 <b>LIVE PERFORMANCE</b>"), "{text}");
+        for needle in [
+            "🧠 <b>CPU: 12.5%</b>",
+            "├ User: 8.0%",
+            "└ Available: 87.5%",
+            "🧮 <b>Memory: 50%</b>",
+            "55.0 °C (131.0 °F)",
+        ] {
+            assert!(text.contains(needle), "missing {needle:?} in {text}");
+        }
+        assert_eq!(h.sys.count("performance"), 1);
+        h.cmd("/perf");
+        assert_eq!(h.sys.count("performance"), 2);
+        h.press("nav:perf");
+        assert_eq!(h.sys.count("performance"), 3);
+        assert!(h.tg.last_text().contains("LIVE PERFORMANCE"));
+        // /status: live block first, then the service details
+        h.cmd("/status");
+        let text = h.tg.last_text();
+        assert_eq!(h.sys.count("performance"), 4);
+        let cpu = text.find("🧠 <b>CPU: 12.5%</b>").expect("live block in /status");
+        assert!(cpu < text.find("🖥 Computer:").unwrap(), "{text}");
+        // switched off: /status no longer measures, /performance is refused
+        h.disable(Feature::PerformanceInfo);
+        h.cmd("/status");
+        assert_eq!(h.sys.count("performance"), 4);
+        assert!(!h.tg.last_text().contains("CPU:"));
+        // the main menu offers the button
+        h.cmd("/menu");
+        let kb = h.tg.keyboards().pop().expect("menu keyboard");
+        assert!(kb.inline_keyboard[0].iter().any(|b| b.callback_data.as_deref() == Some("nav:perf")));
+        // the command is registered with Telegram
+        assert!(Bot::command_list().iter().any(|(c, _)| *c == "performance"));
     }
 
     #[test]
