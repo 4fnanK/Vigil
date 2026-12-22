@@ -1106,6 +1106,26 @@ fn lock_session(s: &SessionInfo, helper: &Path) -> Result<(), String> {
     lock_exit_result(&out)
 }
 
+/// Lock state of the computer with these sessions: only active sessions with a user count.
+/// Locked when every one of them is locked, unlocked when any of them is unlocked, `NoUser`
+/// without any, `Unknown` when Windows did not report the state.
+pub fn computer_lock_state(sessions: &[SessionInfo]) -> super::LockState {
+    use super::LockState;
+    let mut active = sessions.iter().filter(|s| is_active_user_session(s)).peekable();
+    if active.peek().is_none() {
+        return LockState::NoUser;
+    }
+    let (mut locked, mut unknown) = (false, false);
+    for s in active {
+        match s.locked {
+            Some(false) => return LockState::Unlocked,
+            Some(true) => locked = true,
+            None => unknown = true,
+        }
+    }
+    if locked && !unknown { LockState::Locked } else { LockState::Unknown }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

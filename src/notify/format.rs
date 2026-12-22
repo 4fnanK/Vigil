@@ -73,16 +73,17 @@ pub fn fmt_time_relative(unix: i64, reference: i64) -> String {
     if (a.year, a.month, a.day) == (b.year, b.month, b.day) { fmt_time(unix) } else { fmt_datetime(unix) }
 }
 
+/// Marker (empty for none) and Title Case title of an event alert.
 fn title_for(kind: NotificationKind) -> (&'static str, &'static str) {
     match kind {
-        NotificationKind::Login => ("🔐", "NEW WINDOWS LOGIN"),
-        NotificationKind::FailedLogin => ("⚠️", "FAILED WINDOWS LOGIN"),
-        NotificationKind::Logout => ("🚪", "WINDOWS LOGOUT"),
-        NotificationKind::SshLogin => ("🔐", "NEW SSH LOGIN"),
-        NotificationKind::SshFailed => ("⚠️", "FAILED SSH LOGIN"),
-        NotificationKind::SshLogout => ("🚪", "SSH SESSION CLOSED"),
-        NotificationKind::System => ("ℹ️", "SYSTEM EVENT"),
-        NotificationKind::Security => ("🚨", "SECURITY EVENT"),
+        NotificationKind::Login => ("🔒", "Windows Sign-in"),
+        NotificationKind::FailedLogin => ("⚠️", "Failed Windows Sign-in"),
+        NotificationKind::Logout => ("🚪", "Windows Sign-out"),
+        NotificationKind::SshLogin => ("🔒", "SSH Login"),
+        NotificationKind::SshFailed => ("⚠️", "Failed SSH Login"),
+        NotificationKind::SshLogout => ("🚪", "SSH Session Closed"),
+        NotificationKind::System => ("", "System Event"),
+        NotificationKind::Security => ("🚨", "Security Alert"),
     }
 }
 
@@ -104,73 +105,69 @@ fn non_empty(v: &Option<String>) -> Option<&str> {
 /// Render a login/logout/failed/SSH event as a Telegram-HTML message, e.g.
 ///
 /// ```text
-/// 🔐 NEW WINDOWS LOGIN
+/// 🔒 Windows Sign-in
 ///
-/// 🖥 Computer: DESKTOP-01
-/// 👤 User: alex
-/// 🔑 Login Method: Interactive
-/// 🕒 Time: 14:30:25 · 25 Nov 2026
-/// ✅ Status: Successful
+/// Computer: DESKTOP-01
+/// User: alex
+/// Method: Interactive
+/// Time: 14:30:25 · 25 Nov 2026
 /// ```
+///
+/// The title says whether it worked; a failed attempt also gets its `Reason:` line.
 pub fn render_event(d: &EventDetails) -> String {
     use NotificationKind as K;
     let (emoji, title) = title_for(d.kind);
     let mut out = String::with_capacity(512);
-    out.push_str(emoji);
-    out.push_str(" <b>");
+    if !emoji.is_empty() {
+        out.push_str(emoji);
+        out.push(' ');
+    }
+    out.push_str("<b>");
     out.push_str(title);
     out.push_str("</b>\n");
 
     let computer = if d.computer.trim().is_empty() { "unknown" } else { d.computer.as_str() };
-    push_line(&mut out, &format!("🖥 Computer: <code>{}</code>", esc(computer, MAX_COMPUTER)));
+    push_line(&mut out, &format!("Computer: <code>{}</code>", esc(computer, MAX_COMPUTER)));
     let user = if d.user.trim().is_empty() { "unknown" } else { d.user.as_str() };
-    push_line(&mut out, &format!("👤 User: <code>{}</code>", esc(user, MAX_USER)));
+    push_line(&mut out, &format!("User: <code>{}</code>", esc(user, MAX_USER)));
 
     let method = d.method.trim();
     if !method.is_empty() {
-        if d.kind.is_ssh() {
-            push_line(&mut out, &format!("🔑 Auth Method: {}", esc(ssh_auth_method(method), MAX_METHOD)));
-        } else {
-            push_line(&mut out, &format!("🔑 Login Method: {}", esc(method, MAX_METHOD)));
-        }
+        let method = if d.kind.is_ssh() { ssh_auth_method(method) } else { method };
+        push_line(&mut out, &format!("Method: {}", esc(method, MAX_METHOD)));
     }
     if let Some(ip) = non_empty(&d.source_ip) {
-        push_line(&mut out, &format!("🌍 Source IP: {}", esc(ip, MAX_ADDR)));
+        push_line(&mut out, &format!("Source IP: {}", esc(ip, MAX_ADDR)));
     }
     if let Some(host) = non_empty(&d.source_host) {
-        push_line(&mut out, &format!("💻 Client: {}", esc(host, MAX_ADDR)));
+        push_line(&mut out, &format!("Client: {}", esc(host, MAX_ADDR)));
     }
     if let Some(reason) = non_empty(&d.reason) {
         let label = match d.kind {
-            K::FailedLogin | K::SshFailed => "❗ Reason",
-            K::Logout | K::SshLogout => "📝 Type",
-            _ => "📝 Details",
+            K::FailedLogin | K::SshFailed => "Reason",
+            K::Logout | K::SshLogout => "Type",
+            _ => "Details",
         };
         push_line(&mut out, &format!("{label}: {}", esc(reason, MAX_REASON)));
     }
     for (k, v) in d.extra.iter().take(MAX_EXTRAS) {
         let key = k.trim();
         if key.eq_ignore_ascii_case("key") || key.to_ascii_lowercase().contains("fingerprint") {
-            push_line(&mut out, &format!("🗝 {}: <code>{}</code>", esc(key, MAX_EXTRA_KEY), esc(v, MAX_EXTRA_VALUE)));
+            push_line(&mut out, &format!("{}: <code>{}</code>", esc(key, MAX_EXTRA_KEY), esc(v, MAX_EXTRA_VALUE)));
         } else if key.is_empty() {
-            push_line(&mut out, &format!("🔹 {}", esc(v, MAX_EXTRA_VALUE)));
+            push_line(&mut out, &esc(v, MAX_EXTRA_VALUE));
         } else {
-            push_line(&mut out, &format!("🔹 {}: {}", esc(key, MAX_EXTRA_KEY), esc(v, MAX_EXTRA_VALUE)));
+            push_line(&mut out, &format!("{}: {}", esc(key, MAX_EXTRA_KEY), esc(v, MAX_EXTRA_VALUE)));
         }
     }
-    push_line(&mut out, &format!("🕒 Time: {}", fmt_event_time(d.event_unix)));
-    match d.kind {
-        K::Login | K::SshLogin => push_line(&mut out, "✅ Status: Successful"),
-        K::FailedLogin | K::SshFailed => push_line(&mut out, "❌ Status: Failed"),
-        K::Logout | K::SshLogout => {}
-        K::System | K::Security => {
-            push_line(&mut out, if d.success { "✅ Status: Successful" } else { "❌ Status: Failed" })
-        }
+    push_line(&mut out, &format!("Time: {}", fmt_event_time(d.event_unix)));
+    if matches!(d.kind, K::System | K::Security) && !d.success {
+        push_line(&mut out, "Status: Failed");
     }
     out
 }
 
-/// Render a system/lifecycle message: `<emoji> <b>TITLE</b>` + key/value lines + time.
+/// Render a system/lifecycle message: `<emoji> <b>Title</b>` + key/value lines + time.
 pub fn render_system(emoji: &str, title: &str, lines: &[(String, String)], event_unix: i64) -> String {
     let mut out = String::with_capacity(256);
     let emoji = esc(emoji, 8);
@@ -189,12 +186,12 @@ pub fn render_system(emoji: &str, title: &str, lines: &[(String, String)], event
             push_line(&mut out, &format!("{}: {}", esc(key, MAX_EXTRA_KEY), esc(v, MAX_SYSTEM_VALUE)));
         }
     }
-    push_line(&mut out, &format!("🕒 Time: {}", fmt_event_time(event_unix)));
+    push_line(&mut out, &format!("Time: {}", fmt_event_time(event_unix)));
     out
 }
 
 /// Footnote appended by the sender when a notification is delivered late (queued while offline),
-/// e.g. `\n\n📨 <i>Delivered late — queued while offline (sent 15:02:11)</i>`.
+/// e.g. `\n\n<i>Delivered late (queued while offline, sent 15:02:11)</i>`.
 /// The sent time includes the date when it is on a different day than the event.
 /// Returns `None` when the delay is under 60 seconds (or negative because of clock changes).
 pub fn late_delivery_note(event_unix: i64, sent_unix: i64) -> Option<String> {
@@ -202,10 +199,7 @@ pub fn late_delivery_note(event_unix: i64, sent_unix: i64) -> Option<String> {
     if delay < LATE_DELIVERY_THRESHOLD_SECS {
         return None;
     }
-    Some(format!(
-        "\n\n📨 <i>Delivered late — queued while offline (sent {})</i>",
-        fmt_time_relative(sent_unix, event_unix)
-    ))
+    Some(format!("\n\n<i>Delivered late (queued while offline, sent {})</i>", fmt_time_relative(sent_unix, event_unix)))
 }
 
 #[cfg(test)]
@@ -246,16 +240,46 @@ mod tests {
         d.source_host = Some("LAPTOP-X".into());
         let s = render_event(&d);
         let l = lines(&s);
-        assert_eq!(l[0], "🔐 <b>NEW WINDOWS LOGIN</b>");
+        assert_eq!(l[0], "🔒 <b>Windows Sign-in</b>");
         assert_eq!(l[1], "");
-        assert_eq!(l[2], "🖥 Computer: <code>DESKTOP-01</code>");
-        assert_eq!(l[3], "👤 User: <code>alex</code>");
-        assert_eq!(l[4], "🔑 Login Method: Interactive");
-        assert_eq!(l[5], "🌍 Source IP: 192.168.1.20");
-        assert_eq!(l[6], "💻 Client: LAPTOP-X");
-        assert!(l[7].starts_with("🕒 Time: ") && l[7].contains(" · ") && l[7].contains("2026"));
-        assert_eq!(l[8], "✅ Status: Successful");
-        assert_eq!(l.len(), 9);
+        assert_eq!(l[2], "Computer: <code>DESKTOP-01</code>");
+        assert_eq!(l[3], "User: <code>alex</code>");
+        assert_eq!(l[4], "Method: Interactive");
+        assert_eq!(l[5], "Source IP: 192.168.1.20");
+        assert_eq!(l[6], "Client: LAPTOP-X");
+        assert!(l[7].starts_with("Time: ") && l[7].contains(" · ") && l[7].contains("2026"));
+        assert_eq!(l.len(), 8, "no redundant status line: {s}");
+        assert!(!s.contains("Status:"));
+    }
+
+    /// Only the alert title carries a marker; labels and values have no decorative emoji.
+    #[test]
+    fn alerts_are_plain_apart_from_the_title_marker() {
+        let decorative = ["🖥", "👤", "🔑", "🌍", "💻", "🕒", "✅", "❌", "❗", "📝", "🗝", "🔹", "📨", "🔐", "ℹ️"];
+        for kind in [
+            NotificationKind::Login,
+            NotificationKind::FailedLogin,
+            NotificationKind::Logout,
+            NotificationKind::SshLogin,
+            NotificationKind::SshFailed,
+            NotificationKind::SshLogout,
+            NotificationKind::System,
+            NotificationKind::Security,
+        ] {
+            let mut d = ev(kind);
+            d.source_ip = Some("10.0.0.1".into());
+            d.source_host = Some("HOST".into());
+            d.reason = Some("why".into());
+            d.extra = vec![("Key".into(), "k".into()), ("Port".into(), "22".into()), ("".into(), "note".into())];
+            let s = render_event(&d);
+            for e in decorative {
+                assert!(!s.contains(e), "{kind:?} contains {e}: {s}");
+            }
+            let title = s.lines().next().unwrap();
+            assert!(title.chars().any(|c| c.is_ascii_lowercase()), "Title Case, not shouting: {title}");
+        }
+        assert!(!late_delivery_note(T, T + 3600).unwrap().contains('📨'));
+        assert!(!render_system("", "X", &[], T).contains('🕒'));
     }
 
     #[test]
@@ -271,9 +295,11 @@ mod tests {
         let mut d = ev(NotificationKind::FailedLogin);
         d.reason = Some("Unknown user name or bad password".into());
         let s = render_event(&d);
-        assert!(s.starts_with("⚠️ <b>FAILED WINDOWS LOGIN</b>"));
-        assert!(s.contains("\n❗ Reason: Unknown user name or bad password"));
-        assert!(s.ends_with("\n❌ Status: Failed"));
+        assert!(s.starts_with("⚠️ <b>Failed Windows Sign-in</b>\n"), "{s}");
+        // the failure reason stays; the title already says it failed
+        assert!(s.contains("\nReason: Unknown user name or bad password"));
+        assert!(!s.contains("Status:"), "{s}");
+        assert!(lines(&s).last().unwrap().starts_with("Time: "));
     }
 
     #[test]
@@ -281,10 +307,10 @@ mod tests {
         let mut d = ev(NotificationKind::Logout);
         d.reason = Some("User-initiated logoff".into());
         let s = render_event(&d);
-        assert!(s.starts_with("🚪 <b>WINDOWS LOGOUT</b>"));
-        assert!(s.contains("\n📝 Type: User-initiated logoff"));
+        assert!(s.starts_with("🚪 <b>Windows Sign-out</b>"));
+        assert!(s.contains("\nType: User-initiated logoff"));
         assert!(!s.contains("Status:"));
-        assert!(s.contains("\n🕒 Time: "));
+        assert!(s.contains("\nTime: "));
     }
 
     #[test]
@@ -295,17 +321,17 @@ mod tests {
         d.extra = vec![("Key".into(), "ED25519 SHA256:abc".into()), ("Port".into(), "59435".into())];
         let s = render_event(&d);
         let l = lines(&s);
-        assert_eq!(l[0], "🔐 <b>NEW SSH LOGIN</b>");
-        assert!(s.contains("\n👤 User: <code>alex</code>"));
-        assert!(s.contains("\n🌍 Source IP: 100.64.0.22"));
-        assert!(s.contains("\n🔑 Auth Method: publickey"));
-        assert!(s.contains("\n🗝 Key: <code>ED25519 SHA256:abc</code>"));
-        assert!(s.contains("\n🔹 Port: 59435"));
-        // extras come before the time line, status is last
-        let key_pos = s.find("🗝 Key").unwrap();
-        let time_pos = s.find("🕒 Time").unwrap();
+        assert_eq!(l[0], "🔒 <b>SSH Login</b>");
+        assert!(s.contains("\nUser: <code>alex</code>"));
+        assert!(s.contains("\nSource IP: 100.64.0.22"));
+        assert!(s.contains("\nMethod: publickey"));
+        assert!(s.contains("\nKey: <code>ED25519 SHA256:abc</code>"));
+        assert!(s.contains("\nPort: 59435"));
+        // extras come before the time line, which is last
+        let key_pos = s.find("\nKey:").unwrap();
+        let time_pos = s.find("\nTime:").unwrap();
         assert!(key_pos < time_pos);
-        assert!(s.ends_with("\n✅ Status: Successful"));
+        assert!(l.last().unwrap().starts_with("Time: "));
     }
 
     #[test]
@@ -314,20 +340,24 @@ mod tests {
         d.method = "SSH (password)".into();
         d.reason = Some("Failed password".into());
         let s = render_event(&d);
-        assert!(s.starts_with("⚠️ <b>FAILED SSH LOGIN</b>"));
-        assert!(s.contains("\n🔑 Auth Method: password"));
-        assert!(s.contains("\n❗ Reason: Failed password"));
-        assert!(s.ends_with("\n❌ Status: Failed"));
+        assert!(s.starts_with("⚠️ <b>Failed SSH Login</b>"));
+        assert!(s.contains("\nMethod: password"));
+        assert!(s.contains("\nReason: Failed password"));
+        assert!(!s.contains("Status:"));
 
         let s = render_event(&ev(NotificationKind::SshLogout));
-        assert!(s.starts_with("🚪 <b>SSH SESSION CLOSED</b>"));
+        assert!(s.starts_with("🚪 <b>SSH Session Closed</b>"));
         assert!(!s.contains("Status:"));
     }
 
     #[test]
     fn system_and_security_kinds_render() {
-        assert!(render_event(&ev(NotificationKind::System)).starts_with("ℹ️ <b>SYSTEM EVENT</b>"));
-        assert!(render_event(&ev(NotificationKind::Security)).starts_with("🚨 <b>SECURITY EVENT</b>"));
+        assert!(render_event(&ev(NotificationKind::System)).starts_with("<b>System Event</b>\n"));
+        assert!(render_event(&ev(NotificationKind::Security)).starts_with("🚨 <b>Security Alert</b>\n"));
+        // a failed system/security event says so; a successful one needs no status line
+        assert!(!render_event(&ev(NotificationKind::Security)).contains("Status:"));
+        let failed = EventDetails { success: false, ..ev(NotificationKind::Security) };
+        assert!(render_event(&failed).ends_with("\nStatus: Failed"));
     }
 
     #[test]
@@ -341,18 +371,18 @@ mod tests {
         assert!(s.contains("<code>&lt;b&gt;evil&amp;</code>"));
         assert!(!s.contains("<b>evil"));
         assert!(!s.contains("<b>FAKE"));
-        assert!(!s.contains("\n🔐 &lt;b&gt;FAKE")); // newline in the value was neutralised
+        assert!(s.contains("PC 🔐 &lt;b&gt;FAKE")); // newline in the value was neutralised
         assert!(s.chars().count() < 4096);
-        assert_eq!(s.matches("🔹").count(), MAX_EXTRAS);
+        assert_eq!(s.matches(": &lt;i&gt;").count(), MAX_EXTRAS);
     }
 
     #[test]
     fn empty_user_and_computer() {
         let d = EventDetails { kind: NotificationKind::Login, event_unix: T, ..Default::default() };
         let s = render_event(&d);
-        assert!(s.contains("🖥 Computer: <code>unknown</code>"));
-        assert!(s.contains("👤 User: <code>unknown</code>"));
-        assert!(!s.contains("Login Method"));
+        assert!(s.contains("Computer: <code>unknown</code>"));
+        assert!(s.contains("User: <code>unknown</code>"));
+        assert!(!s.contains("Method"));
     }
 
     #[test]
@@ -368,9 +398,13 @@ mod tests {
         assert_eq!(l[1], "");
         assert_eq!(l[2], "Version: 1.0.0");
         assert_eq!(l[3], "a &lt;tag&gt;");
-        assert!(l[4].starts_with("🕒 Time: "));
+        assert!(l[4].starts_with("Time: "));
         let s = render_system("🚨", "UNAUTHORIZED <ACCESS>", &[], T);
-        assert!(s.starts_with("🚨 <b>UNAUTHORIZED &lt;ACCESS&gt;</b>\n\n🕒 Time: "));
+        assert!(s.starts_with("🚨 <b>UNAUTHORIZED &lt;ACCESS&gt;</b>\n\nTime: "));
+        // no marker: the title starts the message
+        assert!(
+            render_system("", "Unauthorized Access Attempt", &[], T).starts_with("<b>Unauthorized Access Attempt</b>")
+        );
     }
 
     #[test]
@@ -380,7 +414,7 @@ mod tests {
         assert_eq!(late_delivery_note(T, T - 3600), None); // clock went backwards
         assert_eq!(late_delivery_note(i64::MIN, i64::MAX), None); // overflow-safe
         let n = late_delivery_note(T, T + 60).unwrap();
-        assert!(n.starts_with("\n\n📨 <i>Delivered late — queued while offline (sent "));
+        assert!(n.starts_with("\n\n<i>Delivered late (queued while offline, sent "), "{n}");
         assert!(n.ends_with(")</i>"));
         assert!(n.contains(&fmt_time(T + 60)));
         // a delivery on another day mentions the date

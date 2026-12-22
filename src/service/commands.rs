@@ -164,8 +164,7 @@ fn read_token(input: &TokenInput) -> Result<Secret, String> {
 /// data directory and no administrator rights.
 pub(crate) fn performance() -> Result<(), String> {
     let r = crate::sys::perf::performance();
-    // no "service" figure here: this process is the command line, not the service
-    let (html, _) = crate::telegram::ui::performance_screen(&r, &crate::sys::sysinfo::computer_name(), None);
+    let (html, _) = crate::telegram::ui::performance_screen(&r, &crate::sys::sysinfo::computer_name());
     println!("{}", crate::telegram::ui::plain_text(&html));
     r.map(|_| ())
 }
