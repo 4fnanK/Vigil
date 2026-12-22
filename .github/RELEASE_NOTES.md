@@ -1,13 +1,27 @@
 Monitor and control your Windows PC from a private Telegram bot: instant login alerts, status,
-lock, power actions with a confirmation, and Tailscale up and down for Remote Desktop and SSH from
-anywhere. What changed in this version is listed in
-[CHANGELOG.md](https://github.com/4fnanK/Vigil/blob/main/CHANGELOG.md).
+a verified lock, power actions with a confirmation, and Tailscale up and down for Remote Desktop
+and SSH from anywhere.
+
+## What's new in 2.0.0
+
+- **One program file.** `Vigil_2.0.0.exe` is the setup, the service, the management menu and the
+  tray icon. It is installed as `C:\Program Files\Vigil\Vigil.exe`.
+- **Clearer setup** in five steps: Tailscale check, bot token, your Telegram account, install,
+  start. The bot token is pasted visibly, and the setup can continue without Tailscale.
+- **Uninstall from anywhere:** Settings → Apps → Installed apps, the tray icon menu or the
+  management menu.
+- **Telegram:** a cleaner look, the lock state and battery in `/status`, and `/lock` confirms that
+  Windows really locked the PC.
+- **One alert per sign-in**, also after Windows' automatic sign-in following an update or restart.
+- A new icon.
+
+The full list is in [CHANGELOG.md](https://github.com/4fnanK/Vigil/blob/main/CHANGELOG.md).
 
 ## Download
 
 | File | What it is |
 |---|---|
-| `Vigil.exe` | The whole program in one file: service, setup, management menu and tray icon. Windows 10/11 x64. |
+| `Vigil_2.0.0.exe` | The whole program in one file: setup, service, management menu and tray icon. Windows 10/11 x64. |
 | `SHA256SUMS.txt` | SHA-256 checksums for checking the download |
 
 ## Check the download
@@ -15,39 +29,39 @@ anywhere. What changed in this version is listed in
 In PowerShell, in the folder with both files:
 
 ```powershell
-Get-FileHash .\Vigil.exe -Algorithm SHA256
-Get-Content .\SHA256SUMS.txt
+$expected = ((Select-String -Path .\SHA256SUMS.txt -Pattern 'Vigil_.*\.exe').Line -split '\s+')[0]
+(Get-FileHash .\Vigil_2.0.0.exe -Algorithm SHA256).Hash -eq $expected
 ```
 
-The hash must equal the one on the `Vigil.exe` line of `SHA256SUMS.txt`
-(upper or lower case does not matter).
+`True` means the file is intact.
 
 > **Windows SmartScreen:** the program is not code-signed, so Windows may show *"Windows protected
 > your PC"*. Once you have checked the hash, click **More info → Run anyway**.
 
-## Quick start
+## Install
 
 1. **Create a bot.** In Telegram, open [@BotFather](https://t.me/BotFather), send `/newbot` and
    copy the token it gives you.
-2. **Start the setup.** Double-click `Vigil.exe` and confirm the UAC prompt.
-3. **Paste the token** when the setup asks for it. It is hidden while you type and stored
-   encrypted.
-4. **Pair your account.** On your phone, open the link the setup shows and tap **Start**, or send
-   `/pair CODE` to your bot. Your account becomes the first Admin.
-5. **Done.** Send `/menu` to your bot. Optional but recommended: install
+2. **Double-click `Vigil_2.0.0.exe`** and confirm the UAC prompt.
+3. **Follow the five steps.** Paste the token when asked, then pair your account: on your phone,
+   open the link the setup shows and tap **Start**, or send `/pair CODE` to your bot. Your account
+   becomes the first Admin.
+4. **Done.** Send `/menu` to your bot. Optional but recommended: install
    [Tailscale](https://tailscale.com/download/windows) and turn on *Run unattended*, so that
-   **🛡 Tailscale → ▶️ Up** makes the PC reachable for Remote Desktop and SSH from anywhere.
+   **Tailscale → Up** makes the PC reachable for Remote Desktop and SSH from anywhere.
 
 ## Upgrading
 
-Download the new `Vigil.exe`, start it and confirm the UAC prompt. In the
-management menu, choose **5 Update installed program to this version**. Your bot token, Telegram
-users and settings are kept. If the service was running and the new version does not start, the
-previous version is restored automatically.
+**From 1.x:** double-click `Vigil_2.0.0.exe` and confirm the UAC prompt. The setup finds the
+earlier installation and moves it over automatically: your bot token, Telegram users and settings
+are kept, so nobody has to pair again.
+
+**From 2.x:** start the new file and choose **Update** in the management menu. If the service was
+running and the new version does not start, the previous version is restored automatically.
 
 ## Documentation
 
-- [README](https://github.com/4fnanK/Vigil#readme): features, every bot
-  command and button, pairing, settings and the command-line reference
+- [README](https://github.com/4fnanK/Vigil#readme): features, every bot command and button,
+  pairing, settings and the command-line reference
 - [Troubleshooting](https://github.com/4fnanK/Vigil/blob/main/docs/TROUBLESHOOTING.md)
 - [Security policy](https://github.com/4fnanK/Vigil/blob/main/SECURITY.md)

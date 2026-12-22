@@ -10,12 +10,13 @@ Visual Studio Build Tools with the "Desktop development with C++" workload (MSVC
 ```powershell
 git clone https://github.com/4fnanK/Vigil.git
 cd Vigil
-.\scripts\build.ps1          # fmt check, check, tests, clippy, release build → dist\Vigil.exe
+.\scripts\build.ps1          # fmt check, check, tests, clippy, release build → dist\Vigil_<version>.exe
 ```
 
 For quick iterations: `cargo check --all-targets`, `cargo test --lib`, and run the service in the
-foreground with `cargo run --bin predator-service -- console --data-dir .\data` (console mode always
-simulates shutdown/restart/sleep/hibernate/lock/logout and Tailscale up/down).
+foreground with `cargo run --bin vigil -- console --data-dir .\data` (console mode always simulates
+shutdown/restart/sleep/hibernate/lock/logout and Tailscale up/down). There is one binary, `vigil`:
+the service, setup, command-line tool and tray icon (`vigil tray`) are the same program.
 
 ## Rules for changes
 

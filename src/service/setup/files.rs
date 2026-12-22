@@ -620,8 +620,7 @@ pub(crate) fn remove_install_dir(dir: &Path) -> Result<Vec<String>, String> {
 }
 
 /// Stop every tray icon running from the installed `Vigil.exe` (any session). The tray is the
-/// same program file, so this process and the processes that started it (a setup window waiting
-/// for this elevated copy) are spared. Returns `(stopped, failures)`.
+/// same program file, so this process is spared. Returns `(stopped, failures)`.
 pub(crate) fn stop_installed_trays(exe: &Path) -> (usize, Vec<String>) {
     stop_processes_of(exe, SERVICE_EXE)
 }

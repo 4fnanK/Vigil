@@ -33,7 +33,7 @@ Send these commands to @BotFather and pick your bot when asked:
 | `/setjoingroups` | **Disable** | Nobody can add the bot to a group. If it is added anyway, it leaves immediately. |
 | `/setprivacy` | **Enable** (the default) | In groups, the bot would see only commands addressed to it. Vigil works only in private chats. |
 | `/setdescription` | optional | For example: *Private remote control for my PC.* |
-| `/setuserpic` | optional | You can use `assets/predator-256.png` from the repository. |
+| `/setuserpic` | optional | You can use `assets/vigil-256.png` from the repository. |
 
 You do **not** need `/setcommands`. The service registers its command list (`/menu`, `/status`,
 `/network`, ...) by itself whenever it loads the token.
@@ -56,17 +56,16 @@ Do this when the token may have leaked, or as routine hygiene:
 
 1. In @BotFather send `/revoke`, pick the bot, and copy the **new** token. The old token stops
    working at once.
-2. On the PC, run `Vigil.exe` (or
-   `C:\Program Files\Predator\predator-service.exe` without arguments), confirm the UAC prompt and
-   choose **4 Change bot token**. Paste the new token into the hidden prompt; it is checked with
-   Telegram before it is stored. Answer **Yes** to *Restart the service now so it uses the new
-   token?*
+2. On the PC, start the downloaded `Vigil_<version>.exe` (or
+   `C:\Program Files\Vigil\Vigil.exe` without arguments), confirm the UAC prompt and choose
+   **4 Change the bot token**. Paste the new token at the prompt; it is checked with Telegram
+   before it is stored. Answer **Yes** to *Restart the service now so it uses the new token?*
 
 The same from an elevated PowerShell:
 
 ```powershell
-$exe = "C:\Program Files\Predator\predator-service.exe"
-& $exe set-token      # hidden prompt; paste the new token
+$exe = "C:\Program Files\Vigil\Vigil.exe"
+& $exe set-token      # paste the new token at the prompt
 & $exe stop
 & $exe start
 ```
@@ -81,7 +80,7 @@ token again every 30 minutes, so the restart only makes the change take effect i
 
 ### Switching to a different bot
 
-You can also store the token of a **different** bot with **4 Change bot token** (or `set-token`)
+You can also store the token of a **different** bot with **4 Change the bot token** (or `set-token`)
 and restart the service. The service notices that the bot changed (it compares the bot id reported
 by Telegram with the one saved in `telegram-state.json`), discards the old bot's polling position
 and starts from the new bot's pending messages. The paired accounts stay the same, but **every
@@ -91,34 +90,36 @@ menus in the old bot's chat stay until you delete them yourself.
 
 ## 4. How setup asks for the token
 
-Double-click `Vigil.exe` and confirm the UAC prompt. The setup wizard explains
-what it installs and asks *Install now?*. Its first step is the token:
+Double-click `Vigil_<version>.exe` and confirm the UAC prompt. Step 1 of the setup checks
+Tailscale and asks `Install Vigil now?`; step 2 asks for the token:
 
 ```
-[1/6] Telegram bot token
-------------------------
-You need your own Telegram bot (free, takes a minute). If you do not have one yet:
-  1. In Telegram, open a chat with @BotFather (the official bot with the blue check mark).
-  2. Send /newbot, choose a display name, then a username that ends in "bot".
-  3. BotFather answers with a token that looks like 123456789:AAH...  Copy it.
-Paste the token below. It is not shown while you type and is stored encrypted (DPAPI).
-Keep it secret: anyone who has it can read and send messages as your bot.
+  STEP 2 OF 5  ·  Telegram bot
+  ──────────────────────────────────────────────────────────────────
+     Vigil talks to you through your own Telegram bot (free, takes a minute). If you have none yet:
+       1. In Telegram, open a chat with @BotFather (the official bot with the blue check mark).
+       2. Send /newbot, choose a display name, then a username that ends in "bot".
+       3. BotFather answers with a token like 123456789:AAH...  Copy it and paste it below.
+     The token is stored encrypted (DPAPI). Keep it secret: whoever has it controls your bot.
 
-Bot token (hidden; press Enter alone to cancel):
-  Checking the token with Telegram...
-  OK - this is the token of @YourPcBot (Vigil PC).
+  ► Bot token (Enter alone cancels): 123456789:AAH...
+     Checking the token with Telegram...
+  √  Connected to @YourPcBot (Vigil PC).
+  √  Token saved, encrypted (DPAPI).
 ```
 
-- The input is **hidden**. Spaces and line breaks that come with a pasted token are removed.
+- The token is **visible** while you paste it, so make sure nobody is watching the screen. Spaces
+  and line breaks that come with a pasted token are removed.
 - The token is first checked for the right format, then with Telegram (`getMe`). A wrong token is
   asked for again, up to 5 times. Press Enter alone to cancel the setup.
 - When a token is already stored on this PC (for example after an uninstall that kept the data
-  folder), setup asks *A bot token for @YourPcBot is already stored on this PC. Keep using it?*
+  folder, or after an upgrade from Vigil 1.x), setup says
+  *The bot token of @YourPcBot is already stored on this PC.* and asks *Keep using it?*
 
 How the token is stored:
 
 - It is encrypted with **Windows DPAPI** in machine scope and written to
-  `%ProgramData%\Predator\token.dat`. Setup creates that folder itself, owned by Administrators,
+  `%ProgramData%\Vigil\token.dat`. Setup creates that folder itself, owned by Administrators,
   with access only for SYSTEM and Administrators. A folder that another account prepared is moved
   aside, and its `token.dat` is never used.
 - Any process on this PC that can *read* `token.dat` could decrypt it, so the file's permissions
@@ -137,7 +138,7 @@ Telegram and never logged.
 
 ### The first account (during setup)
 
-Step 3 of the wizard (*Link your Telegram account*) shows a code:
+Step 3 of the setup (*Your Telegram account*) shows a code:
 
 ```
 Pairing code:  1234 5678
@@ -153,9 +154,10 @@ Waiting for the new account… (Ctrl+C aborts)
 
 1. On your phone, open the link and press **Start**, or open a **private chat** with your bot and
    send `/pair 1234 5678` (spaces and dashes in the code are fine).
-2. The bot answers `✅ Paired with DESKTOP-01. Send /menu to start.` and the setup window shows
-   `Paired: @alex (Telegram user id 123456789) as Admin.`
-3. Setup continues with the program files, the service, the tray icon and the Tailscale check.
+2. The bot answers **Pairing Complete** / `Paired with DESKTOP-01. Send /menu to start.` and the
+   setup window shows `Paired: @alex (Telegram user id 123456789) as Admin.`
+3. Setup continues with step 4 (program file, service and Installed apps entry) and step 5 (start;
+   the service then starts the tray icon).
 
 The first account always becomes an **Admin**. If the code expires or pairing fails, setup asks
 *Try again?*; you can also continue without a paired account and pair later from the menu.
@@ -167,11 +169,11 @@ Create a new code on the PC in one of three ways:
 | Where | How | Role |
 |---|---|---|
 | Tray icon | Right-click → **Pair Telegram User…**. A dialog shows the code and the link | User (Admin if nobody is paired yet) |
-| Setup menu | Run `Vigil.exe` → **2 Pair a Telegram user**. It asks *Make this account an Admin (can also remove users)?* | User or Admin |
-| Command line | `& "C:\Program Files\Predator\predator-service.exe" pair [--admin] [--ttl SECS]` | User, or Admin with `--admin` |
+| Setup menu | Run `Vigil.exe` → **2 Pair a Telegram account**. It asks *Make this account an Admin (can also remove users)?* | User or Admin |
+| Command line | `& "C:\Program Files\Vigil\Vigil.exe" pair [--admin] [--ttl SECS]` | User, or Admin with `--admin` |
 
 The new person then opens the link or sends `/pair CODE` to the bot, exactly as above. Every other
-paired account is told (*👤 NEW TELEGRAM USER PAIRED*). The tray and the console show the result.
+paired account is told (*New Telegram User Paired*). The tray and the console show the result.
 
 Rules:
 
@@ -192,13 +194,13 @@ Rules:
 - **User**: every command and button (status, power, Tailscale, features ...).
 - **Admin**: the same, and can remove other accounts.
 
-`/users` in Telegram lists every account (`👑` Admin, `👤` User) with its id and the date it was
-added. Admins get a `🗑 Remove <name>` button for every other account; removal takes effect at once
-and the remaining accounts are told (*TELEGRAM USER REMOVED*). The last admin cannot be removed,
+`/users` in Telegram lists every account with its role (Admin or User), id and the date it was
+added. Admins get a `Remove <name>` button for every other account; removal takes effect at once
+and the remaining accounts are told (*Telegram User Removed*). The last admin cannot be removed,
 and admins cannot remove their own account in Telegram.
 
 On the PC, menu **3 Telegram users (list / remove)** does the same, as do
-`predator-service.exe users list` and `users remove ID` (elevated).
+`Vigil.exe users list` and `Vigil.exe users remove ID` (elevated).
 `set-owner --telegram-id ID` replaces **all** accounts by that one (as Admin), for example to lock
 everyone else out at once.
 
@@ -210,14 +212,14 @@ numeric id. You need the id **only** for this.
 **Find your numeric Telegram user id.** Telegram does not show it in its own settings. Open a chat
 with a user-info bot (search Telegram for "userinfo"; these are third-party bots that only echo
 your account details) and send it any message. It replies with your **Id**, a number such as
-`123456789`. If your account is already paired with another PC, `predator-service.exe users list`
-on that PC shows it too.
+`123456789`. If your account is already paired with another PC, `Vigil.exe users list` on that
+PC shows it too.
 
 **Run the setup.** Save the token in a text file (for example with Notepad, as `token.txt`), then
 in an elevated PowerShell in the folder with the download:
 
 ```powershell
-.\Vigil.exe setup --token-file .\token.txt --telegram-id 123456789 --yes
+.\Vigil_2.0.0.exe setup --token-file .\token.txt --telegram-id 123456789 --yes
 Remove-Item .\token.txt
 ```
 
@@ -233,13 +235,13 @@ Remove-Item .\token.txt
 
 ## 6. Test it
 
-1. Send **`/menu`** to your bot. The main menu appears, with the computer name, uptime and monitor
-   state.
-2. Tap **📊 System Status** and **🌐 Network** to check that the buttons respond.
+1. Send **`/menu`** to your bot. The main menu appears, with the computer name, the online
+   status, whether the PC is locked, and the uptime.
+2. Tap **Status** and **Network** to check that the buttons respond.
 3. Lock the PC and unlock it, or sign out and back in, to receive your first login alert.
 4. Optional: from an account that is **not** paired, send `/start` to the bot. That account gets
-   `⛔ Access denied. This bot is private.`, and every paired account receives an
-   **🚨 UNAUTHORIZED ACCESS ATTEMPT** alert.
+   `Access denied. This bot is private.`, and every paired account receives an
+   **🚨 Unauthorized Access Attempt** alert.
 5. Optional: test a power confirmation **safely** in dry-run mode first. See
    [TROUBLESHOOTING.md](TROUBLESHOOTING.md#dry-run-mode-safe-testing).
 6. Send `/status`, then `/network`. Once the network reply arrives, your `/status` command and its
@@ -250,12 +252,12 @@ Remove-Item .\token.txt
 Vigil deletes its short-lived messages by itself, so the chat ends up holding only the alerts
 worth keeping.
 
-- **Kept:** Windows logins, logouts and failed logins (including the *failed login attempts
-  suppressed* summary), SSH logins, failed SSH logins and closed SSH sessions, and security alerts
-  such as *UNAUTHORIZED ACCESS ATTEMPT*, *NEW TELEGRAM USER PAIRED* and *TELEGRAM USER REMOVED*.
+- **Kept:** Windows sign-ins, sign-outs and failed sign-ins (including the *Failed Login Alerts
+  Suppressed* summary), SSH logins, failed SSH logins and closed SSH sessions, and security alerts
+  such as *Unauthorized Access Attempt*, *New Telegram User Paired* and *Telegram User Removed*.
 - **Deleted automatically:** menus, status screens, command results, power confirmations once they
-  can no longer be confirmed, status notices (`VIGIL ONLINE`, `VIGIL GOING OFFLINE`,
-  `VIGIL RESUMED`, `FEATURE CHANGED`, audit and monitor-gap notices) and the commands you type.
+  can no longer be confirmed, status notices (*Vigil Online*, *Vigil Going Offline*,
+  *Vigil Resumed*, *Feature Changed*, audit and monitor-gap notices) and the commands you type.
   They go when you send your next message, or after 10 minutes without use. Pressing a button on
   a menu keeps that menu alive for another 10 minutes.
 - **`/clear`** deletes all of them at once, including the `/clear` message, and cancels a pending
@@ -263,14 +265,14 @@ worth keeping.
 
 Things to know:
 - Telegram does not let bots delete messages older than **48 hours**. Anything older stays.
-- The `/pair` message and the `✅ Paired with …` reply of the **first** pairing during setup are
+- The `/pair` message and the *Pairing Complete* reply of the **first** pairing during setup are
   exchanged by the setup window, not by the service, so they are not deleted automatically. Delete
   them by hand. Later pairings are cleaned like any other command.
 - Messages sent while auto-clean was switched off are not known to Vigil. Remove them once with
   Telegram's **Clear history** in the bot chat. That also removes old login alerts, so read them
   first if you want to keep any.
 - The switch and the time are `auto_clean_chat` (default `true`) and `chat_clean_after_secs`
-  (default `600`, allowed 60 seconds to 47 hours) in `%ProgramData%\Predator\settings.json`. Edit
+  (default `600`, allowed 60 seconds to 47 hours) in `%ProgramData%\Vigil\settings.json`. Edit
   the file in an elevated editor and restart the service. With `auto_clean_chat` set to `false`,
   nothing is deleted and `/clear` only says that cleaning is off.
 
@@ -280,10 +282,10 @@ More detail: [TROUBLESHOOTING → Old bot messages are not deleted](TROUBLESHOOT
 
 - The bot serves only **paired accounts in their own private chat** with it (checked by numeric
   user id; the chat must be the sender's own). It **leaves every group and channel** it is added
-  to, and button presses anywhere else are refused (`⛔ Not authorized`). Edited messages are never
+  to, and button presses anywhere else are refused (`Not authorized.`). Edited messages are never
   executed.
-- Anyone else who writes to the bot gets `⛔ Access denied. This bot is private.` at most once an
-  hour, and every paired account receives an **UNAUTHORIZED ACCESS ATTEMPT** alert with that
+- Anyone else who writes to the bot gets `Access denied. This bot is private.` at most once an
+  hour, and every paired account receives an **Unauthorized Access Attempt** alert with that
   account's numeric id, username, name and the first characters of its message (a pairing code in
   it is hidden).
 - Every paired account receives every alert and can use every command, including power actions.
