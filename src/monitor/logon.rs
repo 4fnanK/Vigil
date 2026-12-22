@@ -26,7 +26,13 @@
 //!   - a failed local logon (type 2/7/11) without an account name is not reported;
 //!   - a type 2/11 logon of an account that is already signed in and not locked since its
 //!     reported logon is an identity check, not a new sign-in. 4800 (workstation locked), 4802
-//!     (screen saver) and a reported logoff end that state, so the next unlock is reported.
+//!     (screen saver) and a reported logoff end that state, so the next unlock is reported;
+//! * Windows' automatic restart sign-on (ARSO, "use my sign-in info to automatically finish
+//!   setting up after an update or restart") signs the account in at boot and locks it a few
+//!   seconds later; the person then unlocks it. That is ONE sign-in for the person, so a fresh
+//!   sign-in (type 2/11, not an unlock) is held back for [`AUTO_SIGN_IN_HOLD_SECS`]: when a lock
+//!   of the same account follows within that time the held alert is dropped and only the unlock
+//!   is reported (labelled "Unlock", like every logon that ends a lock).
 
 use std::collections::HashMap;
 
@@ -85,8 +91,13 @@ const WINDOWS_LOGON_HOSTS: [&str; 6] =
 /// Window in which an RDP/unlock logon (4624), its session reconnect (4778) and the console
 /// disconnect (4779) of an RDP takeover describe ONE user action.
 pub const RDP_WINDOW_SECS: i64 = 10;
-/// Most console disconnects held back at once (more are reported immediately).
+/// Most events held back at once (more are reported immediately).
 const MAX_HELD: usize = 16;
+/// How long a fresh sign-in is held back in case Windows locks it right away (automatic restart
+/// sign-on). Measured gaps between the automatic sign-in and its lock: 5–9 s.
+pub const AUTO_SIGN_IN_HOLD_SECS: i64 = 20;
+/// How long a lock is remembered to label the next logon of that account an unlock.
+const LOCK_MEMORY_SECS: i64 = 7 * 86_400;
 
 /// Human label of a logon type.
 pub fn logon_type_label(t: u32) -> &'static str {
@@ -280,15 +291,23 @@ fn account_key(display_user: &str) -> String {
     display_user.to_lowercase()
 }
 
-/// A console disconnect (4779) held back for [`RDP_WINDOW_SECS`]: when an RDP logon of the same
-/// account follows, it was part of that takeover and is dropped; otherwise it is reported late.
+/// An alert held back for a short correlation window, then reported late unless an event that
+/// cancels it arrives first:
+/// * a console disconnect (4779), for [`RDP_WINDOW_SECS`]: dropped when an RDP logon of the same
+///   account follows (it was part of that takeover);
+/// * a fresh sign-in (4624 type 2/11), for [`AUTO_SIGN_IN_HOLD_SECS`]: dropped when a lock of the
+///   same account follows (Windows' automatic restart sign-on; the unlock is reported instead).
 #[derive(Debug, Clone, PartialEq)]
 pub struct HeldEvent {
     pub details: EventDetails,
-    /// EventRecordID / TimeCreated of the 4779 (idempotency key of the alert).
+    /// EventRecordID / TimeCreated of the held event (idempotency key of the alert).
     pub record_id: u64,
     pub time_filetime: Option<u64>,
     account: String,
+    /// Account SID (held sign-ins; empty for console disconnects).
+    sid: String,
+    /// Seconds after the event time at which it is reported.
+    hold_secs: i64,
 }
 
 /// Stateful Security-event classifier (single-threaded, owned by the monitor thread).
@@ -308,6 +327,10 @@ pub struct LogonTracker {
     held: Vec<HeldEvent>,
     /// SID → time of the last reported logon while the account is signed in and not locked.
     active: HashMap<String, i64>,
+    /// SID → time of a lock (4800/4802) not yet followed by a logon: that logon is an unlock.
+    locked_at: HashMap<String, i64>,
+    /// Hold-back of fresh sign-ins in seconds (0 = report at once).
+    sign_in_hold: i64,
     /// Program → (window start, failed identity checks in the window).
     app_failures: HashMap<String, (i64, u32)>,
     /// Latest event time classified so far.
@@ -326,10 +349,19 @@ impl LogonTracker {
             marks: HashMap::new(),
             held: Vec::new(),
             active: HashMap::new(),
+            locked_at: HashMap::new(),
+            sign_in_hold: 0,
             app_failures: HashMap::new(),
             latest: 0,
             seq: 0,
         }
+    }
+
+    /// Hold fresh sign-ins back for `secs` (see [`AUTO_SIGN_IN_HOLD_SECS`]); the monitor uses
+    /// this, unit tests of the other rules report them at once.
+    pub fn hold_sign_ins(mut self, secs: i64) -> Self {
+        self.sign_in_hold = secs.max(0);
+        self
     }
 
     /// Held console disconnects whose window has passed at `now` (event-time or wall-clock
@@ -337,7 +369,7 @@ impl LogonTracker {
     /// when that fails).
     pub fn take_expired(&mut self, now: i64) -> Vec<HeldEvent> {
         let (due, keep): (Vec<HeldEvent>, Vec<HeldEvent>) =
-            std::mem::take(&mut self.held).into_iter().partition(|h| now - h.details.event_unix > RDP_WINDOW_SECS);
+            std::mem::take(&mut self.held).into_iter().partition(|h| now - h.details.event_unix > h.hold_secs);
         self.held = keep;
         due
     }
@@ -355,7 +387,7 @@ impl LogonTracker {
 
     /// When the oldest held event becomes due (`None` when nothing is held).
     pub fn next_release(&self) -> Option<i64> {
-        self.held.iter().map(|h| h.details.event_unix + RDP_WINDOW_SECS + 1).min()
+        self.held.iter().map(|h| h.details.event_unix + h.hold_secs + 1).min()
     }
 
     /// Latest event time classified so far (0 before the first event).
@@ -365,7 +397,11 @@ impl LogonTracker {
 
     /// Drop held console disconnects of `account` near `unix`: they belong to this RDP takeover.
     fn fold_held(&mut self, account: &str, unix: i64) {
-        self.held.retain(|h| !(h.account == account && (unix - h.details.event_unix).abs() <= RDP_WINDOW_SECS));
+        self.held.retain(|h| {
+            !(h.details.kind == NotificationKind::Logout
+                && h.account == account
+                && (unix - h.details.event_unix).abs() <= RDP_WINDOW_SECS)
+        });
     }
 
     fn mark(&mut self, account: &str) -> &mut SessionMark {
@@ -423,7 +459,7 @@ impl LogonTracker {
             4719 => Outcome::AuditPolicyChanged,
             4778 => self.reconnect(ev, unix),
             4779 => self.disconnect(ev, unix),
-            4800 | 4802 => self.locked(ev),
+            4800 | 4802 => self.locked(ev, unix),
             _ => Outcome::Ignore("unhandled event id"),
         };
         self.prune(unix);
@@ -452,6 +488,10 @@ impl LogonTracker {
         self.active.retain(|_, t| now - *t <= ACTIVE_WINDOW_SECS);
         if self.active.len() > MAX_TRACKED {
             self.active.clear();
+        }
+        self.locked_at.retain(|_, t| now - *t <= LOCK_MEMORY_SECS);
+        if self.locked_at.len() > MAX_TRACKED {
+            self.locked_at.clear();
         }
         self.app_failures.retain(|_, (start, _)| now - *start <= APP_FAILURE_WINDOW_SECS);
         if self.app_failures.len() > MAX_TRACKED {
@@ -549,7 +589,7 @@ impl LogonTracker {
         }
         let ids: Vec<u64> = [id, linked].into_iter().filter(|&i| i != 0).collect();
         let user = self.display_user(ev.field("TargetUserName"), ev.field("TargetDomainName"), &ev.computer);
-        let method = logon_type_label(lt).to_string();
+        let mut method = logon_type_label(lt).to_string();
 
         if let Some(prev) = self.recent.get(&sid).cloned()
             && (unix - prev.time).abs() <= TWIN_WINDOW_SECS
@@ -572,6 +612,12 @@ impl LogonTracker {
             // prompt verified the user for a program ("verify it's you"), nobody signed in.
             return Outcome::Ignore("identity check while the account is signed in and unlocked");
         }
+        // A logon that ends a lock of this account is an unlock (Windows Hello / PIN unlocks log
+        // a cached logon, type 11, next to the type 7).
+        let unlock = self.locked_at.remove(&sid).is_some_and(|at| unix >= at);
+        if unlock && matches!(lt, 2 | 11) {
+            method = logon_type_label(7).to_string();
+        }
         self.active.insert(sid.clone(), unix);
         self.recent.insert(sid, Recent { time: unix, logon_type: lt, ids: ids.clone() });
         if is_session_type(lt) {
@@ -588,9 +634,22 @@ impl LogonTracker {
                 return Outcome::Ignore("collapsed with the session reconnect (4778) of the same account");
             }
         }
+        let account = account_key(&user);
         let mut d = self.details(NotificationKind::Login, user, method, unix);
         d.source_ip = source_ip(ev.field("IpAddress"));
         d.source_host = self.source_host(ev.field("WorkstationName"), &ev.computer);
+        if self.sign_in_hold > 0 && matches!(lt, 2 | 11) && !unlock && self.held.len() < MAX_HELD {
+            let sid = ev.field("TargetUserSid").trim().to_string();
+            self.held.push(HeldEvent {
+                details: d,
+                record_id: ev.record_id,
+                time_filetime: ev.time_filetime,
+                account,
+                sid,
+                hold_secs: self.sign_in_hold,
+            });
+            return Outcome::Ignore("sign-in held back (Windows may lock it at once: automatic restart sign-on)");
+        }
         Outcome::Event(d)
     }
 
@@ -651,6 +710,7 @@ impl LogonTracker {
             return Outcome::Ignore("logoff of a session that was not reported");
         };
         self.active.remove(ev.field("TargetUserSid").trim());
+        self.locked_at.remove(ev.field("TargetUserSid").trim());
         for g in &t.group {
             self.logoffs.insert(*g, unix);
         }
@@ -664,6 +724,7 @@ impl LogonTracker {
             return Outcome::Ignore("not a user account");
         }
         self.active.remove(ev.field("TargetUserSid").trim());
+        self.locked_at.remove(ev.field("TargetUserSid").trim());
         let id = parse_num(ev.field("TargetLogonId")).unwrap_or(0);
         if id != 0 && self.logoffs.contains_key(&id) {
             return Outcome::Ignore("logoff already reported");
@@ -686,9 +747,26 @@ impl LogonTracker {
     }
 
     /// 4800 (workstation locked) / 4802 (screen saver started): the next logon of this account
-    /// is an unlock worth reporting.
-    fn locked(&mut self, ev: &EventRecord) -> Outcome {
-        self.active.remove(ev.field("TargetUserSid").trim());
+    /// is an unlock worth reporting. A sign-in of that account held back moments ago was
+    /// Windows' automatic restart sign-on: it is dropped (the unlock is the person signing in).
+    fn locked(&mut self, ev: &EventRecord, unix: i64) -> Outcome {
+        let sid = ev.field("TargetUserSid").trim();
+        self.active.remove(sid);
+        if is_human_sid(sid) {
+            self.locked_at.insert(sid.to_string(), unix);
+        }
+        let before = self.held.len();
+        self.held.retain(|h| {
+            !(h.details.kind == NotificationKind::Login
+                && !sid.is_empty()
+                && h.sid.eq_ignore_ascii_case(sid)
+                && (0..=h.hold_secs).contains(&(unix - h.details.event_unix)))
+        });
+        if self.held.len() < before {
+            return Outcome::Ignore(
+                "automatic sign-in locked right away (restart sign-on): only the unlock is reported",
+            );
+        }
         Outcome::Ignore("workstation locked (not reported)")
     }
 
@@ -746,6 +824,8 @@ impl LogonTracker {
                     record_id: ev.record_id,
                     time_filetime: ev.time_filetime,
                     account,
+                    sid: String::new(),
+                    hold_secs: RDP_WINDOW_SECS,
                 });
                 return Outcome::Ignore("console disconnect held back (possible RDP takeover)");
             }
@@ -778,6 +858,8 @@ mod tests {
     const ADMIN_SID: &str = "S-1-5-21-1004336348-1177238915-682003330-1001";
     const T0: &str = "2026-11-25T06:35:15.1884769Z";
     const T0_UNIX: i64 = 1_795_588_515;
+    /// 2026-12-22 08:15:14 UTC (13:45:14 in India), in whole seconds.
+    const T_BOOT: i64 = 1_797_927_314;
 
     struct L4624<'a> {
         rec: u64,
@@ -1190,6 +1272,99 @@ mod tests {
         assert!(matches!(login(&mut t, "0x17", 10, "2026-11-25T16:20:00Z"), Outcome::Event(_)));
         // the safety net: without any lock event the state ends after ACTIVE_WINDOW_SECS
         assert!(matches!(login(&mut t, "0x18", 11, "2026-11-26T05:00:00Z"), Outcome::Event(_)));
+    }
+
+    /// The sequence this PC logged at every boot (22 Dec 2026): Windows' automatic restart
+    /// sign-on signs the account in (UAC pair of type 11 logons), locks it 5 s later (4800), and
+    /// the person unlocks it with the PIN 78 s later (type 11 pair + 4801 + type 7 pair + 4634s).
+    /// That is one sign-in for the person: exactly one alert, for the unlock.
+    #[test]
+    fn automatic_restart_sign_on_is_one_alert() {
+        const MSA: &str = "S-1-5-21-2308635894-36903897-3791280708-1003";
+        let mut t = LogonTracker::new("PREDATOR").hold_sign_ins(AUTO_SIGN_IN_HOLD_SECS);
+        let logon = |rec, time, lt, id, linked, elevated, process| L4624 {
+            rec,
+            time,
+            lt,
+            sid: MSA,
+            user: "afnan@example.com",
+            domain: "MicrosoftAccount",
+            id,
+            linked,
+            ws: "PREDATOR",
+            process,
+            elevated,
+            ..Default::default()
+        };
+        let svchost = r"C:\Windows\System32\svchost.exe";
+        let lsass = r"C:\Windows\System32\lsass.exe";
+        let mut alerts = Vec::new();
+        let mut feed = |t: &mut LogonTracker, xml: String| {
+            if let Outcome::Event(d) = classify(t, &xml) {
+                alerts.push(d);
+            }
+        };
+        // 13:45:14 automatic sign-in, 13:45:19 Windows locks it.
+        feed(&mut t, logon(2_872_211, "2026-12-22T08:15:14.863Z", 11, "0x73bb2", "0x7410c", "%%1842", svchost).xml());
+        feed(&mut t, logon(2_872_212, "2026-12-22T08:15:14.863Z", 11, "0x7410c", "0x73bb2", "%%1843", svchost).xml());
+        assert_eq!(t.next_release(), Some(T_BOOT + AUTO_SIGN_IN_HOLD_SECS + 1), "the sign-in is held back");
+        let lock = security_event(
+            4800,
+            2_872_250,
+            "2026-12-22T08:15:19.409Z",
+            &[("TargetUserSid", MSA), ("TargetUserName", "afnan"), ("TargetLogonId", "0x7410c")],
+        );
+        feed(&mut t, lock);
+        assert_eq!(t.next_release(), None, "the automatic sign-in was dropped");
+        assert!(t.take_expired(T_BOOT + 3600).is_empty());
+        // 13:46:32 the person unlocks with the PIN.
+        feed(&mut t, logon(2_872_741, "2026-12-22T08:16:32.573Z", 11, "0x684530", "0x68457e", "%%1842", svchost).xml());
+        feed(&mut t, logon(2_872_742, "2026-12-22T08:16:32.573Z", 11, "0x68457e", "0x684530", "%%1843", svchost).xml());
+        feed(&mut t, logon(2_872_749, "2026-12-22T08:16:32.615Z", 7, "0x68495b", "0x6849cb", "%%1842", lsass).xml());
+        feed(&mut t, logon(2_872_750, "2026-12-22T08:16:32.615Z", 7, "0x6849cb", "0x68495b", "%%1843", lsass).xml());
+        for (rec, id, lt) in [(2_872_752, "0x6849cb", "7"), (2_872_753, "0x68457e", "2"), (2_872_754, "0x68495b", "7")]
+        {
+            let off = security_event(
+                4634,
+                rec,
+                "2026-12-22T08:16:32.616Z",
+                &[("TargetUserSid", MSA), ("TargetUserName", "afnan"), ("TargetLogonId", id), ("LogonType", lt)],
+            );
+            feed(&mut t, off);
+        }
+        assert_eq!(t.next_release(), None, "an unlock is never held back");
+        assert!(t.take_expired(T_BOOT + 3600).is_empty());
+        assert_eq!(alerts.len(), 1, "{alerts:?}");
+        assert_eq!(alerts[0].method, "Unlock");
+        assert_eq!(alerts[0].event_unix, T_BOOT + 78);
+        assert_eq!(alerts[0].kind, NotificationKind::Login);
+    }
+
+    /// A fresh sign-in that is NOT locked right away is reported once its hold-back has passed.
+    #[test]
+    fn held_sign_in_is_released_without_a_lock() {
+        let mut t = LogonTracker::new("DESKTOP-01").hold_sign_ins(AUTO_SIGN_IN_HOLD_SECS);
+        assert!(ignored(&classify(&mut t, &L4624 { lt: 11, id: "0x30", ..Default::default() }.xml())));
+        assert!(t.take_expired(T0_UNIX + AUTO_SIGN_IN_HOLD_SECS).is_empty(), "still inside the hold-back");
+        let due = t.take_expired(T0_UNIX + AUTO_SIGN_IN_HOLD_SECS + 1);
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].details.method, "Cached credentials");
+        // A lock long after the sign-in does not cancel anything; the next logon is an unlock.
+        let lock = security_event(4800, 60, "2026-11-25T07:35:15Z", &[("TargetUserSid", ADMIN_SID)]);
+        assert!(ignored(&classify(&mut t, &lock)));
+        let d = event(classify(
+            &mut t,
+            &L4624 { lt: 11, id: "0x31", time: "2026-11-25T07:40:00Z", ..Default::default() }.xml(),
+        ));
+        assert_eq!(d.method, "Unlock");
+        // Remote Desktop and plain unlocks are never held.
+        let rdp = L4624 { lt: 10, id: "0x32", ip: "10.0.0.9", time: "2026-11-25T09:00:00Z", ..Default::default() };
+        assert!(matches!(classify(&mut t, &rdp.xml()), Outcome::Event(_)));
+        // A held sign-in is not folded into an RDP takeover (only console disconnects are).
+        let mut t = LogonTracker::new("DESKTOP-01").hold_sign_ins(AUTO_SIGN_IN_HOLD_SECS);
+        assert!(ignored(&classify(&mut t, &L4624 { lt: 2, id: "0x40", ..Default::default() }.xml())));
+        t.fold_held("alex", T0_UNIX);
+        assert_eq!(t.take_all().len(), 1);
     }
 
     #[test]

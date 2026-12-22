@@ -893,7 +893,7 @@ impl Engine {
             ssh: Channel::new()?,
             ssh_admin: Channel::new()?,
             sup: Supervisor::new(),
-            logon: logon::LogonTracker::new(&computer),
+            logon: logon::LogonTracker::new(&computer).hold_sign_ins(logon::AUTO_SIGN_IN_HOLD_SECS),
             ssh_tracker: ssh::SshTracker::new(&computer),
             eventlog_pid: None,
             last_watchdog: now,
@@ -1458,8 +1458,8 @@ impl Engine {
         self.deferred_retry_at = (!ok).then(|| now + STALL_RETRY);
     }
 
-    /// Report held console disconnects whose correlation window has passed (`force`: all of
-    /// them). The window is judged by event time; wall-clock time counts only once the
+    /// Report held alerts (console disconnects, fresh sign-ins) whose correlation window has
+    /// passed (`force`: all of them). The window is judged by event time; wall-clock time counts only once the
     /// Security log was read to the end (so a backlog cannot release them too early).
     /// Returns false when a report could not be queued (they stay held).
     fn release_held(&mut self, force: bool) -> bool {
@@ -1475,7 +1475,7 @@ impl Engine {
                 time_filetime: h.time_filetime,
             };
             if let Err(e) = deliver_outcome(&self.ctx, Which::Security, &c) {
-                crate::log_error!("Security log: cannot queue a console-disconnect alert ({e}); will retry");
+                crate::log_error!("Security log: cannot queue a held alert ({e}); will retry");
                 due.push_front(h);
                 self.logon.requeue(due.into());
                 return false;
