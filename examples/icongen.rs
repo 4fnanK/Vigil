@@ -17,9 +17,21 @@
 //! frames use hand-hinted geometry (shield edges on the pixel grid, a larger eye) so they stay
 //! crisp in the notification area.
 //!
-//! Every frame is a 32-bit RGBA PNG. The PNG container (chunks, CRC-32, row filters) and the zlib
-//! wrapper (header + Adler-32) are written here; only the DEFLATE step uses `miniz_oxide` (a
-//! dev-dependency, never linked into the release binaries).
+//! Frames of 48 px and smaller are stored as uncompressed 32-bit DIBs (`BITMAPINFOHEADER`, BGRA
+//! with straight alpha, plus the 1-bit AND mask); the 64, 128 and 256 px frames are 32-bit RGBA
+//! PNGs. The split is about memory, not file size: user32 decodes a PNG icon frame through WIC,
+//! which maps `windowscodecs.dll` and `iconcodecservice.dll` into the calling process for good.
+//! The tray loads its notification-area icons (`SM_CXSMICON`: 16–48 px up to 300 % scaling) at
+//! start, so PNG frames there cost it about 0.3 MB private memory and 2 MB working set for its
+//! whole life; a DIB frame is decoded by user32 itself. The large frames are drawn by Explorer
+//! (file icon, in its own process) and reach the tray only above 300 % scaling, so they stay PNG
+//! to keep the executable small. Both encodings carry the same pixels, and the AND mask is set
+//! exactly where alpha is 0, which is the mask user32 derives from a PNG frame, so the icon
+//! handles are the same as with PNG frames.
+//!
+//! The PNG container (chunks, CRC-32, row filters) and the zlib wrapper (header + Adler-32) are
+//! written here; only the DEFLATE step uses `miniz_oxide` (a dev-dependency, never linked into the
+//! release binaries).
 //!
 //! The `.res` writer in `build.rs` is compiled into this example's test target too, so the
 //! generated icons are verified against the code that embeds them (`cargo test --example icongen`).
@@ -37,6 +49,8 @@ type AppResult<T> = Result<T, Box<dyn Error>>;
 const NORMAL_SIZES: [u32; 9] = [16, 20, 24, 32, 40, 48, 64, 128, 256];
 /// Frames of `vigil-off.ico` (tray only).
 const OFF_SIZES: [u32; 6] = [16, 20, 24, 32, 40, 48];
+/// Largest frame written as an uncompressed DIB; larger frames are PNG (see the module docs).
+const DIB_MAX_SIZE: u32 = 48;
 /// Supersampling grid per pixel axis (8x8 = 64 coverage samples per pixel).
 const SUPERSAMPLE: u32 = 8;
 
@@ -782,7 +796,7 @@ fn contact_sheet(normal: &[Image], off: &[Image]) -> AppResult<Image> {
 }
 
 // ---------------------------------------------------------------------------------------------
-// PNG / zlib / ICO encoding.
+// PNG / zlib / DIB / ICO encoding.
 // ---------------------------------------------------------------------------------------------
 
 const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
@@ -915,29 +929,85 @@ fn write_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
     out.extend_from_slice(&crc32(&[kind, data]).to_be_bytes());
 }
 
-/// Builds an `.ico` file whose frames are PNG images (supported by Windows Vista and later).
+/// `BITMAPINFOHEADER.biSize`. A DIB icon frame starts with it, which is how `res::parse_ico` in
+/// `build.rs` tells it from a PNG frame.
+const BITMAPINFOHEADER_LEN: u32 = 40;
+/// `BITMAPINFOHEADER.biCompression` for uncompressed pixels.
+const BI_RGB: u32 = 0;
+
+/// Bytes per row of the 1-bit AND mask: one bit per pixel, rows padded to a DWORD.
+fn and_mask_stride(width: u32) -> usize {
+    (width as usize).div_ceil(32) * 4
+}
+
+/// Encodes an RGBA8 image as an icon DIB: a `BITMAPINFOHEADER` (32 bpp, `BI_RGB`, `biHeight`
+/// twice the image height because the AND mask follows the colour rows), the colour (XOR) bitmap
+/// as bottom-up BGRA rows with straight alpha, then the AND mask, also bottom-up, MSB = leftmost
+/// pixel. A mask bit is set exactly where alpha is 0: user32 ignores the mask when it draws an icon
+/// with an alpha channel, but it is what the icon handle carries, and this is the mask user32
+/// builds itself when it loads the same pixels from a PNG frame (measured with
+/// `CreateIconFromResourceEx` + `GetIconInfo`), so code that draws through the mask sees no change.
+fn encode_dib(img: &Image) -> Vec<u8> {
+    let stride = img.width as usize * 4;
+    let mask_stride = and_mask_stride(img.width);
+    let pixels_len = stride * img.height as usize + mask_stride * img.height as usize;
+    let mut out = Vec::with_capacity(BITMAPINFOHEADER_LEN as usize + pixels_len);
+    // Frames are at most 256 px (checked by `encode_ico`), so none of these casts can truncate.
+    out.extend_from_slice(&BITMAPINFOHEADER_LEN.to_le_bytes()); // biSize
+    out.extend_from_slice(&(img.width as i32).to_le_bytes()); // biWidth
+    out.extend_from_slice(&(2 * img.height as i32).to_le_bytes()); // biHeight: XOR + AND bitmap
+    out.extend_from_slice(&1u16.to_le_bytes()); // biPlanes
+    out.extend_from_slice(&32u16.to_le_bytes()); // biBitCount
+    out.extend_from_slice(&BI_RGB.to_le_bytes()); // biCompression
+    out.extend_from_slice(&(pixels_len as u32).to_le_bytes()); // biSizeImage
+    out.extend_from_slice(&[0; 16]); // biXPelsPerMeter, biYPelsPerMeter, biClrUsed, biClrImportant
+    let rows_bottom_up = || img.rgba.chunks_exact(stride.max(1)).rev();
+    for row in rows_bottom_up() {
+        for &[r, g, b, a] in row.as_chunks::<4>().0 {
+            out.extend_from_slice(&[b, g, r, a]);
+        }
+    }
+    for row in rows_bottom_up() {
+        let mut mask = vec![0u8; mask_stride];
+        for (x, &[.., alpha]) in row.as_chunks::<4>().0.iter().enumerate() {
+            if alpha == 0 {
+                mask[x / 8] |= 0x80 >> (x % 8);
+            }
+        }
+        out.extend_from_slice(&mask);
+    }
+    out
+}
+
+/// One frame's image data: an uncompressed DIB up to [`DIB_MAX_SIZE`], PNG above (module docs).
+fn encode_frame(img: &Image) -> Vec<u8> {
+    if img.width <= DIB_MAX_SIZE { encode_dib(img) } else { encode_png(img) }
+}
+
+/// Builds an `.ico` file: DIB frames up to [`DIB_MAX_SIZE`], PNG frames above it (Windows Vista
+/// and later read both kinds from one file).
 fn encode_ico(frames: &[Image]) -> AppResult<Vec<u8>> {
     let count = u16::try_from(frames.len()).map_err(|_| "too many icon frames")?;
-    let pngs: Vec<Vec<u8>> = frames.iter().map(encode_png).collect();
+    if let Some(img) = frames.iter().find(|i| i.width != i.height || i.width == 0 || i.width > 256) {
+        return Err(format!("invalid icon frame {}x{}", img.width, img.height).into());
+    }
+    let encoded: Vec<Vec<u8>> = frames.iter().map(encode_frame).collect();
     let mut out = Vec::new();
     out.extend_from_slice(&0u16.to_le_bytes()); // reserved
     out.extend_from_slice(&1u16.to_le_bytes()); // type: icon
     out.extend_from_slice(&count.to_le_bytes());
     let mut offset = 6 + 16 * frames.len();
-    for (img, png) in frames.iter().zip(&pngs) {
-        if img.width != img.height || img.width == 0 || img.width > 256 {
-            return Err(format!("invalid icon frame {}x{}", img.width, img.height).into());
-        }
+    for (img, data) in frames.iter().zip(&encoded) {
         let dim = if img.width == 256 { 0 } else { img.width as u8 };
         out.extend_from_slice(&[dim, dim, 0, 0]); // width, height, palette size, reserved
         out.extend_from_slice(&1u16.to_le_bytes()); // planes
         out.extend_from_slice(&32u16.to_le_bytes()); // bits per pixel
-        out.extend_from_slice(&u32::try_from(png.len())?.to_le_bytes());
+        out.extend_from_slice(&u32::try_from(data.len())?.to_le_bytes());
         out.extend_from_slice(&u32::try_from(offset)?.to_le_bytes());
-        offset += png.len();
+        offset += data.len();
     }
-    for png in &pngs {
-        out.extend_from_slice(png);
+    for data in &encoded {
+        out.extend_from_slice(data);
     }
     Ok(out)
 }
@@ -1012,6 +1082,55 @@ mod tests {
         img
     }
 
+    /// Decodes a DIB produced by [`encode_dib`]; checks every header field, the exact length, the
+    /// AND mask (set exactly where alpha is 0, padding bits clear) and returns the pixels.
+    fn decode_dib(dib: &[u8]) -> Image {
+        let u32_at = |at: usize| u32::from_le_bytes(dib[at..at + 4].try_into().unwrap());
+        let u16_at = |at: usize| u16::from_le_bytes(dib[at..at + 2].try_into().unwrap());
+        assert_eq!(u32_at(0), BITMAPINFOHEADER_LEN, "biSize");
+        let (width, double_height) = (u32_at(4), u32_at(8));
+        assert_eq!(double_height % 2, 0, "biHeight must cover the XOR and the AND bitmap");
+        let height = double_height / 2;
+        assert_eq!((u16_at(12), u16_at(14), u32_at(16)), (1, 32, BI_RGB), "planes, bpp, compression");
+        let stride = width as usize * 4;
+        let mask_stride = and_mask_stride(width);
+        let (xor_len, and_len) = (stride * height as usize, mask_stride * height as usize);
+        assert_eq!(u32_at(20) as usize, xor_len + and_len, "biSizeImage");
+        assert!(dib[24..40].iter().all(|&b| b == 0), "resolution and colour table fields must be 0");
+        assert_eq!(dib.len(), 40 + xor_len + and_len, "DIB length");
+        let (xor, and) = dib[40..].split_at(xor_len);
+        let mut img = Image::new(width, height);
+        for y in 0..height {
+            // Bottom-up: the first stored row is the bottom one.
+            let (src, mask) = ((height - 1 - y) as usize * stride, (height - 1 - y) as usize * mask_stride);
+            for x in 0..width {
+                let i = src + x as usize * 4;
+                let px = [xor[i + 2], xor[i + 1], xor[i], xor[i + 3]];
+                let bit = and[mask + x as usize / 8] & (0x80 >> (x % 8)) != 0;
+                assert_eq!(bit, px[3] == 0, "AND mask bit at ({x}, {y}) for alpha {}", px[3]);
+                img.set_pixel(x, y, px);
+            }
+            for x in width as usize..mask_stride * 8 {
+                assert_eq!(and[mask + x / 8] & (0x80 >> (x % 8)), 0, "AND mask padding bit {x} in row {y}");
+            }
+        }
+        img
+    }
+
+    /// Decodes one icon frame, PNG or DIB; frames up to [`DIB_MAX_SIZE`] must be DIBs, larger
+    /// ones PNG.
+    fn decode_frame(data: &[u8], size: u32) -> Image {
+        let img = if size <= DIB_MAX_SIZE {
+            assert!(!data.starts_with(&PNG_SIGNATURE), "{size} px frame must be a DIB, not PNG");
+            decode_dib(data)
+        } else {
+            assert!(data.starts_with(&PNG_SIGNATURE), "{size} px frame must be PNG");
+            decode_png(data)
+        };
+        assert_eq!((img.width, img.height), (size, size));
+        img
+    }
+
     fn noisy_image(w: u32, h: u32) -> Image {
         let mut img = Image::new(w, h);
         let mut state = 0x1234_5678u32;
@@ -1056,6 +1175,37 @@ mod tests {
         }
         let logo = render(24, &logo_layers(24, Variant::Normal));
         assert_eq!(decode_png(&encode_png(&logo)), logo);
+    }
+
+    #[test]
+    fn dib_round_trips() {
+        // Widths below, at and above one mask DWORD (32 px), and every DIB size of the icons.
+        for (w, h) in [(1, 1), (3, 5), (16, 16), (20, 20), (24, 24), (32, 32), (33, 7), (40, 40), (48, 48)] {
+            let img = noisy_image(w, h);
+            assert!(img.rgba.as_chunks::<4>().0.iter().any(|px| px[3] == 0), "{w}x{h}: no transparent pixel to mask");
+            assert_eq!(decode_dib(&encode_dib(&img)), img, "{w}x{h}");
+        }
+        let logo = render(20, &logo_layers(20, Variant::Stopped));
+        assert_eq!(decode_dib(&encode_dib(&logo)), logo);
+    }
+
+    #[test]
+    fn dib_layout_is_bottom_up_bgra_with_alpha_mask() {
+        // Top row: opaque red, fully transparent; bottom row: half-transparent blue, opaque white.
+        let mut img = Image::new(2, 2);
+        img.set_pixel(0, 0, [255, 0, 0, 255]);
+        img.set_pixel(1, 0, [0, 0, 0, 0]);
+        img.set_pixel(0, 1, [0, 0, 255, 128]);
+        img.set_pixel(1, 1, [255, 255, 255, 255]);
+        let dib = encode_dib(&img);
+        assert_eq!(&dib[..16], &[40, 0, 0, 0, 2, 0, 0, 0, 4, 0, 0, 0, 1, 0, 32, 0]);
+        assert_eq!(&dib[16..24], &[0, 0, 0, 0, 24, 0, 0, 0]); // BI_RGB, 16 colour + 8 mask bytes
+        assert_eq!(&dib[40..48], &[255, 0, 0, 128, 255, 255, 255, 255], "bottom row first, as BGRA");
+        assert_eq!(&dib[48..56], &[0, 0, 255, 255, 0, 0, 0, 0], "then the top row");
+        assert_eq!(&dib[56..], &[0, 0, 0, 0, 0b0100_0000, 0, 0, 0], "mask: bottom row opaque, top right clear");
+        // Mask rows are DWORD padded: 1 to 32 px take 4 bytes per row, 33 to 64 px take 8.
+        assert_eq!((and_mask_stride(1), and_mask_stride(32), and_mask_stride(33), and_mask_stride(48)), (4, 4, 8, 8));
+        assert_eq!(encode_dib(&Image::new(20, 20)).len(), 40 + 20 * 20 * 4 + 20 * 4);
     }
 
     #[test]
@@ -1199,9 +1349,8 @@ mod tests {
                         assert!(white.iter().take(3).all(|&v| v > 200), "{size}px: eye white {white:?}");
                     }
                     Variant::Stopped => {
-                        let grey =
-                            |px: &[u8]| px.iter().take(3).max().unwrap() - px.iter().take(3).min().unwrap() <= 30;
-                        assert!(img.rgba.chunks_exact(4).all(grey), "{size}px: stopped icon must be grey");
+                        let grey = |px: &[u8; 4]| px[..3].iter().max().unwrap() - px[..3].iter().min().unwrap() <= 30;
+                        assert!(img.rgba.as_chunks::<4>().0.iter().all(grey), "{size}px: stopped icon must be grey");
                         let lid = at(g.eye.x, g.eye.y + g.eye_h * 0.17);
                         assert!(lid[0] > 200 && lid[3] == 255, "{size}px: closed eye {lid:?}");
                     }
@@ -1212,19 +1361,22 @@ mod tests {
 
     #[test]
     fn ico_container_is_valid_and_embeddable() {
-        // A synthetic 256 px frame keeps the test fast; it still exercises the "0 means 256" rule.
+        // Synthetic 64 and 256 px frames keep the test fast; they still exercise the DIB / PNG
+        // boundary and the "0 means 256" rule.
         let mut frames: Vec<Image> = [16u32, 48].iter().map(|&s| render(s, &logo_layers(s, Variant::Normal))).collect();
+        frames.push(noisy_image(64, 64));
         frames.push(noisy_image(256, 256));
         let ico = encode_ico(&frames).unwrap();
-        assert_eq!(&ico[..6], &[0, 0, 1, 0, 3, 0]);
+        assert_eq!(&ico[..6], &[0, 0, 1, 0, 4, 0]);
         let parsed = build_script::res::parse_ico(&ico).unwrap();
-        assert_eq!(parsed.iter().map(|i| i.width).collect::<Vec<_>>(), vec![16, 48, 0]);
+        assert_eq!(parsed.iter().map(|i| i.width).collect::<Vec<_>>(), vec![16, 48, 64, 0]);
         for (img, frame) in parsed.iter().zip(&frames) {
-            assert_eq!((img.planes, img.bit_count), (1, 32));
-            assert_eq!(&decode_png(&img.data), frame);
+            assert_eq!((img.height, img.color_count, img.planes, img.bit_count), (img.width, 0, 1, 32));
+            assert_eq!(&decode_frame(&img.data, frame.width), frame);
         }
         assert!(encode_ico(&[Image::new(300, 300)]).is_err());
         assert!(encode_ico(&[Image::new(16, 8)]).is_err());
+        assert!(encode_ico(&[Image::new(0, 0)]).is_err());
     }
 
     #[test]
@@ -1236,9 +1388,10 @@ mod tests {
         assert_eq!(dims(&normal), vec![16, 20, 24, 32, 40, 48, 64, 128, 0]);
         assert_eq!(dims(&off), vec![16, 20, 24, 32, 40, 48]);
         for img in normal.iter().chain(&off) {
-            let decoded = decode_png(&img.data);
-            let expected = if img.width == 0 { 256 } else { u32::from(img.width) };
-            assert_eq!((decoded.width, decoded.height), (expected, expected));
+            // Small frames must be DIBs (no WIC in the tray), large ones PNG; see the module docs.
+            let size = if img.width == 0 { 256 } else { u32::from(img.width) };
+            assert_eq!((img.planes, img.bit_count), (1, 32));
+            decode_frame(&img.data, size);
         }
         let res = build_script::res::build_res(&[&normal, &off], b"version", b"manifest").unwrap();
         let parsed = build_script::res::parse_res(&res).unwrap();
