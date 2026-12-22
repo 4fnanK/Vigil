@@ -23,6 +23,12 @@
 //!   the sender/bot replies run on different threads).
 //! * **Retry**: exactly once, on a fresh connection, and only when a *reused* connection failed
 //!   before any response byte arrived (the classic "server closed the idle connection" race).
+//! * **Large bodies** (uploads): a body over [`INLINE_BODY_MAX`] is written straight from the
+//!   caller's slice (never copied; SChannel encrypts it in 16 KB records into its own reused
+//!   buffer) in [`UPLOAD_SLICE`] slices. Each slice must make progress within the send limit
+//!   (15 s), so a dead link fails as fast as for a small request, while the whole body gets a
+//!   budget that grows with its size ([`super::http::send_limit`]), so a slow but working uplink
+//!   is not cut off.
 //! * Errors never contain the host or the path (the Telegram path carries the bot token), and the
 //!   plaintext request buffer is wiped after each write.
 
@@ -43,7 +49,10 @@ use windows_sys::Win32::Networking::WinSock::{
 };
 use windows_sys::Win32::System::Threading::WaitForSingleObject;
 
-use super::http::{HttpError, HttpResponse, Interruptible, MAX_RESPONSE_BYTES, io_error};
+use super::http::{
+    CONTENT_TYPE_JSON, HttpError, HttpResponse, Interruptible, LARGE_BODY, MAX_RESPONSE_BYTES, SEND_BASE, io_error,
+    send_limit,
+};
 use super::http1::{self, Limits, ReadError};
 use crate::util::win::OwnedEvent;
 
@@ -59,12 +68,16 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const CONNECT_TOTAL: Duration = Duration::from_secs(30);
 /// TLS handshake limit.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
-/// Request upload limit.
-const SEND_TIMEOUT: Duration = Duration::from_secs(15);
+/// Request upload limit; for a large body, the longest time one [`UPLOAD_SLICE`] may take.
+const SEND_TIMEOUT: Duration = SEND_BASE;
 /// At most this many resolved addresses are tried.
 const MAX_ADDRESSES: usize = 8;
-/// Bodies up to this size are sent in the same TLS write as the head.
-const INLINE_BODY_MAX: usize = 16 * 1024;
+/// Bodies up to this size are sent in the same TLS write as the head (and keep the fixed send
+/// limit); larger ones are written from the caller's slice with a size-scaled budget.
+const INLINE_BODY_MAX: usize = LARGE_BODY;
+/// A large body is written in slices of this size; each must be accepted by the socket within
+/// [`Timeouts::send`] (four TLS records, about 0.5 s at 1 Mbit/s).
+const UPLOAD_SLICE: usize = 64 * 1024;
 /// Per-connection buffers that grew beyond this are released after the request.
 const SHRINK_ABOVE: usize = 64 * 1024;
 
@@ -76,7 +89,11 @@ pub(crate) struct Timeouts {
     /// All addresses together.
     pub connect_total: Duration,
     pub handshake: Duration,
+    /// Writing the head and a small body; for a large body, each [`UPLOAD_SLICE`] (a no-progress
+    /// limit).
     pub send: Duration,
+    /// Writing the whole request (equal to `send` unless the body is large).
+    pub send_total: Duration,
     /// From the end of the request to the end of the response.
     pub receive: Duration,
 }
@@ -86,13 +103,25 @@ impl Timeouts {
     /// request, e.g. during shutdown, cannot hang longer than asked in any phase). Never zero.
     pub(crate) fn for_receive(timeout: Duration) -> Self {
         let receive = timeout.max(Duration::from_millis(1));
+        let send = SEND_TIMEOUT.min(receive);
         Self {
             connect: CONNECT_TIMEOUT.min(receive),
             connect_total: CONNECT_TOTAL.min(receive),
             handshake: HANDSHAKE_TIMEOUT.min(receive),
-            send: SEND_TIMEOUT.min(receive),
+            send,
+            send_total: send,
             receive,
         }
+    }
+
+    /// [`Timeouts::for_receive`] for a request with a `body_len`-byte body. A body larger than
+    /// [`INLINE_BODY_MAX`] gets a total send budget that grows with its size and is not capped by
+    /// `timeout` (an upload passes the time it waits for the reply, not for the upload); each
+    /// [`UPLOAD_SLICE`] keeps the ordinary `send` limit.
+    pub(crate) fn for_request(timeout: Duration, body_len: usize) -> Self {
+        let mut t = Self::for_receive(timeout);
+        t.send_total = send_limit(t.send, body_len);
+        t
     }
 }
 
@@ -132,11 +161,9 @@ impl DirectError {
         Self { phase, error }
     }
 
+    /// Stopped by an interrupt ([`HttpError::is_cancelled`] recognises it).
     fn cancelled() -> Self {
-        Self::new(
-            Phase::Cancelled,
-            HttpError::Network { code: 995, message: "request cancelled (network change, resume or stop)".into() },
-        )
+        Self::new(Phase::Cancelled, HttpError::cancelled())
     }
 
     fn local(message: &str) -> Self {
@@ -275,6 +302,23 @@ impl Read for Sock {
     }
 }
 
+/// A writer whose waits end at a deadline the sender can move (per upload slice).
+trait SendDeadline: Write {
+    fn set_deadline(&mut self, at: Instant);
+}
+
+impl SendDeadline for Sock {
+    fn set_deadline(&mut self, at: Instant) {
+        self.deadline = at;
+    }
+}
+
+impl SendDeadline for TlsStream<Sock> {
+    fn set_deadline(&mut self, at: Instant) {
+        self.get_mut().deadline = at;
+    }
+}
+
 impl Write for Sock {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         loop {
@@ -303,6 +347,8 @@ pub(crate) struct Request<'a> {
     pub port: u16,
     pub path: &'a str,
     pub user_agent: &'a str,
+    /// Checked by [`http1::valid_header_value`].
+    pub content_type: &'a str,
     pub body: &'a [u8],
 }
 
@@ -493,14 +539,22 @@ impl Exchange for TlsConn {
     }
 
     fn round_trip(&mut self, req: &Request<'_>, t: &Timeouts) -> Result<http1::Response, ExchangeError> {
-        self.tls.get_mut().deadline = Instant::now() + t.send;
+        let started = Instant::now();
         self.out.clear();
-        http1::write_request_head(&mut self.out, req.host, req.port, req.path, req.user_agent, req.body.len());
+        http1::write_request_head(
+            &mut self.out,
+            req.host,
+            req.port,
+            req.path,
+            req.user_agent,
+            req.content_type,
+            req.body.len(),
+        );
         let inline = req.body.len() <= INLINE_BODY_MAX;
         if inline {
             self.out.extend_from_slice(req.body);
         }
-        let sent = send_all(&mut self.tls, &self.out, if inline { &[] } else { req.body });
+        let sent = send_all(&mut self.tls, &self.out, if inline { &[] } else { req.body }, t, started);
         wipe(&mut self.out);
         sent.map_err(ExchangeError::Send)?;
         // From here on an `UntilSent` request is no longer stopped by an interrupt.
@@ -515,10 +569,17 @@ impl Exchange for TlsConn {
     }
 }
 
-fn send_all<W: Write>(w: &mut W, head: &[u8], body: &[u8]) -> io::Result<()> {
+/// Write `head`, then `body` in [`UPLOAD_SLICE`] slices, all within `started + t.send_total`.
+/// The head gets `t.send`; every slice gets a fresh `t.send` from the moment it starts, so a stalled
+/// link fails after `t.send` without progress, while a slow one may use the whole budget. The body
+/// is borrowed slice by slice (the TLS layer encrypts each 16 KB record into its own buffer).
+fn send_all<W: SendDeadline>(w: &mut W, head: &[u8], body: &[u8], t: &Timeouts, started: Instant) -> io::Result<()> {
+    let end = started + t.send_total;
+    w.set_deadline((started + t.send).min(end));
     w.write_all(head)?;
-    if !body.is_empty() {
-        w.write_all(body)?;
+    for slice in body.chunks(UPLOAD_SLICE) {
+        w.set_deadline((Instant::now() + t.send).min(end));
+        w.write_all(slice)?;
     }
     w.flush()
 }
@@ -660,10 +721,12 @@ impl<D: Dialer> Engine<D> {
         lock(&self.state)
     }
 
+    /// POST `body` as `content_type` (see [`DirectClient::post_classified`]).
     pub(crate) fn post(
         &self,
         host: &str,
         path: &str,
+        content_type: &str,
         body: &[u8],
         timeout: Duration,
         when: Interruptible,
@@ -671,8 +734,11 @@ impl<D: Dialer> Engine<D> {
         if !http1::valid_host(host) || !http1::valid_path(path) {
             return Err(DirectError::local("invalid request target"));
         }
-        let t = Timeouts::for_receive(timeout);
-        let req = Request { host, port: self.port, path, user_agent: &self.user_agent, body };
+        if !http1::valid_header_value(content_type) {
+            return Err(DirectError::local("invalid content type"));
+        }
+        let t = Timeouts::for_request(timeout, body.len());
+        let req = Request { host, port: self.port, path, user_agent: &self.user_agent, content_type, body };
         let lease = self.acquire(host, &t)?;
         let reused = lease.reused;
         match self.run(lease, &req, &t, when) {
@@ -844,18 +910,22 @@ impl DirectClient {
     /// wait for the response (connect/handshake/send use 15 s each, capped at `timeout`).
     /// [`DirectClient::interrupt`] may stop it at any point ([`Interruptible::Always`]).
     pub fn post_json(&self, host: &str, path: &str, body: &[u8], timeout: Duration) -> Result<HttpResponse, HttpError> {
-        self.post_classified(host, path, body, timeout, Interruptible::Always).map_err(|e| e.error)
+        self.post_classified(host, path, CONTENT_TYPE_JSON, body, timeout, Interruptible::Always).map_err(|e| e.error)
     }
 
+    /// HTTPS POST `body` as `content_type` (1..=256 bytes of visible ASCII and spaces, otherwise
+    /// refused locally) with the failure phase for backend selection. A body larger than
+    /// [`INLINE_BODY_MAX`] gets a size-scaled send budget ([`Timeouts::for_request`]).
     pub(crate) fn post_classified(
         &self,
         host: &str,
         path: &str,
+        content_type: &str,
         body: &[u8],
         timeout: Duration,
         when: Interruptible,
     ) -> Result<HttpResponse, DirectError> {
-        self.engine.post(host, path, body, timeout, when)
+        self.engine.post(host, path, content_type, body, timeout, when)
     }
 
     /// Stop the requests in flight at once (they fail with a "cancelled" error) and close the
@@ -903,16 +973,39 @@ mod tests {
         assert_eq!(long.connect, Duration::from_secs(15));
         assert_eq!(long.connect_total, Duration::from_secs(30));
         assert_eq!(
-            (long.handshake, long.send, long.receive),
-            (HANDSHAKE_TIMEOUT, SEND_TIMEOUT, Duration::from_secs(65))
+            (long.handshake, long.send, long.send_total, long.receive),
+            (HANDSHAKE_TIMEOUT, SEND_TIMEOUT, SEND_TIMEOUT, Duration::from_secs(65))
         );
         let short = Timeouts::for_receive(Duration::from_secs(3));
         assert!(
-            [short.connect, short.connect_total, short.handshake, short.send, short.receive]
+            [short.connect, short.connect_total, short.handshake, short.send, short.send_total, short.receive]
                 .iter()
                 .all(|d| *d == Duration::from_secs(3))
         );
         assert_eq!(Timeouts::for_receive(Duration::ZERO).receive, Duration::from_millis(1));
+    }
+
+    #[test]
+    fn request_timeouts_scale_the_send_budget_with_large_bodies() {
+        let timeout = Duration::from_secs(60);
+        // small bodies: exactly the receive-based limits
+        for len in [0, 2, INLINE_BODY_MAX] {
+            assert_eq!(Timeouts::for_request(timeout, len), Timeouts::for_receive(timeout), "{len}");
+        }
+        // large bodies: same per-slice limit, a total that grows with the size (not capped by the
+        // 60 s receive timeout)
+        let photo = Timeouts::for_request(timeout, 2 * 1000 * 1000);
+        assert_eq!(photo.send, SEND_TIMEOUT);
+        assert_eq!(photo.send_total, super::super::http::send_budget(2 * 1000 * 1000));
+        assert!(photo.send_total > timeout, "{photo:?}");
+        assert_eq!(photo.receive, timeout);
+        let small_photo = Timeouts::for_request(timeout, INLINE_BODY_MAX + 1);
+        assert!(small_photo.send_total > SEND_TIMEOUT && small_photo.send_total < Duration::from_secs(17));
+        let huge = Timeouts::for_request(timeout, 50 * 1024 * 1024);
+        assert_eq!(huge.send_total, super::super::http::MAX_SEND_BUDGET);
+        // a short (stop-time) request stays short: only the size allowance is added
+        let short = Timeouts::for_request(Duration::from_secs(3), 32 * 1024);
+        assert_eq!((short.send, short.send_total), (Duration::from_secs(3), Duration::from_secs(5)));
     }
 
     #[test]
@@ -1074,6 +1167,7 @@ mod tests {
         replies: VecDeque<Reply>,
         ctl: Arc<CancelCtl>,
         log: Arc<Mutex<Vec<(u32, String)>>>,
+        content_types: Arc<Mutex<Vec<String>>>,
     }
 
     impl Exchange for MockConn {
@@ -1083,6 +1177,8 @@ mod tests {
 
         fn round_trip(&mut self, req: &Request<'_>, _t: &Timeouts) -> Result<http1::Response, ExchangeError> {
             assert!(req.path.starts_with('/'));
+            assert!(http1::valid_header_value(req.content_type), "{:?}", req.content_type);
+            self.content_types.lock().unwrap().push(req.content_type.to_owned());
             let reply = self.replies.pop_front().unwrap_or(Reply::NoBytes);
             let fail = |kind, received_any| Err(ExchangeError::Receive(http1::ResponseError { kind, received_any }));
             self.log.lock().unwrap().push((self.id, req.path.to_owned()));
@@ -1128,11 +1224,17 @@ mod tests {
         script: Mutex<VecDeque<Scripted>>,
         next_id: AtomicU32,
         log: Arc<Mutex<Vec<(u32, String)>>>,
+        content_types: Arc<Mutex<Vec<String>>>,
     }
 
     impl MockDialer {
         fn new(script: Vec<Scripted>) -> Self {
-            Self { script: Mutex::new(script.into()), next_id: AtomicU32::new(1), log: Arc::default() }
+            Self {
+                script: Mutex::new(script.into()),
+                next_id: AtomicU32::new(1),
+                log: Arc::default(),
+                content_types: Arc::default(),
+            }
         }
     }
 
@@ -1148,6 +1250,7 @@ mod tests {
                     replies: replies.into(),
                     ctl: ctl.clone(),
                     log: self.log.clone(),
+                    content_types: self.content_types.clone(),
                 }),
                 Err(phase) => Err(DirectError::new(phase, HttpError::Other("mock dial failure".into()))),
             }
@@ -1163,7 +1266,7 @@ mod tests {
     }
 
     fn post_with(e: &Engine<MockDialer>, when: Interruptible) -> Result<HttpResponse, DirectError> {
-        e.post("api.telegram.org", "/botX/getMe", b"{}", Duration::from_secs(5), when)
+        e.post("api.telegram.org", "/botX/getMe", CONTENT_TYPE_JSON, b"{}", Duration::from_secs(5), when)
     }
 
     fn served_by(e: &Engine<MockDialer>) -> Vec<u32> {
@@ -1261,11 +1364,50 @@ mod tests {
     fn invalid_targets_are_refused_locally() {
         let e = engine(vec![Ok((true, vec![OK]))]);
         for (host, path) in [("api.telegram.org", "/a b"), ("api.telegram.org", "x"), ("bad host", "/x"), ("", "/x")] {
-            let err = e.post(host, path, b"", Duration::from_secs(1), Interruptible::Always).unwrap_err();
+            let err =
+                e.post(host, path, CONTENT_TYPE_JSON, b"", Duration::from_secs(1), Interruptible::Always).unwrap_err();
             assert_eq!(err.phase, Phase::Local);
             assert_eq!(err.error.to_string(), "invalid request target");
         }
+        for ct in ["", "text/plain\r\nX-Injected: 1", "a\nb"] {
+            let err = e
+                .post("api.telegram.org", "/botX/sendPhoto", ct, b"x", Duration::from_secs(1), Interruptible::UntilSent)
+                .unwrap_err();
+            assert_eq!(err.phase, Phase::Local);
+            assert_eq!(err.error.to_string(), "invalid content type");
+        }
         assert_eq!(e.dials.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn the_content_type_reaches_the_connection() {
+        let e = engine(vec![Ok((true, vec![OK, OK]))]);
+        post(&e).unwrap();
+        let multipart = "multipart/form-data; boundary=vigil-0123456789abcdef0123456789abcdef";
+        e.post(
+            "api.telegram.org",
+            "/botX/sendPhoto",
+            multipart,
+            &[7u8; 100],
+            Duration::from_secs(5),
+            Interruptible::UntilSent,
+        )
+        .unwrap();
+        assert_eq!(*e.dialer.content_types.lock().unwrap(), vec![CONTENT_TYPE_JSON.to_owned(), multipart.to_owned()]);
+    }
+
+    #[test]
+    fn an_interrupted_upload_is_reported_as_cancelled() {
+        // The error a caller sees for an `UntilSent` request stopped while sending: recognisable,
+        // so `sendPhoto` can repeat it once without risking a duplicate.
+        let e = Arc::new(engine(vec![Ok((true, vec![Reply::StallSending])), Ok((true, vec![OK]))]));
+        let (result, _) = interrupt_during(&e, Interruptible::UntilSent);
+        let err = result.unwrap_err();
+        assert_eq!(err.phase, Phase::Cancelled);
+        assert!(err.error.is_cancelled(), "{err:?}");
+        // a sent request that timed out is not "cancelled" (it may have reached the server)
+        let e = engine(vec![Ok((true, vec![Reply::Timeout]))]);
+        assert!(!post(&e).unwrap_err().error.is_cancelled());
     }
 
     #[test]
@@ -1385,7 +1527,14 @@ mod tests {
             let t = Instant::now();
             // `UntilSent`: even a send-protected request is stopped while it is still connecting
             (
-                c2.post_classified("127.0.0.1", "/x", b"{}", Duration::from_secs(30), Interruptible::UntilSent),
+                c2.post_classified(
+                    "127.0.0.1",
+                    "/x",
+                    CONTENT_TYPE_JSON,
+                    b"{}",
+                    Duration::from_secs(30),
+                    Interruptible::UntilSent,
+                ),
                 t.elapsed(),
             )
         });
@@ -1403,7 +1552,14 @@ mod tests {
         let (port, server, done) = silent_server();
         let client = DirectClient::with_port("Test/1.0", port);
         let t = Instant::now();
-        let r = client.post_classified("127.0.0.1", "/x", b"{}", Duration::from_millis(400), Interruptible::Always);
+        let r = client.post_classified(
+            "127.0.0.1",
+            "/x",
+            CONTENT_TYPE_JSON,
+            b"{}",
+            Duration::from_millis(400),
+            Interruptible::Always,
+        );
         let took = t.elapsed();
         done.store(true, Ordering::Relaxed);
         server.join().unwrap();
@@ -1421,7 +1577,7 @@ mod tests {
         }; // listener dropped: connection refused
         let client = DirectClient::with_port("Test/1.0", port);
         let err = client
-            .post_classified("127.0.0.1", "/x", b"{}", Duration::from_secs(5), Interruptible::Always)
+            .post_classified("127.0.0.1", "/x", CONTENT_TYPE_JSON, b"{}", Duration::from_secs(5), Interruptible::Always)
             .unwrap_err();
         assert_eq!(err.phase, Phase::Connect, "{err:?}");
         assert!(err.phase.is_connect_level());
@@ -1433,7 +1589,7 @@ mod tests {
         let h = std::thread::spawn(move || drop(l.accept()));
         let client = DirectClient::with_port("Test/1.0", port);
         let err = client
-            .post_classified("127.0.0.1", "/x", b"{}", Duration::from_secs(5), Interruptible::Always)
+            .post_classified("127.0.0.1", "/x", CONTENT_TYPE_JSON, b"{}", Duration::from_secs(5), Interruptible::Always)
             .unwrap_err();
         h.join().unwrap();
         assert_eq!(err.phase, Phase::Tls, "{err:?}");
@@ -1520,6 +1676,103 @@ mod tests {
         assert!(sock.write(b"x").is_err());
     }
 
+    /// A connected pair on loopback: the client side wrapped as a [`Sock`] (non-blocking, event
+    /// waits), and the peer as a plain blocking stream.
+    fn sock_pair() -> (Sock, TcpStream) {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let (peer, _) = l.accept().unwrap();
+        let sock = Sock::new(client, CancelCtl::new().unwrap(), Instant::now() + Duration::from_secs(5)).unwrap();
+        (sock, peer)
+    }
+
+    fn upload_timeouts(slice: Duration, total: Duration) -> Timeouts {
+        Timeouts { send: slice, send_total: total, ..Timeouts::for_receive(Duration::from_secs(60)) }
+    }
+
+    /// Peer that reads `chunk` bytes, then pauses `pause`, until EOF; returns the bytes read.
+    fn slow_reader(mut peer: TcpStream, chunk: usize, pause: Duration) -> std::thread::JoinHandle<usize> {
+        std::thread::spawn(move || {
+            let mut buf = vec![0u8; chunk];
+            let mut total = 0;
+            loop {
+                match peer.read(&mut buf) {
+                    Ok(0) | Err(_) => return total,
+                    Ok(n) => total += n,
+                }
+                std::thread::sleep(pause);
+            }
+        })
+    }
+
+    #[test]
+    fn a_stalled_upload_fails_after_the_no_progress_limit() {
+        // The peer accepts the connection and never reads: once the socket buffers are full, the
+        // upload must fail after one no-progress limit, long before its total budget.
+        let (mut sock, peer) = sock_pair();
+        let body = vec![0u8; 64 * 1024 * 1024]; // far more than loopback buffers hold (zero pages: cheap)
+        let t = upload_timeouts(Duration::from_millis(400), Duration::from_secs(60));
+        let started = Instant::now();
+        let e = send_all(&mut sock, b"POST / HTTP/1.1\r\n\r\n", &body, &t, started).unwrap_err();
+        let took = started.elapsed();
+        drop(peer);
+        assert_eq!(e.kind(), io::ErrorKind::TimedOut, "{e:?}");
+        assert!(took >= Duration::from_millis(380) && took < Duration::from_secs(10), "took {took:?}");
+        // it maps to the same caller-facing error as any send time-out, and is never retried
+        let mapped = ExchangeError::Send(e);
+        assert!(!mapped.retry_on_fresh());
+        assert_eq!(exchange_error(mapped).error, HttpError::Timeout);
+    }
+
+    #[test]
+    fn a_slow_upload_that_keeps_moving_outlives_the_no_progress_limit() {
+        // Every slice progresses well within 300 ms, but the whole body takes longer than that.
+        let (mut sock, peer) = sock_pair();
+        let reader = slow_reader(peer, 64 * 1024, Duration::from_millis(15));
+        let body = vec![0xA5u8; 6 * 1024 * 1024];
+        let t = upload_timeouts(Duration::from_millis(300), Duration::from_secs(60));
+        let started = Instant::now();
+        send_all(&mut sock, b"head", &body, &t, started).unwrap();
+        let took = started.elapsed();
+        drop(sock); // EOF for the reader
+        assert_eq!(reader.join().unwrap(), 4 + body.len());
+        assert!(took > t.send, "the transfer must outlast one slice limit to prove anything: {took:?}");
+    }
+
+    #[test]
+    fn a_slow_upload_stops_at_its_total_budget() {
+        let (mut sock, peer) = sock_pair();
+        let reader = slow_reader(peer, 64 * 1024, Duration::from_millis(15));
+        let body = vec![0u8; 64 * 1024 * 1024]; // would take many seconds at the reader's pace
+        let t = upload_timeouts(Duration::from_secs(5), Duration::from_millis(800));
+        let started = Instant::now();
+        let e = send_all(&mut sock, b"head", &body, &t, started).unwrap_err();
+        let took = started.elapsed();
+        drop(sock);
+        reader.join().unwrap();
+        assert_eq!(e.kind(), io::ErrorKind::TimedOut, "{e:?}");
+        assert!(took >= Duration::from_millis(780) && took < Duration::from_secs(4), "took {took:?}");
+    }
+
+    #[test]
+    fn an_interrupt_stops_an_upload_between_records() {
+        // A cancel while the upload waits for socket space ends it at once ("not sent").
+        let (mut sock, peer) = sock_pair();
+        let ctl = sock.ctl.clone();
+        ctl.begin(Interruptible::UntilSent);
+        let body = vec![0u8; 64 * 1024 * 1024];
+        let t = upload_timeouts(Duration::from_secs(10), Duration::from_secs(60));
+        let canceller = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            ctl.cancel();
+        });
+        let started = Instant::now();
+        assert!(send_all(&mut sock, b"head", &body, &t, started).is_err());
+        assert!(started.elapsed() < Duration::from_secs(3), "cancel took {:?}", started.elapsed());
+        canceller.join().unwrap();
+        drop(peer);
+    }
+
     // ---- live checks (no token; run with `cargo test --lib net::direct -- --ignored`) --------
 
     /// (a) Two requests on one pooled connection to the real Bot API.
@@ -1546,13 +1799,22 @@ mod tests {
     fn live_bad_certificates_are_rejected() {
         let c = DirectClient::new("VigilTest/1.0");
         // Control: a valid certificate on the same infrastructure works (any HTTP status).
-        let ok = c.post_classified("badssl.com", "/", b"{}", Duration::from_secs(20), Interruptible::Always);
+        let ok = c.post_classified(
+            "badssl.com",
+            "/",
+            CONTENT_TYPE_JSON,
+            b"{}",
+            Duration::from_secs(20),
+            Interruptible::Always,
+        );
         println!("badssl.com: {:?}", ok.as_ref().map(|r| r.status));
         assert!(ok.is_ok(), "control request failed: {ok:?}");
         for host in
             ["wrong.host.badssl.com", "expired.badssl.com", "self-signed.badssl.com", "untrusted-root.badssl.com"]
         {
-            let err = c.post_classified(host, "/", b"{}", Duration::from_secs(20), Interruptible::Always).unwrap_err();
+            let err = c
+                .post_classified(host, "/", CONTENT_TYPE_JSON, b"{}", Duration::from_secs(20), Interruptible::Always)
+                .unwrap_err();
             println!("{host}: {err:?} -> {}", err.error);
             assert_eq!(err.phase, Phase::Tls, "{host}: {err:?}");
             assert!(err.error.to_string().contains("certificate"), "{host}: {}", err.error);
@@ -1571,7 +1833,15 @@ mod tests {
             let c2 = c.clone();
             let h = std::thread::spawn(move || {
                 let t = Instant::now();
-                (c2.post_classified("httpbin.org", "/delay/3", b"{}", Duration::from_secs(20), when), t.elapsed())
+                let r = c2.post_classified(
+                    "httpbin.org",
+                    "/delay/3",
+                    CONTENT_TYPE_JSON,
+                    b"{}",
+                    Duration::from_secs(20),
+                    when,
+                );
+                (r, t.elapsed())
             });
             std::thread::sleep(Duration::from_millis(1500)); // connected and sent by now
             c.interrupt();
@@ -1594,8 +1864,14 @@ mod tests {
     fn live_tls13_is_negotiated() {
         for (name, protocols) in [("TLS 1.3 only", &[Protocol::Tls13][..]), ("TLS 1.2 only", &[Protocol::Tls12][..])] {
             let e = Engine::new(TlsDialer::with_protocols(protocols), "VigilTest/1.0", HTTPS_PORT);
-            let r =
-                e.post("api.telegram.org", "/botINVALID/getMe", b"{}", Duration::from_secs(20), Interruptible::Always);
+            let r = e.post(
+                "api.telegram.org",
+                "/botINVALID/getMe",
+                CONTENT_TYPE_JSON,
+                b"{}",
+                Duration::from_secs(20),
+                Interruptible::Always,
+            );
             println!("{name}: {:?}", r.as_ref().map(|r| r.status).map_err(|e| e.error.to_string()));
             assert!(r.is_ok(), "{name}: {r:?}");
         }

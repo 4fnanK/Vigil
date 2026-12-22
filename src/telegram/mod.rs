@@ -1,15 +1,17 @@
-//! Telegram Bot API: types, HTTPS client (direct SChannel transport, WinHTTP fallback), UI builders
-//! and the command dispatcher.
+//! Telegram Bot API: types, HTTPS client (direct SChannel transport, WinHTTP fallback), image
+//! uploads, UI builders and the command dispatcher.
 
 pub mod api;
 pub mod bot;
 pub mod janitor;
 pub mod types;
 pub mod ui;
+pub mod upload;
 
 use std::fmt;
 
 use types::InlineKeyboardMarkup;
+use upload::{ImageUpload, SentImage};
 
 /// Telegram API error classification (drives retry/backoff decisions).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -78,6 +80,28 @@ pub trait Telegram: Send + Sync {
     /// does nothing, so implementations without cleanup support need no change.
     fn delete_messages(&self, chat_id: i64, message_ids: &[i64]) -> Result<(), TgError> {
         let _ = (chat_id, message_ids);
+        Ok(())
+    }
+    /// Upload an image with an optional HTML caption (at most 1024 characters after entity
+    /// parsing; longer or oversized captions are shortened, as plain text if need be) and inline
+    /// keyboard: `sendPhoto` when it is within the photo limits and not forced to be a file,
+    /// otherwise (or when Telegram refuses the photo) `sendDocument`. `image` is re-framed in
+    /// place for each attempt, never copied. The default refuses, so implementations without
+    /// upload support need no change.
+    fn send_image(
+        &self,
+        chat_id: i64,
+        image: &mut ImageUpload,
+        caption_html: &str,
+        keyboard: Option<&InlineKeyboardMarkup>,
+    ) -> Result<SentImage, TgError> {
+        let _ = (chat_id, image, caption_html, keyboard);
+        Err(TgError::BadRequest("image upload is not supported here".into()))
+    }
+    /// Show a status such as `upload_photo` ("sending photo…") in the chat for a few seconds.
+    /// Best effort; the default does nothing.
+    fn send_chat_action(&self, chat_id: i64, action: &str) -> Result<(), TgError> {
+        let _ = (chat_id, action);
         Ok(())
     }
 }

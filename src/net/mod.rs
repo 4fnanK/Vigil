@@ -5,11 +5,14 @@
 //! * [`direct`] — TcpStream + SChannel HTTP/1.1 keep-alive client (the normal path).
 //! * [`winhttp`] — WinHTTP client, used only for proxies; re-exports the facade types for the
 //!   `net::winhttp::{HttpClient, HttpError, HttpResponse}` contract.
+//! * [`multipart`] — `multipart/form-data` bodies built in place around a file (screenshot
+//!   uploads), so the file is never copied.
 //! * [`connectivity`] — `NotifyNetworkConnectivityHintChange` watcher.
 
 pub mod connectivity;
 pub mod direct;
 pub mod http;
 mod http1;
+pub mod multipart;
 mod proxy;
 pub mod winhttp;

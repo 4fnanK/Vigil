@@ -14,6 +14,9 @@
 //!   timeout fires. Handles are never closed from another thread (documented race in WinHTTP).
 //! * Every `HINTERNET` is owned by an RAII guard and closed exactly once (children first).
 //! * Errors and log lines never contain the host or path: the Telegram path carries the bot token.
+//! * The request body is passed whole as `lpOptional` (no `WinHttpWriteData`): WinHTTP only keeps
+//!   a reference to it until the response arrives, and can send it again by itself after a proxy
+//!   authentication challenge. A large body (upload) gets a send timeout scaled with its size.
 
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
@@ -37,8 +40,9 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 
 use crate::util::win::{last_error, wide};
 
+use super::http::{CONTENT_TYPE_JSON, MAX_RESPONSE_BYTES, SEND_BASE, clean_message, send_limit};
 pub use super::http::{HttpClient, HttpError, HttpResponse};
-use super::http::{MAX_RESPONSE_BYTES, clean_message};
+use super::http1;
 
 /// WinHTTP proxy access type of a session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,14 +58,13 @@ pub enum ProxyMode {
 const RESOLVE_TIMEOUT_MS: i32 = 10_000;
 /// TCP connect limit per request.
 const CONNECT_TIMEOUT_MS: i32 = 15_000;
-/// Request upload limit per request.
-const SEND_TIMEOUT_MS: i32 = 15_000;
+/// Request upload limit per request (larger bodies: scaled with their size, see
+/// [`PhaseTimeouts::for_request`]).
+const SEND_TIMEOUT_MS: i32 = SEND_BASE.as_millis() as i32;
 /// HTTP/2 PING interval keeping the pooled connection (and NAT mappings) alive.
 const HTTP2_KEEPALIVE_MS: u32 = 30_000;
 /// Largest chunk read in one `WinHttpReadData` call.
 const READ_CHUNK: usize = 64 * 1024;
-/// Extra request header (CRLF-terminated, length passed explicitly).
-const JSON_HEADER: &str = "Content-Type: application/json\r\n";
 /// First and last WinHTTP error codes (their texts live in winhttp.dll's message table).
 const WINHTTP_ERROR_FIRST: u32 = 12_000;
 const WINHTTP_ERROR_LAST: u32 = 12_999;
@@ -97,7 +100,7 @@ pub struct WinHttpClient {
 
 // SAFETY: a WinHTTP session handle may be used concurrently from several threads (each call
 // creates its own connect/request handles, which never leave the calling thread). The session is
-// closed only in `Drop`, which cannot run while a `post_json(&self)` borrow is alive.
+// closed only in `Drop`, which cannot run while a `post(&self)` borrow is alive.
 unsafe impl Send for WinHttpClient {}
 unsafe impl Sync for WinHttpClient {}
 
@@ -129,11 +132,30 @@ impl WinHttpClient {
     }
 
     /// HTTPS POST `body` as `application/json` to `https://{host}{path}` and read the full
-    /// response. `timeout` bounds the receive phase (long polls pass ~65 s).
+    /// response (see [`WinHttpClient::post`]).
+    pub fn post_json(&self, host: &str, path: &str, body: &[u8], timeout: Duration) -> Result<HttpResponse, HttpError> {
+        self.post(host, path, CONTENT_TYPE_JSON, body, timeout)
+    }
+
+    /// HTTPS POST `body` as `content_type` to `https://{host}{path}` and read the full response.
+    /// `timeout` bounds the receive phase (long polls pass ~65 s).
     ///
     /// Resolve/connect/send use 10 s / 15 s / 15 s, each additionally capped at `timeout` so a
-    /// short request (e.g. during shutdown) cannot hang for longer than asked in any phase.
-    pub fn post_json(&self, host: &str, path: &str, body: &[u8], timeout: Duration) -> Result<HttpResponse, HttpError> {
+    /// short request (e.g. during shutdown) cannot hang for longer than asked in any phase. A body
+    /// larger than 16 KiB gets a send timeout scaled with its size instead
+    /// ([`PhaseTimeouts::for_request`]). `content_type` must be 1..=256 bytes of visible ASCII
+    /// and spaces (a CR/LF would add header lines); anything else is refused before any I/O.
+    pub fn post(
+        &self,
+        host: &str,
+        path: &str,
+        content_type: &str,
+        body: &[u8],
+        timeout: Duration,
+    ) -> Result<HttpResponse, HttpError> {
+        if !http1::valid_header_value(content_type) {
+            return Err(HttpError::Other("invalid content type".into()));
+        }
         let body_len = u32::try_from(body.len()).map_err(|_| HttpError::Other("request body is too large".into()))?;
         let host_w = wide(host);
         let path_w = wide(path);
@@ -159,7 +181,7 @@ impl WinHttpClient {
         // Declared after `connect`, so it is dropped (closed) first.
         let request = Internet::from_raw(request).ok_or_else(last_http_error)?;
 
-        let t = PhaseTimeouts::for_receive(timeout);
+        let t = PhaseTimeouts::for_request(timeout, body.len());
         // SAFETY: request is a valid request handle.
         if unsafe { WinHttpSetTimeouts(request.raw(), t.resolve, t.connect, t.send, t.receive) } == 0 {
             return Err(last_http_error());
@@ -178,10 +200,12 @@ impl WinHttpClient {
             crate::log_debug!("WinHTTP: cannot disable cookies/redirects (error {code})");
         }
 
-        let headers: Vec<u16> = JSON_HEADER.encode_utf16().collect();
+        let headers = content_type_header(content_type);
         let body_ptr = if body.is_empty() { null() } else { body.as_ptr().cast::<c_void>() };
         // SAFETY: request is valid; headers/body pointers are valid for the given lengths for the
-        // whole (synchronous) call.
+        // whole (synchronous) call. WinHTTP may keep using the body until WinHttpReceiveResponse
+        // has completed (e.g. to resend it after a proxy challenge); `body` is borrowed for the
+        // whole of this function, which outlives that call.
         let sent = unsafe {
             WinHttpSendRequest(request.raw(), headers.as_ptr(), headers.len() as u32, body_ptr, body_len, body_len, 0)
         };
@@ -197,6 +221,12 @@ impl WinHttpClient {
         let body = read_body(&request)?;
         Ok(HttpResponse { status, body })
     }
+}
+
+/// The extra request header (`Content-Type: …` + CRLF) as UTF-16, length passed explicitly.
+/// `content_type` has passed [`http1::valid_header_value`].
+fn content_type_header(content_type: &str) -> Vec<u16> {
+    format!("Content-Type: {content_type}\r\n").encode_utf16().collect()
 }
 
 /// `WinHttpOpen` in synchronous mode with the given proxy access type.
@@ -327,6 +357,18 @@ impl PhaseTimeouts {
             send: SEND_TIMEOUT_MS.min(receive),
             receive,
         }
+    }
+
+    /// [`PhaseTimeouts::for_receive`] for a `body_len`-byte body: a body larger than 16 KiB gets
+    /// the size-scaled send budget of [`send_limit`] (not capped by `timeout`). WinHTTP has no
+    /// per-chunk progress limit and documents the send timeout as the limit for sending the
+    /// request, so the whole budget is given to the one send; a dead link is then noticed only
+    /// at the end of it (the direct backend notices it after 15 s without progress).
+    fn for_request(timeout: Duration, body_len: usize) -> Self {
+        let mut t = Self::for_receive(timeout);
+        let base = Duration::from_millis(t.send as u64);
+        t.send = send_limit(base, body_len).as_millis().clamp(1, i32::MAX as u128) as i32;
+        t
     }
 }
 
@@ -466,9 +508,40 @@ mod tests {
     }
 
     #[test]
-    fn json_header_is_crlf_terminated() {
-        assert!(JSON_HEADER.ends_with("\r\n"));
-        assert!(JSON_HEADER.starts_with("Content-Type: application/json"));
+    fn request_phase_timeouts_scale_the_send_limit_with_large_bodies() {
+        let timeout = Duration::from_secs(60);
+        for len in [0, 2, 16 * 1024] {
+            assert_eq!(PhaseTimeouts::for_request(timeout, len), PhaseTimeouts::for_receive(timeout), "{len}");
+        }
+        let photo = PhaseTimeouts::for_request(timeout, 2 * 1000 * 1000);
+        assert_eq!(photo.send as u128, super::super::http::send_budget(2 * 1000 * 1000).as_millis());
+        assert!(photo.send > photo.receive, "not capped by the receive timeout: {photo:?}");
+        assert_eq!((photo.resolve, photo.connect, photo.receive), (10_000, 15_000, 60_000));
+        let huge = PhaseTimeouts::for_request(timeout, 50 * 1024 * 1024);
+        assert_eq!(huge.send as u128, super::super::http::MAX_SEND_BUDGET.as_millis());
+        // a short (stop-time) request stays short: only the size allowance is added
+        let short = PhaseTimeouts::for_request(Duration::from_secs(3), 32 * 1024);
+        assert_eq!((short.send, short.receive), (5_000, 3_000));
+        assert_eq!(SEND_TIMEOUT_MS, 15_000);
+    }
+
+    #[test]
+    fn content_type_header_is_one_crlf_terminated_line() {
+        let h = String::from_utf16(&content_type_header(CONTENT_TYPE_JSON)).unwrap();
+        assert_eq!(h, "Content-Type: application/json\r\n");
+        let ct = "multipart/form-data; boundary=vigil-000102030405060708090a0b0c0d0e0f";
+        let h = String::from_utf16(&content_type_header(ct)).unwrap();
+        assert_eq!(h, format!("Content-Type: {ct}\r\n"));
+        assert_eq!(h.matches("\r\n").count(), 1);
+    }
+
+    #[test]
+    fn invalid_content_type_is_refused_before_any_io() {
+        let c = WinHttpClient::with_mode("VigilTest/1.0", ProxyMode::Default).expect("WinHttpOpen");
+        for ct in ["", "text/plain\r\nX-Injected: 1", "a\nb"] {
+            let e = c.post("127.0.0.1", "/x", ct, b"x", Duration::from_secs(1)).unwrap_err();
+            assert_eq!(e, HttpError::Other("invalid content type".into()), "{ct:?}");
+        }
     }
 
     /// Live check of the WinHTTP fallback in both proxy modes (no token):
