@@ -24,8 +24,8 @@ mod winsec;
 use cli::Command;
 use commands::DataCtx;
 
-/// Entry point of `Vigil.exe` for everything except the tray icon and the lock helper (see
-/// [`crate::app_main`]). With no arguments it runs under the SCM, or — when started outside it
+/// Entry point of `Vigil.exe` for everything except the tray icon, the lock helper and the
+/// screenshot helper (see [`crate::app_main`]). With no arguments it runs under the SCM, or — when started outside it
 /// (double-click) — the interactive setup; `service` runs under the SCM only; anything else is
 /// a CLI subcommand. Returns the process exit code.
 pub fn main_entry() -> i32 {
@@ -108,6 +108,7 @@ pub fn main_entry() -> i32 {
         Command::SsidHelper => return crate::sys::network::ssid_helper_main(),
         Command::PerfHelper => return crate::sys::perf::perf_helper_main(),
         Command::Performance => commands::performance(),
+        Command::Screenshot { wake, out } => commands::screenshot(*wake, out.as_deref()),
         Command::UninstallApp(opts) => return setup::run_uninstall_app(&data, opts),
     };
     match result {

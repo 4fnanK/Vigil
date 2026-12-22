@@ -245,6 +245,12 @@ impl SystemActions for ObservedSystem {
     fn performance(&self) -> Result<crate::sys::perf::PerfReport, String> {
         self.inner.performance()
     }
+    fn screenshot(
+        &self,
+        wake: bool,
+    ) -> Result<crate::sys::screenshot::ScreenCapture, crate::sys::screenshot::ScreenshotError> {
+        self.inner.screenshot(wake)
+    }
     fn tailscale_status(&self) -> TailscaleStatus {
         let s = self.inner.tailscale_status();
         self.remember(&s);

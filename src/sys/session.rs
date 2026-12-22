@@ -1,5 +1,5 @@
 //! Interactive sessions (WTS): enumeration, lock (via session helper), logoff, running a program
-//! inside a user's session and launching a GUI program there.
+//! inside a user's session, launching a GUI program there and capturing the physical screen.
 //!
 //! Notes:
 //! * `LockWorkStation` only works on the interactive desktop, so the service starts our own
@@ -7,13 +7,27 @@
 //!   (`WTSQueryUserToken` + `CreateEnvironmentBlock` + `CreateProcessAsUserW` on
 //!   `winsta0\default`). That requires LocalSystem (SeTcbPrivilege); in console/test mode the
 //!   helper is started directly when the target is our own session.
+//! * The screen is captured by our own `Vigil.exe --screenshot` ([`capture_console_screen`]) in
+//!   the session the physical display shows (`WTSGetActiveConsoleSessionId`), as LocalSystem: the
+//!   service's own token, stripped of every privilege (`CreateRestrictedToken` with
+//!   `DISABLE_MAX_PRIVILEGE`) and moved into that session (`SetTokenInformation(TokenSessionId)`,
+//!   needs SeTcbPrivilege). Only LocalSystem may open the Winlogon desktop, so only this way the
+//!   lock screen, the sign-in screen and UAC prompts can be captured; a user token or the tray
+//!   could not, and the tray does not even run while nobody is signed in. The helper inherits the
+//!   service's environment (no `CreateEnvironmentBlock`, so userenv is not loaded for it) and
+//!   writes the JPEG to a binary stdout pipe read by [`process::OutputReaders::start_binary`].
+//!   In console/test mode (not LocalSystem) it is started directly in our own session.
 //! * Every child is created suspended, offered to a kill-on-close job, then resumed. Job objects
 //!   are per session ("all processes within a job must run within the same session as the
 //!   job"), so a child started in a user session from the session-0 service normally cannot join
 //!   the service's job: `AssignProcessToJobObject` fails, which is expected and logged at debug
-//!   level only. Such a child (the lock helper, or the Tailscale CLI as the user) runs without
-//!   kill-on-close / die-on-unhandled-exception; on timeout only that process is terminated.
-//!   Neither of those programs starts children of its own.
+//!   level only. Such a child (the lock and screenshot helpers, or the Tailscale CLI as the user)
+//!   runs without kill-on-close / die-on-unhandled-exception; on timeout only that process is
+//!   terminated. None of those programs starts children of its own.
+//! * Children get no console (`DETACHED_PROCESS`): with `CREATE_NO_WINDOW` each would get a
+//!   hidden console, i.e. a `conhost.exe` process of its own (~1.2-1.4 MB private per child).
+//!   Without a console of ours to share, such a child must not start a console program without
+//!   `CREATE_NO_WINDOW` — that program would get a new console, visible in the user's session.
 //! * [`launch_in_session`] is the one exception: it starts a long-lived GUI program (the Tailscale
 //!   app) that must outlive the call and the service, so it gets no job, no inherited handle and
 //!   is not waited for.
@@ -34,13 +48,15 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{
-    ERROR_ACCESS_DENIED, ERROR_NO_TOKEN, ERROR_PRIVILEGE_NOT_HELD, GENERIC_READ, HANDLE, HANDLE_FLAG_INHERIT,
-    INVALID_HANDLE_VALUE, LocalFree, SetHandleInformation,
+    ERROR_ACCESS_DENIED, ERROR_NO_TOKEN, ERROR_NOT_ALL_ASSIGNED, ERROR_PRIVILEGE_NOT_HELD, GENERIC_READ, HANDLE,
+    HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, LocalFree, SetHandleInformation,
 };
 use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6};
 use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
 use windows_sys::Win32::Security::{
-    GetTokenInformation, LookupAccountNameW, PSID, SID_NAME_USE, TOKEN_USER, TokenUser,
+    CreateRestrictedToken, DISABLE_MAX_PRIVILEGE, GetTokenInformation, LookupAccountNameW, PSID, SID_NAME_USE,
+    SetTokenInformation, TOKEN_ADJUST_DEFAULT, TOKEN_ADJUST_SESSIONID, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE,
+    TOKEN_QUERY, TOKEN_USER, TokenSessionId, TokenUser,
 };
 use windows_sys::Win32::Storage::FileSystem::{CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING};
 use windows_sys::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
@@ -55,15 +71,16 @@ use windows_sys::Win32::System::RemoteDesktop::{
 };
 use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows_sys::Win32::System::Threading::{
-    CREATE_BREAKAWAY_FROM_JOB, CREATE_DEFAULT_ERROR_MODE, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, CREATE_SUSPENDED,
+    CREATE_BREAKAWAY_FROM_JOB, CREATE_DEFAULT_ERROR_MODE, CREATE_NEW_PROCESS_GROUP, CREATE_SUSPENDED,
     CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW, DETACHED_PROCESS, DeleteProcThreadAttributeList,
-    EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcessId, InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
-    PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, ResumeThread, STARTF_USESTDHANDLES,
-    STARTUPINFOEXW, STARTUPINFOW, UpdateProcThreadAttribute,
+    EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess, GetCurrentProcessId, InitializeProcThreadAttributeList,
+    LPPROC_THREAD_ATTRIBUTE_LIST, OpenProcessToken, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_CREATION_FLAGS,
+    PROCESS_INFORMATION, ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW, UpdateProcThreadAttribute,
 };
 
 use super::SessionInfo;
-use super::process::{self, Job, OutputReaders, ProcessOutput};
+use super::process::{self, BinaryOutput, BinaryStdout, Job, OutputReaders, ProcessOutput};
+use super::screenshot::{self, ScreenCapture, ScreenshotError};
 use crate::util::win::{OwnedHandle, WinError, error_message, from_wide, from_wide_ptr, wide, wide_path};
 use crate::{log_debug, log_error, log_info, log_warn};
 
@@ -71,6 +88,12 @@ use crate::{log_debug, log_error, log_info, log_warn};
 const STATE_ACTIVE: &str = "Active";
 /// How long the lock helper may take.
 const LOCK_HELPER_TIMEOUT: Duration = Duration::from_secs(5);
+/// Creation flags of a helper started by [`spawn_with_token`]: no console at all (a
+/// `CREATE_NO_WINDOW` console would be one `conhost.exe` per helper), Unicode environment block,
+/// suspended until it was offered to the kill-on-close job.
+const HELPER_FLAGS: PROCESS_CREATION_FLAGS = CREATE_UNICODE_ENVIRONMENT | DETACHED_PROCESS | CREATE_SUSPENDED;
+/// Buffer size of a binary stdout pipe: the WIC JPEG encoder writes in 64 KiB chunks.
+const BINARY_PIPE_BYTES: u32 = 64 * 1024;
 /// Desktop for processes started in a user session (interactive window station).
 const INTERACTIVE_DESKTOP: &str = "winsta0\\default";
 /// `CreateProcess` command-line limit (32,767 UTF-16 units including the NUL).
@@ -188,7 +211,7 @@ pub fn run_as_session_user(
     let command_line = build_command_line(exe, args)?;
     match query_user_token(session_id) {
         Ok(token) => {
-            let child = spawn_with_token(token.raw(), exe, &command_line, true)?;
+            let child = spawn_with_token(token.raw(), exe, &command_line, Capture::Text, Env::User)?;
             drop(token);
             child.finish(timeout)
         }
@@ -233,6 +256,58 @@ pub fn session_user_sid(session_id: u32) -> Option<String> {
         // Not LocalSystem (console/test mode): resolve the session's DOMAIN\user name instead.
         Err(_) => sid_from_session_names(session_id),
     }
+}
+
+/// `/screenshot`: capture what the physical display shows by running `exe --screenshot [--wake]`
+/// (our own program file, normally `std::env::current_exe()`) in the console session
+/// (`WTSGetActiveConsoleSessionId`; an RDP session is not what the monitor shows) as a
+/// privilege-less LocalSystem ([`session_system_token`]) on `winsta0\default`, with the service's
+/// environment and the JPEG read from its binary stdout. Not LocalSystem (console/test mode): the
+/// helper runs directly in our own session instead, as the current user (so it cannot capture
+/// the lock screen there). The helper's exit code, report and output are interpreted by
+/// [`screenshot::capture_result`].
+pub fn capture_console_screen(exe: &Path, wake: bool) -> Result<ScreenCapture, ScreenshotError> {
+    // SAFETY: trivial call (kernel32; no wtsapi32 needed).
+    let console = unsafe { WTSGetActiveConsoleSessionId() };
+    if console == NO_CONSOLE_SESSION {
+        // The console is being attached to or detached from a session right now.
+        return Err(ScreenshotError::Failed(screenshot::SWITCHING_USERS.into()));
+    }
+    let args = screenshot::helper_args(wake);
+    let (out, session_id, console_mode) = match session_system_token(console) {
+        Ok(token) => {
+            let command_line = build_command_line(exe, args).map_err(screenshot::start_failure)?;
+            let child = spawn_with_token(
+                token.raw(),
+                exe,
+                &command_line,
+                Capture::Binary(screenshot::JPEG_STDOUT),
+                Env::Inherit,
+            )
+            .map_err(screenshot::start_failure)?;
+            drop(token);
+            let out = child.finish_binary(screenshot::SCREENSHOT_HELPER_TIMEOUT).map_err(screenshot::start_failure)?;
+            (out, console, false)
+        }
+        Err(e) if e.code == ERROR_NOT_ALL_ASSIGNED => {
+            // Console/test mode: we already run as a user, in our own session.
+            let own = current_session_id().unwrap_or(console);
+            log_debug!("session: not LocalSystem; capturing our own session {own} directly");
+            let out = process::run_binary_with_timeout(
+                exe,
+                args,
+                screenshot::SCREENSHOT_HELPER_TIMEOUT,
+                screenshot::JPEG_STDOUT,
+            )
+            .map_err(screenshot::start_failure)?;
+            (out, own, true)
+        }
+        Err(e) => {
+            log_warn!("session: no token for the screenshot helper in session {console}: {e}");
+            return Err(screenshot::start_failure(e.to_string()));
+        }
+    };
+    screenshot::capture_result(out, session_id, console_mode)
 }
 
 /// Build a `CreateProcess` command line: the quoted program path followed by the arguments,
@@ -571,6 +646,63 @@ fn query_user_token(session_id: u32) -> Result<OwnedHandle, WinError> {
     Ok(OwnedHandle(token))
 }
 
+/// A primary token for a helper that runs as LocalSystem inside `session_id` (the screenshot
+/// helper, the technique Chromium's remote-desktop host uses for its capturer): this process's
+/// own token, filtered by `CreateRestrictedToken(DISABLE_MAX_PRIVILEGE)` — every privilege except
+/// SeChangeNotify removed, so a compromised helper holds no SeDebug/SeTcb/SeImpersonate/
+/// SeAssignPrimaryToken — and moved into the session with `SetTokenInformation(TokenSessionId)`.
+/// No SIDs are disabled or restricted, so desktop access (Winlogon included) is unchanged. As a
+/// filtered copy of our own token it is assignable to a new process without further privileges.
+///
+/// Moving a token into another session needs SeTcbPrivilege in the caller, which only LocalSystem
+/// holds: elsewhere this fails with `ERROR_NOT_ALL_ASSIGNED` (console/test mode).
+fn session_system_token(session_id: u32) -> Result<OwnedHandle, WinError> {
+    super::privilege::enable_privilege("SeTcbPrivilege")?;
+    // The restricted copy gets the same access rights as this handle: everything
+    // SetTokenInformation(TokenSessionId) and CreateProcessAsUserW need.
+    let access = TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_ASSIGN_PRIMARY | TOKEN_ADJUST_DEFAULT | TOKEN_ADJUST_SESSIONID;
+    let mut raw: HANDLE = std::ptr::null_mut();
+    // SAFETY: pseudo handle of this process, valid out pointer; the token is owned below.
+    if unsafe { OpenProcessToken(GetCurrentProcess(), access, &mut raw) } == 0 {
+        return Err(WinError::last("OpenProcessToken"));
+    }
+    let own = OwnedHandle(raw);
+    let mut restricted: HANDLE = std::ptr::null_mut();
+    // SAFETY: valid token handle with TOKEN_DUPLICATE; no SID or privilege arrays (null + 0
+    // counts); valid out pointer, owned below.
+    let ok = unsafe {
+        CreateRestrictedToken(
+            own.raw(),
+            DISABLE_MAX_PRIVILEGE,
+            0,
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+            &mut restricted,
+        )
+    };
+    if ok == 0 {
+        return Err(WinError::last("CreateRestrictedToken"));
+    }
+    let token = OwnedHandle(restricted);
+    // SAFETY: valid token handle with TOKEN_ADJUST_SESSIONID; the value is a DWORD that lives
+    // across the call and its size is passed.
+    let ok = unsafe {
+        SetTokenInformation(
+            token.raw(),
+            TokenSessionId,
+            (&session_id as *const u32).cast(),
+            std::mem::size_of::<u32>() as u32,
+        )
+    };
+    if ok == 0 {
+        return Err(WinError::last(format!("SetTokenInformation(TokenSessionId {session_id})")));
+    }
+    Ok(token)
+}
+
 // ---------------------------------------------------------------------------------------------
 // SIDs
 // ---------------------------------------------------------------------------------------------
@@ -755,9 +887,10 @@ struct StdPipes {
 }
 
 impl StdPipes {
-    fn create() -> Result<Self, WinError> {
-        let (parent_stdout, child_stdout) = anonymous_pipe()?;
-        let (parent_stderr, child_stderr) = anonymous_pipe()?;
+    /// `stdout_bytes`: buffer size of the stdout pipe (0 = the system default).
+    fn create(stdout_bytes: u32) -> Result<Self, WinError> {
+        let (parent_stdout, child_stdout) = anonymous_pipe(stdout_bytes)?;
+        let (parent_stderr, child_stderr) = anonymous_pipe(0)?;
         let nul = wide("NUL");
         // SAFETY: NUL-terminated name, default security, no template.
         let stdin = unsafe {
@@ -798,11 +931,12 @@ impl StdPipes {
     }
 }
 
-fn anonymous_pipe() -> Result<(OwnedHandle, OwnedHandle), WinError> {
+/// `(read end, write end)` of a new anonymous pipe; `size` = buffer size hint (0 = default).
+fn anonymous_pipe(size: u32) -> Result<(OwnedHandle, OwnedHandle), WinError> {
     let mut read: HANDLE = std::ptr::null_mut();
     let mut write: HANDLE = std::ptr::null_mut();
     // SAFETY: valid out pointers; default (non-inheritable) security attributes.
-    if unsafe { CreatePipe(&mut read, &mut write, std::ptr::null(), 0) } == 0 {
+    if unsafe { CreatePipe(&mut read, &mut write, std::ptr::null(), size) } == 0 {
         return Err(WinError::last("CreatePipe"));
     }
     Ok((OwnedHandle(read), OwnedHandle(write)))
@@ -838,6 +972,7 @@ struct UserChild {
 }
 
 impl UserChild {
+    /// Supervise a child started with [`Capture::None`] or [`Capture::Text`].
     fn finish(self, timeout: Duration) -> Result<ProcessOutput, String> {
         let UserChild { process, pid, job, readers } = self;
         let out = process::supervise(process.raw(), job.as_ref(), readers, timeout);
@@ -846,26 +981,80 @@ impl UserChild {
         }
         out
     }
+
+    /// Supervise a child started with [`Capture::Binary`].
+    fn finish_binary(self, timeout: Duration) -> Result<BinaryOutput, String> {
+        let UserChild { process, pid, job, readers } = self;
+        let out = process::supervise_binary(process.raw(), job.as_ref(), readers, timeout);
+        if let Ok(o) = &out {
+            log_debug!(
+                "session: child pid {pid} finished: exit {:?}, timed out {}, {} output bytes{}",
+                o.exit_code,
+                o.timed_out,
+                o.stdout.len(),
+                if o.stdout_overflow { " (over the cap)" } else { "" }
+            );
+        }
+        out
+    }
+}
+
+/// Standard handles of a child started by [`spawn_with_token`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Capture {
+    /// No standard handles, nothing inherited (the lock helper).
+    None,
+    /// stdout/stderr piped and kept as capped text ([`OutputReaders::start`]).
+    Text,
+    /// stdout piped (a [`BINARY_PIPE_BYTES`] buffer) and read as bytes into this buffer shape,
+    /// stderr kept as capped text ([`OutputReaders::start_binary`]).
+    Binary(BinaryStdout),
+}
+
+/// Environment block of a child started by [`spawn_with_token`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Env {
+    /// The token user's own environment (`CreateEnvironmentBlock`, maps userenv.dll on first use).
+    User,
+    /// This process's environment (null block). Right for a helper that runs as the same
+    /// account as we do (the LocalSystem screenshot helper), and it keeps userenv unloaded.
+    Inherit,
 }
 
 /// Start `exe` (full path) with `command_line` as the user of `token` on `winsta0\default`,
-/// hidden, with the user's environment and the system directory as working directory.
-fn spawn_with_token(token: HANDLE, exe: &Path, command_line: &str, capture: bool) -> Result<UserChild, String> {
+/// without a console ([`HELPER_FLAGS`]), with the environment chosen by `env` and the system
+/// directory as working directory.
+fn spawn_with_token(
+    token: HANDLE,
+    exe: &Path,
+    command_line: &str,
+    capture: Capture,
+    env: Env,
+) -> Result<UserChild, String> {
     let name = exe.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| exe.display().to_string());
     let app = wide_path(exe);
     let mut cmd = wide(command_line);
     let mut desktop = wide(INTERACTIVE_DESKTOP);
     let sysdir = system_directory();
-    let env = EnvironmentBlock::for_token(token);
-    let pipes = if capture {
-        Some(StdPipes::create().map_err(|e| format!("Cannot create output pipes for {name}: {e}"))?)
-    } else {
-        None
+    let env = match env {
+        Env::User => EnvironmentBlock::for_token(token),
+        Env::Inherit => EnvironmentBlock(std::ptr::null_mut()),
+    };
+    let pipe_bytes = match capture {
+        Capture::None => None,
+        Capture::Text => Some(0),
+        Capture::Binary(_) => Some(BINARY_PIPE_BYTES),
+    };
+    let pipes = match pipe_bytes {
+        Some(bytes) => {
+            Some(StdPipes::create(bytes).map_err(|e| format!("Cannot create output pipes for {name}: {e}"))?)
+        }
+        None => None,
     };
 
     let mut si = STARTUPINFOEXW::default();
     si.StartupInfo.lpDesktop = desktop.as_mut_ptr();
-    let mut flags = CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW | CREATE_SUSPENDED;
+    let mut flags = HELPER_FLAGS;
     let mut inherit = 0;
     let mut attributes = None;
     if let Some(p) = &pipes {
@@ -938,13 +1127,21 @@ fn spawn_with_token(token: HANDLE, exe: &Path, command_line: &str, capture: bool
     drop(thread);
 
     let readers = match parent_ends {
-        Some((out, err)) => match OutputReaders::start(Some(out), Some(err)) {
-            Ok(r) => r,
-            Err(e) => {
-                process::kill(process.raw(), job.as_ref());
-                return Err(e);
+        Some((out, err)) => {
+            let started = match capture {
+                Capture::Binary(spec) => {
+                    OutputReaders::start_binary(Some(out), Some(err), spec, process::MAX_BINARY_STDERR_BYTES)
+                }
+                Capture::Text | Capture::None => OutputReaders::start(Some(out), Some(err)),
+            };
+            match started {
+                Ok(r) => r,
+                Err(e) => {
+                    process::kill(process.raw(), job.as_ref());
+                    return Err(e);
+                }
             }
-        },
+        }
         None => OutputReaders::none(),
     };
     log_debug!("session: started {name} as pid {}", pi.dwProcessId);
@@ -1093,7 +1290,7 @@ fn lock_session(s: &SessionInfo, helper: &Path) -> Result<(), String> {
     let out = match query_user_token(s.id) {
         Ok(token) => {
             let command_line = build_command_line(helper, &ARGS)?;
-            let child = spawn_with_token(token.raw(), helper, &command_line, false)?;
+            let child = spawn_with_token(token.raw(), helper, &command_line, Capture::None, Env::User)?;
             drop(token);
             child.finish(LOCK_HELPER_TIMEOUT)?
         }
@@ -1272,7 +1469,7 @@ mod tests {
             assert_ne!(unsafe { GetHandleInformation(h, &mut f) }, 0);
             f & HANDLE_FLAG_INHERIT
         };
-        let pipes = StdPipes::create().unwrap();
+        let pipes = StdPipes::create(0).unwrap();
         for h in pipes.child_handles() {
             assert_eq!(flags(h), 0, "child ends must be created non-inheritable");
         }
@@ -1294,7 +1491,8 @@ mod tests {
             let token = own_primary_token();
             let exe = system32("hostname.exe");
             let line = build_command_line(&exe, &[]).unwrap();
-            let r = spawn_with_token(token.raw(), &exe, &line, true).map(|c| c.finish(Duration::from_secs(10)));
+            let r = spawn_with_token(token.raw(), &exe, &line, Capture::Text, Env::User)
+                .map(|c| c.finish(Duration::from_secs(10)));
             let _ = tx.send(std::time::Instant::now());
             r
         });
@@ -1464,7 +1662,7 @@ mod tests {
         let token = own_primary_token();
         let exe = system32("hostname.exe");
         let line = build_command_line(&exe, &[]).unwrap();
-        let child = match spawn_with_token(token.raw(), &exe, &line, true) {
+        let child = match spawn_with_token(token.raw(), &exe, &line, Capture::Text, Env::User) {
             Ok(c) => c,
             Err(e) if e.contains("1314") => {
                 println!("skipped: {e}");
@@ -1486,7 +1684,7 @@ mod tests {
         let token = own_primary_token();
         let exe = system32("PING.EXE");
         let line = build_command_line(&exe, &["-n", "30", "127.0.0.1"]).unwrap();
-        let child = match spawn_with_token(token.raw(), &exe, &line, true) {
+        let child = match spawn_with_token(token.raw(), &exe, &line, Capture::Text, Env::User) {
             Ok(c) => c,
             Err(e) if e.contains("1314") => return,
             Err(e) => panic!("{e}"),
@@ -1501,11 +1699,97 @@ mod tests {
     }
 
     #[test]
+    fn helpers_get_no_console() {
+        // DETACHED_PROCESS instead of CREATE_NO_WINDOW: no conhost.exe per helper.
+        use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+        assert_ne!(HELPER_FLAGS & DETACHED_PROCESS, 0);
+        assert_eq!(HELPER_FLAGS & CREATE_NO_WINDOW, 0);
+        assert_ne!(HELPER_FLAGS & CREATE_SUSPENDED, 0, "resumed only after the job assignment");
+        assert_ne!(HELPER_FLAGS & CREATE_UNICODE_ENVIRONMENT, 0);
+    }
+
+    #[test]
+    fn system_token_needs_local_system() {
+        // Only LocalSystem holds SeTcbPrivilege: everywhere else the screenshot helper runs in
+        // our own session instead (console/test mode).
+        let Some(my_session) = current_session_id() else { return };
+        match session_system_token(my_session) {
+            Err(e) => assert_eq!(e.code, ERROR_NOT_ALL_ASSIGNED, "{e}"),
+            Ok(token) => {
+                // Running as LocalSystem: the token is in the requested session and holds no
+                // privilege but SeChangeNotify.
+                let mut id = 0u32;
+                let mut len = 0u32;
+                let ok = unsafe {
+                    GetTokenInformation(token.raw(), TokenSessionId, (&mut id as *mut u32).cast(), 4, &mut len)
+                };
+                assert_ne!(ok, 0);
+                assert_eq!(id, my_session);
+            }
+        }
+    }
+
+    #[test]
+    fn spawn_with_own_token_reads_binary_output() {
+        // The screenshot helper's spawn path (binary stdout, inherited environment), exercised
+        // with this process's own primary token and hostname.exe as the child.
+        let token = own_primary_token();
+        let exe = system32("hostname.exe");
+        let line = build_command_line(&exe, &[]).unwrap();
+        let spec = BinaryStdout { head_room: 64, initial: 16, cap: 4096, tail_room: 8 };
+        let child = match spawn_with_token(token.raw(), &exe, &line, Capture::Binary(spec), Env::Inherit) {
+            Ok(c) => c,
+            Err(e) if e.contains("1314") => return,
+            Err(e) => panic!("{e}"),
+        };
+        let out = child.finish_binary(Duration::from_secs(10)).unwrap();
+        assert_eq!(out.exit_code, Some(0), "{out:?}");
+        assert!(out.stdout_complete && !out.stdout_overflow && !out.timed_out);
+        assert_eq!(&out.stdout[..64], &[0u8; 64][..]);
+        let host = String::from_utf8_lossy(&out.stdout[64..]).trim().to_string();
+        let expected = std::env::var("COMPUTERNAME").unwrap_or_default();
+        assert!(host.eq_ignore_ascii_case(&expected), "{host} vs {expected}");
+        assert!(out.stdout.capacity() - out.stdout.len() >= 8);
+    }
+
+    #[test]
+    fn screenshot_of_a_missing_helper_fails_cleanly() {
+        let r = capture_console_screen(Path::new(r"C:\definitely\not\here\Vigil.exe"), false);
+        match r.unwrap_err() {
+            ScreenshotError::Failed(e) => {
+                assert!(e.starts_with("Cannot start") || e.contains("switching users"), "{e}");
+                assert!(e.ends_with('.'), "{e}");
+            }
+            ScreenshotError::Black => panic!("black"),
+        }
+    }
+
+    /// The whole service path (spawn, binary read, JPEG checks) with the real `vigil.exe` next to
+    /// the test binary. Needs an interactive, unlocked desktop and a built binary
+    /// (`cargo build`); the image stays in memory.
+    #[test]
+    #[ignore = "needs an interactive desktop and target/<profile>/vigil.exe; captures the real screen"]
+    fn captures_the_real_screen_through_the_helper() {
+        let test_exe = std::env::current_exe().unwrap();
+        let Some(exe) = test_exe.ancestors().skip(1).map(|d| d.join("vigil.exe")).find(|p| p.is_file()) else {
+            println!("skipped: build vigil.exe first (cargo build)");
+            return;
+        };
+        let shot = capture_console_screen(&exe, false).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(shot.jpeg.start, screenshot::HEAD_ROOM);
+        assert!(screenshot::is_complete_jpeg(shot.jpeg_bytes()));
+        assert!(shot.buf.capacity() - shot.buf.len() >= screenshot::TAIL_ROOM);
+        assert!(shot.monitors >= 1);
+        assert_eq!(shot.session_id, current_session_id().unwrap());
+        println!("{shot:?}");
+    }
+
+    #[test]
     fn spawn_without_capture_reports_exit_code() {
         let token = own_primary_token();
         let exe = system32("hostname.exe");
         let line = build_command_line(&exe, &[]).unwrap();
-        let child = match spawn_with_token(token.raw(), &exe, &line, false) {
+        let child = match spawn_with_token(token.raw(), &exe, &line, Capture::None, Env::User) {
             Ok(c) => c,
             Err(e) if e.contains("1314") => return,
             Err(e) => panic!("{e}"),
@@ -1645,7 +1929,7 @@ mod tests {
     fn launch_refuses_to_run_without_the_users_environment() {
         // A handle that is not a token: CreateEnvironmentBlock fails, so the program must not be
         // started with this process's environment (and CreateProcessAsUserW is never reached).
-        let (not_a_token, _write_end) = anonymous_pipe().unwrap();
+        let (not_a_token, _write_end) = anonymous_pipe(0).unwrap();
         let (exe, args) = short_ping();
         let line = build_command_line(&exe, &args).unwrap();
         let e = launch_with_token(not_a_token.raw(), &exe, &line).unwrap_err();

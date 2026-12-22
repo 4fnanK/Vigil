@@ -1,5 +1,6 @@
 //! Implementations of the management commands (set-token, set-owner, features, audit, start,
-//! stop, status, restart-helper). Output goes to stdout; errors are returned as user-facing text.
+//! stop, status, restart-helper, the performance / screenshot diagnostics). Output goes to
+//! stdout; errors are returned as user-facing text.
 //! Pairing and the Telegram user list (`pair_interactive`, `users_list`, `users_remove`) live in
 //! `pairing.rs` and are re-exported here.
 
@@ -167,6 +168,40 @@ pub(crate) fn performance() -> Result<(), String> {
     let (html, _) = crate::telegram::ui::performance_screen(&r, &crate::sys::sysinfo::computer_name());
     println!("{}", crate::telegram::ui::plain_text(&html));
     r.map(|_| ())
+}
+
+/// `screenshot [--wake] [--out FILE]`: take a screenshot through exactly the service's path
+/// ([`crate::sys::SystemActions::screenshot`] of [`crate::sys::RealSystem`]: the helper, the
+/// binary read of its output, the JPEG checks) and print what it cost. As LocalSystem (e.g.
+/// `psexec -s`) it captures the console session like the service; otherwise our own session.
+/// The JPEG is written only when `--out` is given (it shows the screen).
+pub(crate) fn screenshot(wake: bool, out: Option<&Path>) -> Result<(), String> {
+    use crate::sys::SystemActions;
+    let sys = crate::sys::RealSystem::new(false, crate::util::time::now_unix());
+    let started = std::time::Instant::now();
+    let shot = sys.screenshot(wake).map_err(|e| e.to_string())?;
+    let total_ms = started.elapsed().as_millis();
+    let monitors = match shot.monitors {
+        1 => "1 monitor".to_string(),
+        n => format!("{n} monitors"),
+    };
+    println!("Screen:              {} x {} ({monitors})", shot.width, shot.height);
+    println!("Desktop:             {} (session {})", shot.desktop.label(), shot.session_id);
+    println!("JPEG:                {} bytes", shot.jpeg.len());
+    println!("Helper time:         {} ms (total with process start: {total_ms} ms)", shot.helper_ms);
+    println!(
+        "Helper peak memory:  {} private, {} working set",
+        fmt_mb(shot.helper_peak_private),
+        fmt_mb(shot.helper_peak_working_set)
+    );
+    if let Some(path) = out {
+        std::fs::write(path, shot.jpeg_bytes()).map_err(|e| io_error(path, &e))?;
+        println!("Saved:               {}", path.display());
+    }
+    drop(shot);
+    let (_, peak_private) = crate::sys::screenshot::own_peak_memory();
+    println!("This process peak:   {} private", fmt_mb(peak_private));
+    Ok(())
 }
 
 /// Map a getMe failure to an actionable message (never containing the token).

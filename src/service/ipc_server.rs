@@ -884,7 +884,7 @@ fn restart_service(sh: &Shared, client: &ClientIdentity) -> IpcResponse {
 /// Start `Vigil.exe restart-helper` detached (it survives our own stop).
 pub(crate) fn spawn_restart_helper(data_root: &std::path::Path) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
-    use windows_sys::Win32::System::Threading::{CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, DETACHED_PROCESS};
+    use windows_sys::Win32::System::Threading::{CREATE_NEW_PROCESS_GROUP, DETACHED_PROCESS};
     let exe = std::env::current_exe().map_err(|e| format!("Cannot locate Vigil.exe: {e}"))?;
     // No other spawn may run while handles are inheritable (crate-wide spawn lock).
     let _spawn = crate::sys::process::SPAWN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -892,7 +892,8 @@ pub(crate) fn spawn_restart_helper(data_root: &std::path::Path) -> Result<(), St
         .arg("restart-helper")
         .arg("--data-dir")
         .arg(data_root)
-        .creation_flags(DETACHED_PROCESS | CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP)
+        // No console at all (CREATE_NO_WINDOW would be ignored next to DETACHED_PROCESS anyway).
+        .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())

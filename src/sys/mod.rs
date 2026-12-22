@@ -3,9 +3,10 @@
 //! Nothing in this crate ever executes a command string received from Telegram: every action is
 //! a fixed Rust function, and the only programs ever started from here are the Tailscale CLI
 //! (`tailscale.exe status --json --peers=false | up | down`, discovered from the registry/service
-//! config), our own `Vigil.exe --lock` session helper and our own
-//! `Vigil.exe ssid-helper` (Wi-Fi SSID lookup kept out of the service process) — all
-//! with fixed argument lists, created under `process::SPAWN_LOCK`.
+//! config), our own `Vigil.exe --lock` session helper, our own `Vigil.exe --screenshot [--wake]`
+//! screen capture helper and our own `Vigil.exe ssid-helper` / `Vigil.exe perf-helper` (Wi-Fi
+//! SSID lookup and performance snapshot kept out of the service process) — all with fixed
+//! argument lists, created under `process::SPAWN_LOCK`.
 
 pub mod battery;
 pub mod network;
@@ -14,6 +15,7 @@ pub mod power;
 pub mod privilege;
 pub mod process;
 pub mod scm;
+pub mod screenshot;
 pub mod session;
 pub mod sysinfo;
 pub mod tailscale;
@@ -326,6 +328,15 @@ pub trait SystemActions: Send + Sync {
     fn performance(&self) -> Result<perf::PerfReport, String> {
         Err("performance information is not available here".into())
     }
+    /// `/screenshot`: a JPEG of everything the physical display shows (all monitors as one
+    /// image, including the lock / sign-in screen), taken by the short-lived
+    /// `Vigil.exe --screenshot` helper ([`screenshot`] module). `wake`: wake the display first
+    /// (visible to anyone at the PC; only on request). Never simulated: a screenshot changes
+    /// nothing.
+    fn screenshot(&self, wake: bool) -> Result<screenshot::ScreenCapture, screenshot::ScreenshotError> {
+        let _ = wake;
+        Err(screenshot::ScreenshotError::Failed("Screenshots are not available here.".into()))
+    }
     /// True when power, lock, logout and Tailscale up/down are simulated.
     fn is_dry_run(&self) -> bool;
 }
@@ -410,6 +421,13 @@ impl SystemActions for RealSystem {
 
     fn performance(&self) -> Result<perf::PerfReport, String> {
         perf::performance()
+    }
+
+    fn screenshot(&self, wake: bool) -> Result<screenshot::ScreenCapture, screenshot::ScreenshotError> {
+        // Not simulated in dry-run mode: it changes nothing. Our own program file (the image the
+        // SCM started from Program Files), like the perf helper.
+        let exe = std::env::current_exe().unwrap_or_else(|_| crate::paths::service_exe_path());
+        session::capture_console_screen(&exe, wake)
     }
 
     fn tailscale_status(&self) -> TailscaleStatus {
