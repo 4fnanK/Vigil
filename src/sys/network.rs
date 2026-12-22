@@ -10,7 +10,7 @@
 //!   NLM fallbacks do not. Nothing else is ever collected (no BSSID, scans, profiles or keys).
 //! * The SSID lookup never runs inside the service: the WinRT/COM/WLAN stack it loads keeps
 //!   ~1 MB private memory and several threads alive for the life of the process (measured). It
-//!   runs in a short-lived child, `<exe dir>\predator-service.exe ssid-helper` (fixed argument,
+//!   runs in a short-lived child, `<exe dir>\Vigil.exe ssid-helper` (fixed argument,
 //!   no input), started through [`process::run_with_timeout`] (hidden, kill-on-close job, 8 s
 //!   timeout). The helper ([`ssid_helper_main`]) re-resolves the Wi-Fi interface itself and
 //!   prints one JSON line `{"ssid":string|null,"note":string|null}`.
@@ -49,7 +49,7 @@ const PROBE_V6: Ipv6Addr = Ipv6Addr::new(0x2001, 0x067c, 0x04e8, 0xf004, 0, 0, 0
 /// `MIB_IF_ROW2.InterfaceAndOperStatusFlags` bits.
 const IF_FLAG_HARDWARE: u8 = 0x01;
 
-/// Hidden subcommand of predator-service.exe that runs [`ssid_helper_main`].
+/// Hidden subcommand of Vigil.exe that runs [`ssid_helper_main`].
 pub const SSID_HELPER_ARG: &str = "ssid-helper";
 /// Upper bound for the helper (normally 50–300 ms including process start; a one-off 33 s stall
 /// of the first WLAN/WinRT call was observed on this machine, so never wait unbounded).
@@ -77,7 +77,7 @@ pub fn collect() -> Result<NetworkInfo, String> {
     Ok(info)
 }
 
-/// Entry point of `predator-service.exe ssid-helper`: resolve the SSID of the Wi-Fi interface
+/// Entry point of `Vigil.exe ssid-helper`: resolve the SSID of the Wi-Fi interface
 /// that carries the primary connection, in this (short-lived) process — WLAN API → WinRT → NLM —
 /// and print exactly one JSON line `{"ssid":string|null,"note":string|null}` to stdout. Always
 /// returns exit code 0; failures are reported through `note`. Needs no logging or data directory.
@@ -948,14 +948,14 @@ mod tests {
         let (s, n) = helper_result(&out("", None, true));
         assert_eq!(s, None);
         assert!(n.unwrap().contains("did not answer in time"));
-        let (s, n) = helper_result(&out("usage: predator-service ...", Some(2), false));
+        let (s, n) = helper_result(&out("usage: Vigil.exe ...", Some(2), false));
         assert_eq!(s, None);
         assert!(n.unwrap().contains("helper failed"));
     }
 
     #[test]
     fn helper_spawn_failures_become_notes() {
-        let (s, n) = ssid_via_helper(Path::new(r"C:\definitely\not\here\predator-service.exe"));
+        let (s, n) = ssid_via_helper(Path::new(r"C:\definitely\not\here\Vigil.exe"));
         assert_eq!(s, None);
         assert!(n.unwrap().contains("could not be started"));
         // A program that does not speak the protocol (whoami.exe rejects the argument).
@@ -972,7 +972,7 @@ mod tests {
         assert_eq!(clean_text("Café ✓").as_deref(), Some("Café ✓"));
     }
 
-    /// Live probe of the service side (`collect()` spawns `predator-service.exe ssid-helper` next
+    /// Live probe of the service side (`collect()` spawns `Vigil.exe ssid-helper` next
     /// to the test executable, so its SSID note says "could not be started" unless one was copied
     /// there) and of the helper-side lookup, which runs WLAN/WinRT/NLM in THIS test process.
     /// Run with `cargo test --lib sys::network -- --ignored --nocapture`.

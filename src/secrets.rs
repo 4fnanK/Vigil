@@ -67,7 +67,8 @@ const MAGIC: &[u8; 4] = b"PDT1";
 const SCOPE_MACHINE: u8 = b'M';
 const SCOPE_USER: u8 = b'U';
 /// Fixed application entropy: a blob from another DPAPI user cannot be decrypted by us by
-/// accident, and a casual `CryptUnprotectData` without the entropy fails.
+/// accident, and a casual `CryptUnprotectData` without the entropy fails. The bytes date from the
+/// program's first name and never change: tokens stored by any earlier version stay readable.
 const ENTROPY: &[u8] = b"PredatorRemoteController/v1";
 /// token.dat is tiny (≈ 300 bytes); refuse anything absurd.
 const MAX_FILE_BYTES: u64 = 64 * 1024;
@@ -150,7 +151,7 @@ pub fn stored_scope(path: &Path) -> Result<Option<Scope>, String> {
 fn read_token_file(path: &Path) -> Result<Vec<u8>, String> {
     let meta = std::fs::metadata(path).map_err(|e| match e.kind() {
         std::io::ErrorKind::NotFound => {
-            format!("No bot token is stored ({} not found). Run 'predator-service set-token'.", path.display())
+            format!("No bot token is stored ({} not found). Run 'Vigil.exe set-token'.", path.display())
         }
         std::io::ErrorKind::PermissionDenied => {
             format!("Access to {} was denied (administrator rights are required).", path.display())
@@ -257,7 +258,7 @@ mod tests {
     const TOKEN: &str = "123456789:AAFakeTokenForTestsOnly_0123456789a";
 
     fn temp_dir() -> std::path::PathBuf {
-        let d = std::env::temp_dir().join(format!("predator-secrets-{}", crate::util::rand::hex(6)));
+        let d = std::env::temp_dir().join(format!("vigil-secrets-{}", crate::util::rand::hex(6)));
         std::fs::create_dir_all(&d).unwrap();
         d
     }

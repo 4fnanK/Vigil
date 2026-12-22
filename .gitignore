@@ -2,6 +2,7 @@
 /target/
 /target-*/
 /dist/
+/*.exe
 *.pdb
 *.ilk
 *.exp

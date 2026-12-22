@@ -1,5 +1,5 @@
 //! Local IPC between the tray app and the service over a named pipe
-//! (`\\.\pipe\PredatorRemoteController`).
+//! (`\\.\pipe\Vigil`).
 //!
 //! Protocol: one request per connection. The client writes one JSON [`IpcRequest`] terminated by
 //! `\n`, the server answers one JSON [`IpcResponse`] terminated by `\n`, then closes.
@@ -253,7 +253,7 @@ pub fn request(req: &IpcRequest, timeout: Duration) -> Result<IpcResponse, Strin
         crate::paths::PIPE_NAME,
         req,
         timeout,
-        crate::service::pipe::ServerCheck::PredatorService,
+        crate::service::pipe::ServerCheck::VigilService,
     )
 }
 

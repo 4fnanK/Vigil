@@ -744,7 +744,7 @@ pub(crate) fn remove_user(ctx: &AppContext, caller: &Caller, id: i64) -> IpcResp
         ("Role".to_string(), removed.role.label().to_string()),
         ("Removed by".to_string(), format!("tray/CLI on this PC (user {})", caller.name)),
     ];
-    if let Err(e) = catch(|| ctx.emit_notice(NotificationKind::Security, "🗑", "TELEGRAM USER REMOVED", &lines, &[]))
+    if let Err(e) = catch(|| ctx.emit_notice(NotificationKind::Security, "", "Telegram User Removed", &lines, &[]))
         .and_then(|r| r.map_err(|e| e.to_string()))
     {
         log_error!("could not queue the user-removed notification: {e}");
@@ -853,7 +853,7 @@ fn set_feature(sh: &Shared, client: &ClientIdentity, key: &str, enabled: bool) -
                 ("Changed by".to_string(), format!("tray/CLI on this PC (user {who})")),
             ];
             let now = crate::util::time::now_unix();
-            if let Err(e) = catch(|| sh.ctx.emit_system("⚙️", "FEATURE CHANGED", &lines, now, None)) {
+            if let Err(e) = catch(|| sh.ctx.emit_system("", "Feature Changed", &lines, now, None)) {
                 log_error!("cannot render the feature-change notification: {e}");
             }
             IpcResponse::Ok { message: format!("{} {}", feature.label(), state.to_lowercase()) }
@@ -881,11 +881,11 @@ fn restart_service(sh: &Shared, client: &ClientIdentity) -> IpcResponse {
     }
 }
 
-/// Start `predator-service.exe restart-helper` detached (it survives our own stop).
+/// Start `Vigil.exe restart-helper` detached (it survives our own stop).
 pub(crate) fn spawn_restart_helper(data_root: &std::path::Path) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
     use windows_sys::Win32::System::Threading::{CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, DETACHED_PROCESS};
-    let exe = std::env::current_exe().map_err(|e| format!("Cannot locate predator-service.exe: {e}"))?;
+    let exe = std::env::current_exe().map_err(|e| format!("Cannot locate Vigil.exe: {e}"))?;
     // No other spawn may run while handles are inheritable (crate-wide spawn lock).
     let _spawn = crate::sys::process::SPAWN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     std::process::Command::new(exe)
@@ -1166,7 +1166,7 @@ mod tests {
 
     #[test]
     fn pairing_over_a_real_pipe() {
-        let name = format!(r"\\.\pipe\PredatorRemoteController-test-{}", crate::util::rand::hex(6));
+        let name = format!(r"\\.\pipe\Vigil-test-{}", crate::util::rand::hex(6));
         let ctx = AppContext::for_tests();
         let stop = Arc::new(StopFlag::new());
         let (n2, s2, c2) = (name.clone(), stop.clone(), ctx.clone());
@@ -1236,7 +1236,7 @@ mod tests {
         assert!(!ctx.settings.is_authorized(BOB), "revoked at once");
         let n = ctx.queue.front().expect("removal notice queued");
         assert_eq!(n.kind, NotificationKind::Security);
-        assert!(n.html.contains("TELEGRAM USER REMOVED") && n.html.contains("bob"), "{}", n.html);
+        assert!(n.html.contains("Telegram User Removed") && n.html.contains("bob"), "{}", n.html);
         assert!(n.html.contains(r"MY-PC\alice"), "names the PC account: {}", n.html);
         assert!(n.delivered_to.is_empty(), "every remaining user is told");
     }
@@ -1247,7 +1247,7 @@ mod tests {
     fn slow_requests_run_on_workers() {
         let facts = crate::service::winsec::current_process_facts().unwrap();
         let sddl = format!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;{})", facts.sid);
-        let name = format!(r"\\.\pipe\PredatorRemoteController-test-{}", crate::util::rand::hex(6));
+        let name = format!(r"\\.\pipe\Vigil-test-{}", crate::util::rand::hex(6));
         let stop = Arc::new(StopFlag::new());
         let (n2, s2) = (name.clone(), stop.clone());
         let server = std::thread::Builder::new()
@@ -1277,7 +1277,7 @@ mod tests {
 
     #[test]
     fn end_to_end_over_a_real_pipe() {
-        let name = format!(r"\\.\pipe\PredatorRemoteController-test-{}", crate::util::rand::hex(6));
+        let name = format!(r"\\.\pipe\Vigil-test-{}", crate::util::rand::hex(6));
         let stop = Arc::new(StopFlag::new());
         let (n2, s2) = (name.clone(), stop.clone());
         let server = std::thread::Builder::new()

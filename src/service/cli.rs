@@ -39,7 +39,7 @@ pub(crate) enum UsersCmd {
 /// Options of `setup` (also used for a start without arguments).
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub(crate) struct SetupOptions {
-    /// Text file with the bot token (instead of the hidden prompt).
+    /// Text file with the bot token (instead of typing it).
     pub token_file: Option<PathBuf>,
     /// Authorize this Telegram user id as Admin (instead of interactive pairing).
     pub telegram_id: Option<i64>,
@@ -47,6 +47,15 @@ pub(crate) struct SetupOptions {
     pub yes: bool,
     /// Internal: SID of the account that started setup before the elevation (the tray owner).
     pub invoking_sid: Option<String>,
+    /// `--verbose` (passed on to the elevated copy).
+    pub verbose: bool,
+}
+
+/// Options of `uninstall-app` (Settings → Apps → Uninstall, the tray menu, or typed).
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub(crate) struct UninstallAppOptions {
+    /// Never ask: remove everything, including the data folder.
+    pub yes: bool,
     /// `--verbose` (passed on to the elevated copy).
     pub verbose: bool,
 }
@@ -109,9 +118,9 @@ pub(crate) enum Command {
     /// Internal (not in the usage text): take one performance snapshot in a short-lived child
     /// process and print one JSON line (keeps gdi32/win32u out of the service process).
     PerfHelper,
-    /// Internal diagnostic (not in the usage text): write the embedded tray program to a new
-    /// file and verify it (used by scripts/build.ps1).
-    ExtractTray(PathBuf),
+    /// Remove Vigil completely (elevates itself): service, tray icon, program folder,
+    /// "Installed apps" entry and — unless kept — the data folder.
+    UninstallApp(UninstallAppOptions),
 }
 
 /// A parsed command line.
@@ -144,15 +153,15 @@ impl Args {
         }
         match self.next() {
             Some(v) if !v.starts_with("--") => Ok(v),
-            _ => Err(format!("'{flag}' needs a value (see 'predator-service help')")),
+            _ => Err(format!("'{flag}' needs a value (see 'Vigil.exe help')")),
         }
     }
 
     fn unknown(&self, arg: &str) -> String {
         if arg.starts_with('-') {
-            format!("unknown option '{arg}' for '{}' (see 'predator-service help')", self.command)
+            format!("unknown option '{arg}' for '{}' (see 'Vigil.exe help')", self.command)
         } else {
-            format!("unexpected argument '{arg}' for '{}' (see 'predator-service help')", self.command)
+            format!("unexpected argument '{arg}' for '{}' (see 'Vigil.exe help')", self.command)
         }
     }
 }
@@ -227,7 +236,7 @@ pub(crate) fn parse(argv: &[String]) -> Result<Invocation, String> {
             "--admin" if cmd == "pair" => admin = true,
             // Accepted for older scripts: pairing goes through the running service now.
             "--force" if cmd == "pair" => {}
-            "--yes" | "-y" if cmd == "setup" => yes = true,
+            "--yes" | "-y" if cmd == "setup" || cmd == "uninstall-app" => yes = true,
             "--invoking-sid" if cmd == "setup" => invoking_sid = Some(a.value("--invoking-sid", inline)?),
             "--telegram-id" if cmd == "set-owner" || cmd == "setup" => {
                 let v = a.value("--telegram-id", inline)?;
@@ -245,7 +254,7 @@ pub(crate) fn parse(argv: &[String]) -> Result<Invocation, String> {
             // console mode is always dry-run; the flag is accepted for clarity
             "--dry-run" if cmd == "console" => {}
             "--stdin-commands" if cmd == "console" => stdin_commands = true,
-            _ if !raw.starts_with('-') && matches!(cmd.as_str(), "features" | "audit" | "users" | "extract-tray") => {
+            _ if !raw.starts_with('-') && matches!(cmd.as_str(), "features" | "audit" | "users") => {
                 positionals.push(raw)
             }
             _ => return Err(a.unknown(&raw)),
@@ -318,11 +327,8 @@ pub(crate) fn parse(argv: &[String]) -> Result<Invocation, String> {
         "ssid-helper" => Command::SsidHelper,
         "perf-helper" => Command::PerfHelper,
         "performance" | "perf" => Command::Performance,
-        "extract-tray" => match positionals.as_slice() {
-            [path] => Command::ExtractTray(PathBuf::from(path)),
-            _ => return Err("usage: extract-tray PATH".into()),
-        },
-        other => return Err(format!("unknown command '{other}' (see 'predator-service help')")),
+        "uninstall-app" => Command::UninstallApp(UninstallAppOptions { yes, verbose }),
+        other => return Err(format!("unknown command '{other}' (see 'Vigil.exe help')")),
     };
     Ok(Invocation { command, data_dir, verbose })
 }
@@ -334,13 +340,13 @@ pub(crate) fn usage() -> String {
         "{product} {version} — Windows service and management tool
 
 USAGE
-  Vigil.exe                (no arguments: setup wizard / management menu)
-  predator-service.exe <command> [options]    (the installed copy of the same program)
+  Vigil.exe                     (no arguments: setup wizard / management menu)
+  Vigil.exe <command> [options]
 
 GETTING STARTED
   Start the program without arguments (double-click it). It asks for administrator rights and
-  then installs everything step by step: bot token, pairing of your Telegram account, program
-  files, service, tray icon, Tailscale check. Once installed, the same start opens the menu:
+  then installs everything step by step: Tailscale check, bot token, pairing of your Telegram
+  account, program file, service and tray icon. Once installed, the same start opens the menu:
   status, pair a Telegram user, list/remove users, change the token, update, uninstall.
   setup [--token-file F] [--telegram-id ID] [--yes]
                               The same from a prompt. --yes never asks (scripted installs; a new
@@ -357,18 +363,22 @@ TELEGRAM USERS (while the service runs, the tray owner may pair User accounts an
 
 SERVICE (Administrator)
   install [--start]           Register or update the service from the folder of this exe, secure
-                              the data directory, enable logon auditing and the tray autostart
+                              the data directory, enable logon auditing, add Vigil to Installed
+                              apps
   uninstall [--keep-audit-policy] [--purge-data]
-                              Stop and remove the service and the tray autostart; restores the
-                              original audit policy unless --keep-audit-policy (the menu's
-                              Uninstall also deletes the program files)
+                              Stop and remove the service; restores the original audit policy
+                              unless --keep-audit-policy
+  uninstall-app [--yes]       Remove Vigil completely: service, tray icon, program folder, the
+                              Installed apps entry and (asked; always with --yes) the data folder.
+                              Asks for administrator rights itself
+  tray                        Show the tray icon (the service starts it for the owner at sign-in)
   start | stop                Start / stop the service
   status                      Service state and runtime details
 
 SETTINGS (Administrator)
   set-token [--file PATH | --stdin] [--no-verify]
                               Store the Telegram bot token, encrypted with DPAPI. Without options
-                              it is typed into a hidden prompt. The token is checked with getMe
+                              it is pasted at a prompt. The token is checked with getMe
   set-owner-sid (--user NAME | --sid SID)
                               Windows account allowed to use the tray controls
   features [list | enable KEY | disable KEY]
@@ -388,7 +398,7 @@ DIAGNOSTICS
   version | help
 
 COMMON OPTIONS
-  --data-dir DIR              Use DIR instead of %ProgramData%\\Predator (not for setup, install,
+  --data-dir DIR              Use DIR instead of %ProgramData%\\Vigil (not for setup, install,
                               uninstall, start, stop)
   --verbose, -v               Debug output
 
@@ -436,7 +446,7 @@ mod tests {
         assert_eq!(cmd(&["perf"]), Command::Performance);
         assert!(p(&["ssid-helper", "extra"]).is_err());
         assert!(!usage().contains("ssid-helper"), "internal command stays out of the usage text");
-        assert!(!usage().contains("extract-tray"), "internal command stays out of the usage text");
+        assert!(usage().contains("uninstall-app") && !usage().contains("predator"));
         assert!(!usage().contains("invoking-sid"), "internal option stays out of the usage text");
         assert!(p(&["frobnicate"]).unwrap_err().contains("unknown command"));
         assert!(p(&["install", "--purge-data"]).unwrap_err().contains("unknown option"));
@@ -524,7 +534,7 @@ mod tests {
         for item in ["setup [--token-file F]", "pair [--admin] [--ttl SECS]", "users [list | remove ID]"] {
             assert!(usage().contains(item), "{item}");
         }
-        assert!(usage().contains(r"%ProgramData%\Predator"));
+        assert!(usage().contains(r"%ProgramData%\Vigil"));
     }
 
     #[test]
@@ -555,9 +565,13 @@ mod tests {
         assert!(p(&["setup", "--telegram-id", "0"]).is_err());
         assert!(p(&["setup", "--start"]).unwrap_err().contains("unknown option"));
         assert!(p(&["setup", "extra"]).unwrap_err().contains("unexpected argument"));
-        assert_eq!(cmd(&["extract-tray", r"C:\x\t.exe"]), Command::ExtractTray(r"C:\x\t.exe".into()));
-        assert!(p(&["extract-tray"]).is_err());
-        assert!(p(&["extract-tray", "a", "b"]).is_err());
+        assert!(p(&["extract-tray"]).unwrap_err().contains("unknown command"), "removed in 2.0");
+        assert_eq!(cmd(&["uninstall-app"]), Command::UninstallApp(UninstallAppOptions::default()));
+        assert_eq!(
+            cmd(&["uninstall-app", "--yes", "-v"]),
+            Command::UninstallApp(UninstallAppOptions { yes: true, verbose: true })
+        );
+        assert!(p(&["uninstall-app", "--purge-data"]).is_err());
         // Options stay specific to their command.
         assert!(p(&["install", "--yes"]).is_err());
         assert!(p(&["console", "--telegram-id", "1"]).is_err());

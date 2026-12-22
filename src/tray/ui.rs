@@ -69,7 +69,7 @@ unsafe extern "system" {
 const WM_TRAY: u32 = WM_APP + 1;
 /// `uID` of our (only) notification icon.
 const TRAY_UID: u32 = 1;
-const CLASS_NAME: &str = "PredatorRemoteControllerTray";
+const CLASS_NAME: &str = "VigilTray";
 const STATUS_CAPTION: &str = "Vigil — Service Status";
 const PAIRING_CAPTION: &str = "Vigil — Pair Telegram User";
 const USERS_CAPTION: &str = "Vigil — Telegram Users";
@@ -235,7 +235,7 @@ enum Instance {
     AlreadyRunning,
 }
 
-/// One tray per session: `Local\PredatorRemoteControllerTray`.
+/// One tray per session: `Local\VigilTray`.
 fn acquire_single_instance() -> Instance {
     let name = wide(paths::TRAY_MUTEX);
     // SAFETY: valid NUL-terminated name, default security, not initially owned.
@@ -964,7 +964,7 @@ fn check_pending_start(hwnd: HWND) {
         balloon(
             hwnd,
             "Vigil service is not running",
-            "The service did not start. Run \"predator-service.exe status\" in an elevated command prompt for details.",
+            "The service did not start. Run \"Vigil.exe status\" in an elevated command prompt for details.",
             NIIF_WARNING,
         );
     }
@@ -1101,6 +1101,7 @@ fn run_action(hwnd: HWND, action: MenuAction) -> bool {
         MenuAction::ToggleFeature(f) => toggle_feature(hwnd, f),
         MenuAction::RestartService => restart_service(hwnd),
         MenuAction::StartService => start_service(hwnd),
+        MenuAction::Uninstall => uninstall(hwnd),
         MenuAction::Exit => {
             request_exit(hwnd); // never stops the service
             false
@@ -1292,19 +1293,10 @@ fn restart_service(hwnd: HWND) -> bool {
     }
 }
 
-/// `runas <exe dir>\predator-service.exe start` (UAC prompt).
+/// `runas Vigil.exe start` (this program, UAC prompt).
 fn start_service(hwnd: HWND) -> bool {
+    let exe = paths::tray_exe_path();
     let dir = paths::exe_dir();
-    let exe = dir.join(paths::SERVICE_EXE);
-    if !exe.is_file() {
-        balloon(
-            hwnd,
-            "Could not start the service",
-            &format!("{} was not found in {}.", paths::SERVICE_EXE, dir.display()),
-            NIIF_ERROR,
-        );
-        return true;
-    }
     match shell_execute(hwnd, "runas", &wide_path(&exe), Some("start"), Some(&dir), SW_HIDE) {
         Ok(()) => {
             with_app(|a| a.pending_start = true);
@@ -1312,6 +1304,18 @@ fn start_service(hwnd: HWND) -> bool {
         }
         Err(ERROR_CANCELLED) => {} // the user declined the UAC prompt
         Err(code) => balloon(hwnd, "Could not start the service", &error_text(code), NIIF_ERROR),
+    }
+    true
+}
+
+/// `runas Vigil.exe uninstall-app`: a console window (elevated) explains, asks and removes
+/// everything — this tray icon included.
+fn uninstall(hwnd: HWND) -> bool {
+    let exe = paths::tray_exe_path();
+    let dir = paths::exe_dir();
+    match shell_execute(hwnd, "runas", &wide_path(&exe), Some("uninstall-app"), Some(&dir), SW_SHOWNORMAL) {
+        Ok(()) | Err(ERROR_CANCELLED) => {}
+        Err(code) => balloon(hwnd, "Could not start the uninstall", &error_text(code), NIIF_ERROR),
     }
     true
 }

@@ -9,7 +9,7 @@ Please **do not open a public issue** for security problems. Use GitHub's privat
 **Security → Report a vulnerability** on this repository (GitHub Security Advisories).
 
 Include:
-- the version (`Vigil.exe version`),
+- the version (`Vigil.exe version`, or the version shown in Settings → Apps → Installed apps),
 - what an attacker needs (local account? network access? a Telegram account?),
 - steps to reproduce and the impact you observed.
 
@@ -27,10 +27,11 @@ Only the latest release receives security fixes.
 | Who can control the PC | Only Telegram accounts paired with a one-time code created **on the PC itself** (admin rights or the tray owner). Authorization uses the numeric Telegram user id only — never usernames. Private chats only; the bot leaves groups. |
 | Pairing codes | 8 random digits, single use, 10-minute lifetime, invalidated after 5 wrong attempts, per-user attempt limits. Unauthorized users get the same generic reply whether or not a code exists. |
 | Dangerous actions | Shutdown, restart, sleep and hibernate need a per-user confirmation button that expires and can be used once. Commands sent while the PC was offline are not executed late. |
-| Bot token | Stored encrypted with Windows DPAPI in `%ProgramData%\Predator` (SYSTEM + Administrators only). Never logged; log lines are redacted. |
-| No remote shell | Telegram input is never passed to a shell. Every action is a fixed function; the only programs ever started are Tailscale's own CLI with fixed arguments and the program's own helper modes. |
+| Bot token | Stored encrypted with Windows DPAPI in `%ProgramData%\Vigil` (SYSTEM + Administrators only). Never logged; log lines are redacted. |
+| No remote shell | Telegram input is never passed to a shell. Every action is a fixed function; the only programs ever started are Tailscale's own CLI and app with fixed arguments and the program's own file (the tray icon and short-lived helper modes). |
 | Network | TLS 1.2/1.3 through Windows SChannel with full certificate-chain and host-name validation. |
-| Local IPC (tray) | Named pipe restricted to SYSTEM, Administrators and the interactive user; every request is authorized by the caller's Windows account; the client verifies the pipe server is the real service. |
+| Local IPC (tray) | Named pipe `\\.\pipe\Vigil`, restricted to SYSTEM, Administrators and the interactive user; every request is authorized by the caller's Windows account; the client verifies the pipe server is the real service. |
+| Program file | Installed in `C:\Program Files\Vigil`, which only administrators can change; setup verifies the copy with SHA-256 and refuses a program folder that other accounts can modify. |
 
 Keep your bot token private. If it leaks, revoke it in @BotFather (`/revoke`) and run the program
-again to enter the new token.
+again to enter the new token (**Change the bot token** in the management menu).

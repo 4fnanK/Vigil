@@ -38,6 +38,6 @@ jobs:
         with:
           name: Vigil-${{ github.sha }}
           path: |
-            dist/Vigil.exe
+            dist/Vigil_*.exe
             dist/SHA256SUMS.txt
           if-no-files-found: error

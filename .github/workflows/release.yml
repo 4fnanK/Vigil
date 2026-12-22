@@ -35,7 +35,8 @@ jobs:
         shell: pwsh
         run: |
           $tag = '${{ github.event.inputs.tag || github.ref_name }}'
-          $exeVersion = (& ./dist/Vigil.exe version) -replace '.*\s', ''
+          $exe = Get-ChildItem ./dist/Vigil_*.exe | Select-Object -First 1
+          $exeVersion = (& $exe.FullName version) -replace '.*\s', ''
           if ("v$exeVersion" -ne $tag) { throw "Tag $tag does not match the built version $exeVersion (Cargo.toml)." }
 
       - name: Publish GitHub release
@@ -45,6 +46,6 @@ jobs:
           name: Vigil ${{ github.event.inputs.tag || github.ref_name }}
           body_path: .github/RELEASE_NOTES.md
           files: |
-            dist/Vigil.exe
+            dist/Vigil_*.exe
             dist/SHA256SUMS.txt
           fail_on_unmatched_files: true

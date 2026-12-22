@@ -44,7 +44,7 @@ use crate::config::{AddUserOutcome, AuthorizedUser, MAX_AUTHORIZED_USERS};
 use crate::context::AppContext;
 use crate::features::Feature;
 use crate::notify::NotificationKind;
-use crate::sys::{PowerAction, SystemActions};
+use crate::sys::{LockState, PowerAction, SystemActions};
 use crate::util::time::now_unix;
 use crate::util::truncate_chars;
 
@@ -349,23 +349,23 @@ impl Bot {
     pub fn command_list() -> Vec<(&'static str, &'static str)> {
         vec![
             ("menu", "Open the control panel"),
-            ("status", "System status with live performance"),
-            ("performance", "Live CPU, GPU, memory, temperature, disk and network"),
+            ("status", "Lock state, battery and live performance"),
+            ("performance", "Live CPU, GPU, memory, disk and network"),
             ("network", "Network information"),
             ("battery", "Battery status"),
             ("history", "Recent logins"),
             ("features", "Switch features on or off"),
-            ("tailscale", "Tailscale status and Up/Down"),
-            ("lock", "Lock the PC (immediate)"),
-            ("logout", "Log off the active user (immediate)"),
-            ("shutdown", "Shut down (asks for confirmation)"),
-            ("restart", "Restart (asks for confirmation)"),
-            ("sleep", "Sleep (asks for confirmation)"),
-            ("hibernate", "Hibernate (asks for confirmation)"),
+            ("tailscale", "Tailscale status and controls"),
+            ("lock", "Lock the PC"),
+            ("logout", "Log off the active user"),
+            ("shutdown", "Shut down the PC"),
+            ("restart", "Restart the PC"),
+            ("sleep", "Put the PC to sleep"),
+            ("hibernate", "Hibernate the PC"),
             ("cancel", "Cancel a pending confirmation"),
             ("clear", "Delete menus and replies from this chat"),
-            ("users", "Paired Telegram accounts (admins can remove them)"),
-            ("pair", "Pair this Telegram account with a code from the PC"),
+            ("users", "Paired Telegram accounts"),
+            ("pair", "Pair this account with a code from the PC"),
             ("help", "All commands and the security policy"),
         ]
     }
@@ -610,8 +610,7 @@ impl Bot {
             ("Role".to_string(), user.role.label().to_string()),
             ("Computer".to_string(), ctx.computer_name.clone()),
         ];
-        if let Err(e) =
-            ctx.emit_notice(NotificationKind::Security, "👤", "NEW TELEGRAM USER PAIRED", &lines, &[user.id])
+        if let Err(e) = ctx.emit_notice(NotificationKind::Security, "", "New Telegram User Paired", &lines, &[user.id])
         {
             crate::log_error!("could not queue the new-user notification: {e}");
         }
@@ -646,7 +645,7 @@ impl Bot {
             ("Name".to_string(), truncate_chars(&full_name(from), 64)),
             ("Message".to_string(), text),
         ];
-        if let Err(e) = self.inner.ctx.emit_security("UNAUTHORIZED ACCESS ATTEMPT", &lines) {
+        if let Err(e) = self.inner.ctx.emit_security("Unauthorized Access Attempt", &lines) {
             crate::log_error!("could not queue the unauthorized-access alert: {e}");
         }
     }
@@ -786,7 +785,7 @@ impl Bot {
                 }
                 Err(e) => {
                     crate::log_error!("could not save feature {}: {e}", f.key());
-                    Ack::Alert(format!("❌ Could not save the setting: {e}"))
+                    Ack::Alert(format!("Could not save the setting: {e}"))
                 }
             },
             CallbackAction::Power(a) => {
@@ -794,9 +793,11 @@ impl Bot {
                 Ack::Silent
             }
             CallbackAction::Lock => {
+                // Answer first: the lock is verified, which can take a few seconds.
+                self.answer(callback_id, Some("Locking…"), false);
                 let sc = self.lock_screen();
                 self.edit_or_send(chat, message_id, &sc);
-                Ack::Silent
+                Ack::Done
             }
             CallbackAction::Logout => {
                 let sc = self.logout_screen();
@@ -863,8 +864,7 @@ impl Bot {
                     ("Role".to_string(), removed.role.label().to_string()),
                     ("Removed by".to_string(), format!("{} ({})", me.label(), me.id)),
                 ];
-                if let Err(e) = ctx.emit_notice(NotificationKind::Security, "🗑", "TELEGRAM USER REMOVED", &lines, &[])
-                {
+                if let Err(e) = ctx.emit_notice(NotificationKind::Security, "", "Telegram User Removed", &lines, &[]) {
                     crate::log_error!("could not queue the user-removed notification: {e}");
                 }
                 Ack::Toast(format!("Removed {}", removed.label()))
@@ -1009,13 +1009,9 @@ impl Bot {
             Nav::Tailscale => {
                 self.gate(Feature::TailscaleManagement).unwrap_or_else(|| ui::tailscale_screen(&sys.tailscale_status()))
             }
-            Nav::Performance => self.gate(Feature::PerformanceInfo).unwrap_or_else(|| {
-                ui::performance_screen(
-                    &sys.performance(),
-                    &ctx.computer_name,
-                    Some(crate::sys::sysinfo::process_memory().0),
-                )
-            }),
+            Nav::Performance => self
+                .gate(Feature::PerformanceInfo)
+                .unwrap_or_else(|| ui::performance_screen(&sys.performance(), &ctx.computer_name)),
             Nav::Help => {
                 let s = ctx.settings.get();
                 ui::help_screen_with(s.confirm_timeout_secs, s.stale_command_secs, ctx.auto_clean_after())
@@ -1026,16 +1022,13 @@ impl Bot {
     fn main_menu(&self) -> Screen {
         let ctx = &self.inner.ctx;
         let st = self.inner.sys.system_status();
+        let lock_state = LockState::from_sessions(&st.sessions);
         let computer = if ctx.computer_name.is_empty() { st.computer } else { ctx.computer_name.clone() };
-        let service_start_unix = if st.service_start_unix > 0 { st.service_start_unix } else { ctx.started_unix };
         ui::main_menu(&ui::MenuView {
             computer,
             boot_unix: st.boot_unix,
-            service_start_unix,
             now_unix: now_unix(),
-            security: ctx.status.security(),
-            ssh: ctx.status.ssh(),
-            queued: ctx.queue.len(),
+            lock_state,
             dry_run: self.inner.sys.is_dry_run(),
         })
     }
@@ -1050,13 +1043,9 @@ impl Bot {
             st.computer = ctx.computer_name.clone();
         }
         ui::status_screen(&ui::StatusView {
+            lock_state: LockState::from_sessions(&st.sessions),
             sys: st,
-            telegram: ctx.status.telegram_label().to_string(),
-            security: ctx.status.security(),
-            ssh: ctx.status.ssh(),
-            audit_policy: lock(&ctx.status.audit_policy).clone(),
-            queued: ctx.queue.len(),
-            delivered: ctx.status.delivered.load(Ordering::Relaxed),
+            battery: ctx.settings.feature(Feature::BatteryInfo).then(|| self.inner.sys.battery()),
             dry_run: self.inner.sys.is_dry_run(),
             now_unix: now_unix(),
             version: crate::VERSION.to_string(),
@@ -1068,8 +1057,13 @@ impl Bot {
         if let Some(sc) = self.gate(Feature::PowerManagement) {
             return sc;
         }
-        let r = self.inner.sys.lock();
-        crate::logging::security(&format!("lock requested via Telegram: {}", outcome(&r)));
+        // locks, then waits until Windows reports the PC locked (see `SystemActions::lock_verified`)
+        let r = self.inner.sys.lock_verified();
+        let logged = match &r {
+            Ok(rep) => Ok(format!("{} — state afterwards: {}", rep.message, rep.state.label())),
+            Err(e) => Err(e.clone()),
+        };
+        crate::logging::security(&format!("lock requested via Telegram: {}", outcome(&logged)));
         ui::lock_result(&r)
     }
 
@@ -1164,13 +1158,13 @@ impl Bot {
         if self.is_expired(&p) {
             crate::log_info!("telegram: {} confirmation expired", action.key());
             self.edit_or_send(p.chat_id, p.message_id, &ui::power_expired(action));
-            return Ack::Toast("⌛ Confirmation expired.".to_string());
+            return Ack::Toast("Confirmation expired.".to_string());
         }
         if let Some(sc) = self.gate(Feature::PowerManagement) {
             self.edit_or_send(p.chat_id, p.message_id, &sc);
             return Ack::Toast(format!("{} is disabled", Feature::PowerManagement.label()));
         }
-        self.answer(callback_id, Some(&format!("{} {}…", action.emoji(), action.label())), false);
+        self.answer(callback_id, Some(&format!("{}…", action.label())), false);
         let shown = self.edit_or_send(p.chat_id, p.message_id, &ui::power_progress(action));
         crate::logging::security(&format!("power action {} confirmed via Telegram", action.key()));
         let r = self.inner.sys.execute_power(action);
@@ -1696,11 +1690,13 @@ mod tests {
                 service_private_bytes: 3 << 20,
                 service_working_set_bytes: 6 << 20,
                 service_cpu_ms: 1500,
+                // the session reports locked once lock() ran (dry run: never)
                 sessions: vec![SessionInfo {
                     id: 1,
                     user: "alice".into(),
                     state: "Active".into(),
                     station: "Console".into(),
+                    locked: Some(!self.dry_run && self.count("lock") > 0),
                     ..Default::default()
                 }],
             }
@@ -1851,7 +1847,7 @@ mod tests {
                 assert!(!d.starts_with("cf:") && !d.starts_with("cx:"), "unexpected confirmation button {d}");
             }
         }
-        assert!(!tg.all_text().contains("CONFIRM"), "unexpected confirmation dialog");
+        assert!(!tg.all_text().contains("<b>Confirm "), "unexpected confirmation dialog");
     }
 
     // ───────────── pure helpers ─────────────
@@ -1965,7 +1961,7 @@ mod tests {
         assert_eq!(h.sys.executed(), 0);
         assert_eq!(h.ctx.queue.len(), 1);
         let alert = h.ctx.queue.front().unwrap().html;
-        assert!(alert.contains("UNAUTHORIZED ACCESS ATTEMPT"));
+        assert!(alert.contains("Unauthorized Access Attempt"));
         assert!(alert.contains(&STRANGER.to_string()));
         // second attempt within the hour: logged only
         h.bot.handle_update(&msg_update(m));
@@ -2113,7 +2109,7 @@ mod tests {
         h.cmd_at("/lock", old);
         assert_eq!(h.sys.executed(), 0);
         let t = h.tg.last_text();
-        assert!(t.starts_with("⌛ Ignored /lock sent at "), "{t}");
+        assert!(t.starts_with("Ignored /lock sent at "), "{t}");
         assert!(t.contains("older than 5 minutes"));
 
         for cmd in ["/logout", "/shutdown", "/tailscale up", "/tailscale down"] {
@@ -2124,9 +2120,9 @@ mod tests {
         assert!(h.bot.pending_nonce().is_none());
 
         h.cmd_at("/status", old);
-        assert!(h.tg.last_text().contains("SYSTEM STATUS"));
+        assert!(h.tg.last_text().contains("<b>System Status</b>"));
         h.cmd_at("/network", old);
-        assert!(h.tg.last_text().contains("NETWORK STATUS"));
+        assert!(h.tg.last_text().contains("<b>Network Status</b>"));
     }
 
     // ───────────── backlogged button presses ─────────────
@@ -2200,15 +2196,15 @@ mod tests {
     fn backlog_read_only_buttons_still_work() {
         let h = harness();
         let expected = [
-            (Nav::Main, "VIGIL REMOTE CONTROL"),
-            (Nav::Status, "SYSTEM STATUS"),
-            (Nav::Network, "NETWORK STATUS"),
-            (Nav::Battery, "BATTERY STATUS"),
-            (Nav::History, "LOGIN HISTORY"),
-            (Nav::Features, "VIGIL FEATURES"),
-            (Nav::Tailscale, "TAILSCALE"),
-            (Nav::Help, "HELP"),
-            (Nav::Performance, "LIVE PERFORMANCE"),
+            (Nav::Main, "<b>Vigil Remote Control</b>"),
+            (Nav::Status, "<b>System Status</b>"),
+            (Nav::Network, "<b>Network Status</b>"),
+            (Nav::Battery, "<b>Battery Status</b>"),
+            (Nav::History, "<b>Login History</b>"),
+            (Nav::Features, "<b>Features</b>"),
+            (Nav::Tailscale, "<b>Tailscale</b>"),
+            (Nav::Help, "<b>Help</b>"),
+            (Nav::Performance, "<b>Live Performance</b>"),
         ];
         assert_eq!(expected.len(), Nav::ALL.len());
         for (nav, needle) in expected {
@@ -2228,7 +2224,7 @@ mod tests {
         let (nonce, msg) = h.tg.last_confirmation();
         h.press_backlog_on(&format!("cx:{nonce}"), msg);
         assert!(h.bot.pending_nonce().is_none());
-        assert_eq!(h.tg.last_text(), "❌ Sleep cancelled.");
+        assert_eq!(h.tg.last_text(), "Sleep cancelled.");
         assert_eq!(h.sys.executed(), 0);
     }
 
@@ -2241,9 +2237,9 @@ mod tests {
         // ... an old one is refused with the usual stale text
         h.cmd_backlog_at("/logout", now_unix() - 1000);
         assert_eq!(h.sys.count("logout"), 0);
-        assert!(h.tg.last_text().starts_with("⌛ Ignored /logout sent at "));
+        assert!(h.tg.last_text().starts_with("Ignored /logout sent at "));
         h.cmd_backlog_at("/status", now_unix() - 1000);
-        assert!(h.tg.last_text().contains("SYSTEM STATUS"));
+        assert!(h.tg.last_text().contains("<b>System Status</b>"));
 
         // the same presses outside the backlog execute immediately (handle_update == from_backlog false)
         h.press("act:lock");
@@ -2296,6 +2292,144 @@ mod tests {
         assert_no_confirmation(&h.tg);
     }
 
+    /// `/lock` and the Lock button read the state back and say the PC is locked.
+    #[test]
+    fn lock_reports_the_verified_state() {
+        let h = harness();
+        h.cmd("/status");
+        assert!(h.tg.last_text().contains("\nState: Unlocked\n"), "{}", h.tg.last_text());
+        h.cmd("/lock");
+        let t = h.tg.last_text();
+        assert!(t.starts_with("🔒 <b>PC Locked</b>\n\nState: Locked (verified)\n"), "{t}");
+        assert!(t.contains("<i>Locked 1 session.</i>"), "{t}");
+        assert_eq!(h.tg.last_keyboard_in(OWNER).unwrap().callback_datas(), vec!["nav:main"]);
+        h.press("act:lock");
+        assert!(h.tg.edits().last().unwrap().1.starts_with("🔒 <b>PC Locked</b>"));
+        // the press is answered once, at once, with a short toast
+        assert_eq!(h.tg.answers(), vec![(Some("Locking…".to_string()), false)]);
+        assert_eq!(h.sys.count("lock"), 2, "one lock request per press");
+        // /status and the menu show the new state
+        h.cmd("/status");
+        assert!(h.tg.last_text().contains("\nState: 🔒 Locked\n"), "{}", h.tg.last_text());
+        assert!(h.tg.last_text().contains("\n• alice · Console · Active · 🔒 Locked"));
+        h.cmd("/menu");
+        assert!(h.tg.last_text().contains("\nState: 🔒 Locked\n"), "{}", h.tg.last_text());
+    }
+
+    /// Windows still reports the session unlocked after the wait: "requested, not confirmed".
+    #[test]
+    fn lock_that_windows_does_not_confirm() {
+        struct NeverLocks(MockSys);
+        impl SystemActions for NeverLocks {
+            fn check_power(&self, a: PowerAction) -> Result<(), String> {
+                self.0.check_power(a)
+            }
+            fn execute_power(&self, a: PowerAction) -> Result<String, String> {
+                self.0.execute_power(a)
+            }
+            fn lock(&self) -> Result<String, String> {
+                self.0.lock()
+            }
+            /// What the default `lock_verified` reports when the state never turns locked
+            /// (the waiting itself is tested in `sys`).
+            fn lock_verified(&self) -> Result<crate::sys::LockReport, String> {
+                let message = self.lock()?;
+                Ok(crate::sys::LockReport { message, state: LockState::Unlocked, simulated: false })
+            }
+            fn logout(&self) -> Result<String, String> {
+                self.0.logout()
+            }
+            fn network(&self) -> Result<NetworkInfo, String> {
+                self.0.network()
+            }
+            fn battery(&self) -> Result<BatteryInfo, String> {
+                self.0.battery()
+            }
+            fn tailscale_status(&self) -> TailscaleStatus {
+                self.0.tailscale_status()
+            }
+            fn tailscale_up(&self) -> TailscaleOpResult {
+                self.0.tailscale_up()
+            }
+            fn tailscale_down(&self) -> TailscaleOpResult {
+                self.0.tailscale_down()
+            }
+            fn system_status(&self) -> SystemStatus {
+                self.0.system_status()
+            }
+            fn is_dry_run(&self) -> bool {
+                false
+            }
+        }
+        let ctx = AppContext::for_tests();
+        let tg = Arc::new(MockTg::default());
+        let bot = Bot::new(ctx, tg.clone(), Arc::new(NeverLocks(MockSys::default())));
+        bot.handle_update(&msg_update(message(user(OWNER, "o"), chat(OWNER, "private"), "/lock", now_unix())));
+        let t = tg.last_text();
+        assert!(t.starts_with("🟡 <b>Lock Not Confirmed</b>\n"), "{t}");
+        assert!(t.contains("\nState: Unlocked\n"), "{t}");
+        assert!(!t.contains("PC Locked"), "{t}");
+    }
+
+    #[test]
+    fn lock_in_dry_run_is_simulated() {
+        let h = harness_with(MockSys { dry_run: true, ..Default::default() });
+        h.cmd("/lock");
+        let t = h.tg.last_text();
+        assert!(t.starts_with("<b>Lock Simulated</b>\n\n<i>Dry-run mode: nothing was locked.</i>\n"), "{t}");
+        assert!(t.contains("\nState: Unlocked\n"), "{t}");
+        assert!(!t.contains("verified"), "{t}");
+    }
+
+    /// /status: computer state and battery, without the service internals.
+    #[test]
+    fn status_shows_state_and_battery_only() {
+        let h = harness();
+        h.cmd("/status");
+        let t = h.tg.last_text();
+        assert!(t.starts_with("<b>System Status</b>\n"), "{t}");
+        for needle in ["\nComputer: <code>", "\nState: Unlocked\n", "\nBattery: 80% · Charging\n", "\nUptime: 1h 0m\n"]
+        {
+            assert!(t.contains(needle), "missing {needle:?} in {t}");
+        }
+        assert!(t.contains(&format!("\nVigil: v{} · running for 1m ", crate::VERSION)), "{t}");
+        for gone in [
+            "Service RAM",
+            "Service CPU",
+            "Telegram:",
+            "Login monitor",
+            "SSH monitor",
+            "Audit policy",
+            "Queued",
+            "Delivered",
+        ] {
+            assert!(!t.contains(gone), "{gone:?} in {t}");
+        }
+        assert_eq!(h.sys.count("battery"), 1);
+        // Battery Information off: no battery line, the battery is not read
+        h.disable(Feature::BatteryInfo);
+        h.cmd("/status");
+        assert!(!h.tg.last_text().contains("Battery"), "{}", h.tg.last_text());
+        assert_eq!(h.sys.count("battery"), 1);
+        // the menu header: computer, online, state, uptime
+        h.cmd("/menu");
+        let t = h.tg.last_text();
+        assert!(t.starts_with("<b>Vigil Remote Control</b>\n\nComputer: <code>"), "{t}");
+        assert!(t.contains("\nStatus: 🟢 Online\nState: Unlocked\nUptime: 1h 0m"), "{t}");
+        assert!(!t.contains("Queued") && !t.contains("Login monitor"), "{t}");
+    }
+
+    #[test]
+    fn command_menu_has_plain_descriptions() {
+        for (c, d) in Bot::command_list() {
+            assert!(!d.contains("(immediate)") && !d.contains("(asks for confirmation)"), "/{c}: {d}");
+            assert!(!d.contains('('), "/{c}: {d}");
+        }
+        let list: HashMap<&str, &str> = Bot::command_list().into_iter().collect();
+        assert_eq!(list["lock"], "Lock the PC");
+        assert_eq!(list["shutdown"], "Shut down the PC");
+    }
+
     #[test]
     fn info_and_tailscale_commands_execute_immediately() {
         let h = harness();
@@ -2304,7 +2438,7 @@ mod tests {
         assert!(h.tg.last_text().contains("SSID: HomeNet"));
         h.cmd("/battery");
         assert_eq!(h.sys.count("battery"), 1);
-        assert!(h.tg.last_text().contains("Battery: 80%"));
+        assert!(h.tg.last_text().contains("Charge: 80%"));
         h.cmd("/tailscale");
         h.cmd("/tailscale status");
         assert_eq!(h.sys.count("tailscale_status"), 2);
@@ -2312,25 +2446,25 @@ mod tests {
         h.cmd("/tailscale up");
         assert_eq!(h.sys.count("tailscale_up"), 1);
         let texts = h.tg.texts();
-        assert!(texts.iter().any(|t| t == "⏳ Bringing Tailscale up…"));
-        assert!(h.tg.last_text().contains("Tailscale up completed"));
+        assert!(texts.iter().any(|t| t == "Bringing Tailscale up…"));
+        assert!(h.tg.last_text().contains("Tailscale Up Completed"));
         h.cmd("/tailscale down");
         assert_eq!(h.sys.count("tailscale_down"), 1);
         let t = h.tg.last_text();
-        assert!(t.contains("Tailscale down completed"), "{t}");
+        assert!(t.contains("Tailscale Down Completed"), "{t}");
         // a stopped service after a successful down is "disconnected", not a warning
         assert!(t.contains("Connection: 🔴 Disconnected (Tailscale service stopped)"), "{t}");
         assert!(!t.contains('🟡'), "{t}");
         h.cmd("/features");
-        assert!(h.tg.last_text().contains("VIGIL FEATURES"));
+        assert!(h.tg.last_text().contains("<b>Features</b>"));
         h.cmd("/history");
-        assert!(h.tg.last_text().contains("LOGIN HISTORY"));
+        assert!(h.tg.last_text().contains("<b>Login History</b>"));
         h.cmd("/help");
-        assert!(h.tg.last_text().contains("Confirmation policy"));
+        assert!(h.tg.last_text().contains("Confirmation Policy"));
         h.cmd("/menu");
-        assert!(h.tg.last_text().contains("VIGIL REMOTE CONTROL"));
+        assert!(h.tg.last_text().contains("<b>Vigil Remote Control</b>"));
         h.cmd("/start");
-        assert!(h.tg.last_text().contains("VIGIL REMOTE CONTROL"));
+        assert!(h.tg.last_text().contains("<b>Vigil Remote Control</b>"));
         h.cmd("/tailscale reboot");
         assert!(h.tg.last_text().contains("Usage"));
         assert_no_confirmation(&h.tg);
@@ -2342,9 +2476,9 @@ mod tests {
         h.press("ts:up");
         assert_eq!(h.sys.count("tailscale_up"), 1);
         let edits = h.tg.edits();
-        assert_eq!(edits.first().map(|e| e.1.as_str()), Some("⏳ Bringing Tailscale up…"));
+        assert_eq!(edits.first().map(|e| e.1.as_str()), Some("Bringing Tailscale up…"));
         assert!(edits.iter().all(|(m, _)| *m == MENU_MSG));
-        assert!(edits.last().unwrap().1.contains("Tailscale up completed"));
+        assert!(edits.last().unwrap().1.contains("Tailscale Up Completed"));
         h.press("ts:down");
         assert_eq!(h.sys.count("tailscale_down"), 1);
         assert_no_confirmation(&h.tg);
@@ -2404,7 +2538,7 @@ mod tests {
             let h = harness();
             h.cmd(&format!("/{}", action.key()));
             assert_eq!(h.sys.executed(), 0, "{action:?} executed without confirmation");
-            assert!(h.tg.last_text().contains(&format!("CONFIRM {}", action.label().to_uppercase())));
+            assert!(h.tg.last_text().contains(&format!("⚠️ <b>Confirm {}</b>", action.label())));
             let (nonce, msg) = h.tg.last_confirmation();
             assert_eq!(nonce.len(), 32);
             assert_eq!(h.bot.pending_nonce().as_deref(), Some(nonce.as_str()));
@@ -2435,7 +2569,7 @@ mod tests {
         assert_eq!(msg, MENU_MSG);
         h.press(&format!("cf:{nonce}"));
         assert_eq!(h.sys.count("execute_power:shutdown"), 1);
-        assert_eq!(h.tg.last_text(), "✅ Shutdown initiated — TESTPC will power off in 5 seconds.");
+        assert_eq!(h.tg.last_text(), "<b>Shutting Down</b>\nTESTPC will power off in 5 seconds.");
     }
 
     #[test]
@@ -2453,7 +2587,7 @@ mod tests {
         *lock(&sys.check_err) = Some("Hibernation is disabled (powercfg /h on)".into());
         let h = harness_with(sys);
         h.cmd("/hibernate");
-        assert!(h.tg.last_text().starts_with("❌ Hibernate is not available: Hibernation is disabled"));
+        assert!(h.tg.last_text().starts_with("<b>Hibernate Unavailable</b>\nHibernation is disabled"));
         assert!(h.bot.pending_nonce().is_none());
         assert_no_confirmation(&h.tg);
     }
@@ -2483,7 +2617,7 @@ mod tests {
         let (nonce, msg) = h.tg.last_confirmation();
         h.press_on(&format!("cx:{nonce}"), msg);
         assert!(h.bot.pending_nonce().is_none());
-        assert!(h.tg.edits().iter().any(|(m, t)| *m == msg && t == "❌ Shutdown cancelled."));
+        assert!(h.tg.edits().iter().any(|(m, t)| *m == msg && t == "Shutdown cancelled."));
         h.press_on(&format!("cf:{nonce}"), msg);
         assert_eq!(h.sys.executed(), 0);
 
@@ -2492,8 +2626,8 @@ mod tests {
         h.tg.clear();
         h.cmd("/cancel");
         assert!(h.bot.pending_nonce().is_none());
-        assert!(h.tg.edits().iter().any(|(m, t)| *m == msg && t == "❌ Sleep cancelled."));
-        assert_eq!(h.tg.sends().last().unwrap().1, "❌ Sleep cancelled.");
+        assert!(h.tg.edits().iter().any(|(m, t)| *m == msg && t == "Sleep cancelled."));
+        assert_eq!(h.tg.sends().last().unwrap().1, "Sleep cancelled.");
         assert_eq!(h.sys.executed(), 0);
     }
 
@@ -2501,7 +2635,7 @@ mod tests {
     fn cancel_with_nothing_pending() {
         let h = harness();
         h.cmd("/cancel");
-        assert_eq!(h.tg.texts(), vec!["ℹ️ Nothing to cancel.".to_string()]);
+        assert_eq!(h.tg.texts(), vec!["Nothing to cancel.".to_string()]);
         // an unknown cancel nonce is answered, never "unknown"
         h.press("cx:0123456789abcdef0123456789abcdef");
         assert_eq!(h.tg.answers(), vec![(Some(ui::CONFIRMATION_INVALID.to_string()), true)]);
@@ -2554,7 +2688,7 @@ mod tests {
             ),
         ];
         for (feature, commands, buttons) in cases {
-            let expected = format!("🚫 <b>{} is disabled.</b>\nEnable it in /features.", feature.label());
+            let expected = format!("<b>{} is disabled</b>\nEnable it in /features.", feature.label());
             for c in commands {
                 let h = harness();
                 h.disable(feature);
@@ -2582,14 +2716,10 @@ mod tests {
         let h = harness();
         h.cmd("/performance");
         let text = h.tg.last_text();
-        assert!(text.starts_with("📈 <b>LIVE PERFORMANCE</b>"), "{text}");
-        for needle in [
-            "🧠 <b>CPU: 12.5%</b>",
-            "├ User: 8.0%",
-            "└ Available: 87.5%",
-            "🧮 <b>Memory: 50%</b>",
-            "55.0 °C (131.0 °F)",
-        ] {
+        assert!(text.starts_with("<b>Live Performance</b>"), "{text}");
+        for needle in
+            ["<b>CPU: 12.5%</b>", "├ User: 8.0%", "└ Available: 87.5%", "<b>Memory: 50%</b>", "55.0 °C (131.0 °F)"]
+        {
             assert!(text.contains(needle), "missing {needle:?} in {text}");
         }
         assert_eq!(h.sys.count("performance"), 1);
@@ -2597,13 +2727,13 @@ mod tests {
         assert_eq!(h.sys.count("performance"), 2);
         h.press("nav:perf");
         assert_eq!(h.sys.count("performance"), 3);
-        assert!(h.tg.last_text().contains("LIVE PERFORMANCE"));
-        // /status: live block first, then the service details
+        assert!(h.tg.last_text().contains("Live Performance"));
+        // /status: the state first, then the live block
         h.cmd("/status");
         let text = h.tg.last_text();
         assert_eq!(h.sys.count("performance"), 4);
-        let cpu = text.find("🧠 <b>CPU: 12.5%</b>").expect("live block in /status");
-        assert!(cpu < text.find("🖥 Computer:").unwrap(), "{text}");
+        let cpu = text.find("<b>CPU: 12.5%</b>").expect("live block in /status");
+        assert!(cpu > text.find("\nState: ").unwrap(), "{text}");
         // switched off: /status no longer measures, /performance is refused
         h.disable(Feature::PerformanceInfo);
         h.cmd("/status");
@@ -2630,21 +2760,21 @@ mod tests {
             .unwrap();
         h.cmd("/features");
         let t = h.tg.last_text();
-        assert!(t.contains("VIGIL FEATURES"));
+        assert!(t.contains("<b>Features</b>"));
         assert!(t.contains("🔴 Windows Login Monitoring"));
         assert!(!t.contains("🟢"));
         h.press("nav:feat");
-        assert!(h.tg.last_text().contains("VIGIL FEATURES"));
+        assert!(h.tg.last_text().contains("<b>Features</b>"));
         h.press("ft:7");
         assert!(h.ctx.settings.feature(Feature::BatteryInfo));
         assert!(h.tg.last_text().contains("🟢 Battery Information"));
         // the read-only screens that are not feature gated still work
         h.cmd("/status");
-        assert!(h.tg.last_text().contains("SYSTEM STATUS"));
+        assert!(h.tg.last_text().contains("<b>System Status</b>"));
         h.cmd("/help");
         h.cmd("/history");
         h.cmd("/menu");
-        assert!(h.tg.last_text().contains("VIGIL REMOTE CONTROL"));
+        assert!(h.tg.last_text().contains("<b>Vigil Remote Control</b>"));
     }
 
     // ───────────── navigation / misc ─────────────
@@ -2726,23 +2856,23 @@ mod tests {
         let edits = h.tg.edits();
         assert_eq!(edits.len(), 1);
         assert_eq!(edits[0].0, MENU_MSG);
-        assert!(edits[0].1.contains("SYSTEM STATUS"));
+        assert!(edits[0].1.contains("<b>System Status</b>"));
         assert!(h.tg.sends().is_empty());
         // message gone: the screen is sent as a new message instead
         h.tg.fail_edits.store(true, Ordering::SeqCst);
         h.press("nav:main");
-        assert!(h.tg.sends().last().unwrap().1.contains("VIGIL REMOTE CONTROL"));
+        assert!(h.tg.sends().last().unwrap().1.contains("<b>Vigil Remote Control</b>"));
     }
 
     #[test]
     fn botname_suffix_is_stripped() {
         let h = harness();
         h.cmd("/status@ExampleBot");
-        assert!(h.tg.last_text().contains("SYSTEM STATUS"));
+        assert!(h.tg.last_text().contains("<b>System Status</b>"));
         h.cmd("/LOCK@ExampleBot");
         assert_eq!(h.sys.count("lock"), 1);
         h.cmd("/tailscale@ExampleBot status");
-        assert!(h.tg.last_text().contains("TAILSCALE"));
+        assert!(h.tg.last_text().contains("<b>Tailscale</b>"));
     }
 
     #[test]
@@ -2775,7 +2905,7 @@ mod tests {
         });
         h.cmd("/history");
         let t = h.tg.last_text();
-        assert!(t.contains("&lt;b&gt;evil&amp; · Interactive"), "{t}");
+        assert!(t.contains("&lt;b&gt;evil&amp; · Sign-in · Interactive"), "{t}");
         assert!(!t.contains("<b>evil"));
     }
 
@@ -2824,7 +2954,7 @@ mod tests {
         assert!(h.tracked(20) && h.tracked(status_reply));
         // the system notice went with the first command, after the reply
         assert_eq!(h.tg.deleted(), vec![905]);
-        assert!(h.tg.last_text().contains("SYSTEM STATUS"));
+        assert!(h.tg.last_text().contains("<b>System Status</b>"));
 
         h.say("/network", 21);
         assert_eq!(h.tg.deleted(), vec![905, 20, status_reply]);
@@ -3055,7 +3185,7 @@ mod tests {
         assert!(!h.tracked(4321));
         // the help mentions /clear and the configured time
         h.say("/help", 70);
-        let t = h.tg.texts().into_iter().rev().find(|t| t.contains("HELP")).unwrap();
+        let t = h.tg.texts().into_iter().rev().find(|t| t.contains("<b>Help</b>")).unwrap();
         assert!(t.contains("/clear") && t.contains("after 10 minutes without use"), "{t}");
     }
 
@@ -3119,10 +3249,10 @@ mod tests {
         send("/tailscale up");
         bot.join_workers();
         // the worker caught the panic, reported it and released the busy flag
-        assert!(tg.last_text().contains("Tailscale up failed"));
+        assert!(tg.last_text().contains("Tailscale Up Failed"));
         send("/tailscale down");
         bot.join_workers();
-        assert!(tg.last_text().contains("Tailscale down failed"));
+        assert!(tg.last_text().contains("Tailscale Down Failed"));
     }
 
     // ───────────── multiple users / pairing ─────────────
@@ -3144,12 +3274,15 @@ mod tests {
             assert_eq!(added.role, role);
             assert_eq!(added.name, "@u", "display name from the @username");
             assert!(added.added_unix > 0);
-            assert_eq!(h.tg.sends(), vec![(STRANGER, "✅ Paired with TESTPC. Send /menu to start.".to_string())]);
+            assert_eq!(
+                h.tg.sends(),
+                vec![(STRANGER, "<b>Pairing Complete</b>\nPaired with TESTPC. Send /menu to start.".to_string())]
+            );
             // the notice goes to every OTHER user (the new one is pre-excluded)
             assert_eq!(h.ctx.queue.len(), 1);
             let n = h.ctx.queue.front().unwrap();
             assert_eq!(n.kind, NotificationKind::Security);
-            assert!(n.html.contains("NEW TELEGRAM USER PAIRED"), "{}", n.html);
+            assert!(n.html.contains("New Telegram User Paired"), "{}", n.html);
             assert!(n.html.contains(&STRANGER.to_string()) && n.html.contains(role.label()), "{}", n.html);
             assert!(n.html.contains("@u"), "{}", n.html);
             assert_eq!(n.delivered_to, vec![STRANGER]);
@@ -3160,7 +3293,7 @@ mod tests {
             assert_eq!(st.last_paired.map(|(u, _)| u.id), Some(STRANGER));
             // the new user can use the bot right away, and the pairing message is short-lived
             h.say_as(STRANGER, "/status", 41);
-            assert!(h.last_sent_to(STRANGER).contains("SYSTEM STATUS"));
+            assert!(h.last_sent_to(STRANGER).contains("<b>System Status</b>"));
             assert!(h.tg.deleted().contains(&40));
             assert_eq!(h.sys.executed(), 0);
         }
@@ -3234,7 +3367,7 @@ mod tests {
             // both alerts look alike; the guess itself is hidden
             assert_eq!(h.ctx.queue.len(), 2, "{case}");
             let alert = h.ctx.queue.front().unwrap().html;
-            assert!(alert.contains("UNAUTHORIZED ACCESS ATTEMPT"), "{case}: {alert}");
+            assert!(alert.contains("Unauthorized Access Attempt"), "{case}: {alert}");
             if text.contains("12345678") || text.chars().filter(char::is_ascii_digit).count() >= 8 {
                 assert!(alert.contains("pairing code hidden"), "{case}: {alert}");
                 let digits: String = text.chars().filter(char::is_ascii_digit).collect();
@@ -3278,7 +3411,7 @@ mod tests {
         assert!(h.ctx.pairing.status(now_unix()).active, "malformed input is no guess");
         h.say_as(STRANGER, &format!("/pair {}", code.display()), 60);
         assert!(h.ctx.settings.is_authorized(STRANGER));
-        assert_eq!(h.last_sent_to(STRANGER), "✅ Paired with TESTPC. Send /menu to start.");
+        assert_eq!(h.last_sent_to(STRANGER), "<b>Pairing Complete</b>\nPaired with TESTPC. Send /menu to start.");
     }
 
     /// A valid code redeemed while every slot is taken: the generic denial, nobody is added and
@@ -3299,7 +3432,7 @@ mod tests {
         assert!(!st.active && st.last_paired.is_none(), "{st:?}");
         assert_eq!(h.ctx.queue.len(), 1);
         let alert = h.ctx.queue.front().unwrap().html;
-        assert!(alert.contains("UNAUTHORIZED ACCESS ATTEMPT") && !alert.contains("NEW TELEGRAM USER"), "{alert}");
+        assert!(alert.contains("Unauthorized Access Attempt") && !alert.contains("NEW TELEGRAM USER"), "{alert}");
         assert!(!alert.contains(&code.code[..6]), "{alert}");
     }
 
@@ -3325,15 +3458,15 @@ mod tests {
         let h = harness();
         h.add_second();
         for (cmd, needle) in [
-            ("/menu", "VIGIL REMOTE CONTROL"),
-            ("/status", "SYSTEM STATUS"),
-            ("/network", "NETWORK STATUS"),
-            ("/battery", "BATTERY STATUS"),
-            ("/history", "LOGIN HISTORY"),
-            ("/features", "VIGIL FEATURES"),
-            ("/tailscale", "TAILSCALE"),
-            ("/help", "HELP"),
-            ("/users", "TELEGRAM USERS"),
+            ("/menu", "<b>Vigil Remote Control</b>"),
+            ("/status", "<b>System Status</b>"),
+            ("/network", "<b>Network Status</b>"),
+            ("/battery", "<b>Battery Status</b>"),
+            ("/history", "<b>Login History</b>"),
+            ("/features", "<b>Features</b>"),
+            ("/tailscale", "<b>Tailscale</b>"),
+            ("/help", "<b>Help</b>"),
+            ("/users", "<b>Telegram Users</b>"),
             ("/cancel", "Nothing to cancel"),
         ] {
             h.say_as(SECOND, cmd, 60);
@@ -3385,7 +3518,7 @@ mod tests {
         assert!(h.ctx.janitor.is_protected(SECOND, msg_b));
         // the owner's /cancel cancels nothing of B's
         h.say_as(OWNER, "/cancel", 61);
-        assert_eq!(h.last_sent_to(OWNER), "ℹ️ Nothing to cancel.");
+        assert_eq!(h.last_sent_to(OWNER), "Nothing to cancel.");
         assert!(h.bot.pending_nonce_for(SECOND).is_some());
         // both can have their own confirmation at the same time; B's is not superseded
         h.say_as(OWNER, "/restart", 62);
@@ -3469,10 +3602,10 @@ mod tests {
         assert_eq!(h.tg.last_text(), ui::BACKLOG_IGNORED);
         // refresh works for everyone, also from the backlog
         h.press_as(SECOND, "um:ls", MENU_MSG);
-        assert!(h.tg.last_text().contains("TELEGRAM USERS"));
+        assert!(h.tg.last_text().contains("<b>Telegram Users</b>"));
         h.tg.clear();
         h.press_backlog("um:ls");
-        assert!(h.tg.last_text().contains("TELEGRAM USERS"));
+        assert!(h.tg.last_text().contains("<b>Telegram Users</b>"));
         assert!(h.ctx.queue.is_empty(), "nothing was removed");
     }
 
@@ -3495,7 +3628,7 @@ mod tests {
         // every remaining user is told
         let n = h.ctx.queue.front().unwrap();
         assert_eq!(n.kind, NotificationKind::Security);
-        assert!(n.html.contains("TELEGRAM USER REMOVED") && n.html.contains("bob"), "{}", n.html);
+        assert!(n.html.contains("Telegram User Removed") && n.html.contains("bob"), "{}", n.html);
         assert!(n.delivered_to.is_empty());
         // the removed user's pending confirmation is gone and its dialog released
         assert!(h.bot.pending_nonce_for(SECOND).is_none());

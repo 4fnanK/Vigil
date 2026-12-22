@@ -1,4 +1,4 @@
-//! Which HTTPS backend to start with: the `PREDATOR_HTTP_TRANSPORT` override and the machine's
+//! Which HTTPS backend to start with: the `VIGIL_HTTP_TRANSPORT` override and the machine's
 //! proxy configuration, read from the registry (no WinHTTP call, so `winhttp.dll` stays unloaded).
 //!
 //! Sources, all read once when an [`super::http::HttpClient`] is created:
@@ -21,7 +21,7 @@ use super::winhttp::ProxyMode;
 use crate::util::win::wide;
 
 /// Environment variable that overrides the backend choice: `direct` or `winhttp`.
-pub const TRANSPORT_ENV: &str = "PREDATOR_HTTP_TRANSPORT";
+pub const TRANSPORT_ENV: &str = "VIGIL_HTTP_TRANSPORT";
 
 const CONNECTIONS_KEY: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Internet Settings\Connections";
 const INTERNET_SETTINGS_KEY: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Internet Settings";
@@ -34,7 +34,7 @@ const FLAG_PROXY: u32 = 0x02;
 const FLAG_AUTO_PROXY_URL: u32 = 0x04;
 const FLAG_AUTO_DETECT: u32 = 0x08;
 
-/// The `PREDATOR_HTTP_TRANSPORT` value.
+/// The `VIGIL_HTTP_TRANSPORT` value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Override {
     /// Not set (or `auto`): decide from the proxy configuration, fall back at run time.
@@ -125,7 +125,7 @@ pub(crate) enum Start {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Initial {
     pub start: Start,
-    /// Chosen by `PREDATOR_HTTP_TRANSPORT`: no automatic switching between direct and WinHTTP.
+    /// Chosen by `VIGIL_HTTP_TRANSPORT`: no automatic switching between direct and WinHTTP.
     pub forced: bool,
     pub reason: &'static str,
 }
@@ -135,9 +135,9 @@ pub(crate) fn initial_choice(over: Override, sys: SystemProxy) -> Initial {
     let winhttp_mode =
         if sys.winhttp_static || !sys.internet_settings { ProxyMode::Default } else { ProxyMode::Automatic };
     match over {
-        Override::Direct => Initial { start: Start::Direct, forced: true, reason: "PREDATOR_HTTP_TRANSPORT=direct" },
+        Override::Direct => Initial { start: Start::Direct, forced: true, reason: "VIGIL_HTTP_TRANSPORT=direct" },
         Override::WinHttp => {
-            Initial { start: Start::WinHttp(winhttp_mode), forced: true, reason: "PREDATOR_HTTP_TRANSPORT=winhttp" }
+            Initial { start: Start::WinHttp(winhttp_mode), forced: true, reason: "VIGIL_HTTP_TRANSPORT=winhttp" }
         }
         Override::Auto if sys.winhttp_static => Initial {
             start: Start::WinHttp(ProxyMode::Default),
@@ -328,7 +328,7 @@ mod tests {
             read_string(HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows NT\CurrentVersion", "ProductName")
                 .is_some_and(|s| s.contains("Windows"))
         );
-        assert_eq!(read_binary(HKEY_LOCAL_MACHINE, r"SOFTWARE\Predator\does-not-exist", "x"), None);
+        assert_eq!(read_binary(HKEY_LOCAL_MACHINE, r"SOFTWARE\Vigil\does-not-exist", "x"), None);
     }
 
     fn hex(s: &str) -> Vec<u8> {

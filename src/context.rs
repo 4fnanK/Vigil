@@ -268,7 +268,7 @@ impl AppContext {
             ..Settings::default()
         };
         Self::new(
-            DataPaths::new(std::env::temp_dir().join("predator-test-ctx")),
+            DataPaths::new(std::env::temp_dir().join("vigil-test-ctx")),
             Arc::new(SettingsStore::in_memory(settings)),
             Arc::new(NotificationQueue::in_memory()),
             Arc::new(LoginHistory::in_memory()),
@@ -424,7 +424,7 @@ impl AppContext {
         match self.emit_rendered(
             NotificationKind::FailedLogin,
             "⚠️",
-            "FAILED LOGIN ALERTS SUPPRESSED",
+            "Failed Login Alerts Suppressed",
             &lines,
             s.last,
             None,
@@ -497,7 +497,7 @@ mod tests {
         let mut out = Vec::new();
         while let Some(n) = ctx.queue.front() {
             ctx.queue.ack(n.id).unwrap();
-            if n.html.contains("FAILED LOGIN ALERTS SUPPRESSED") {
+            if n.html.contains("Failed Login Alerts Suppressed") {
                 out.push(n);
             }
         }
@@ -591,13 +591,13 @@ mod tests {
     #[test]
     fn system_and_rendered_kinds() {
         let ctx = AppContext::for_tests();
-        assert!(ctx.emit_system("🟢", "VIGIL ONLINE", &[], T0, None).unwrap());
+        assert!(ctx.emit_system("🟢", "Vigil Online", &[], T0, None).unwrap());
         assert!(ctx.emit_rendered(NotificationKind::Security, "🚨", "X", &[], T0, None).unwrap());
         let a = ctx.queue.front().unwrap();
         ctx.queue.ack(a.id).unwrap();
         let b = ctx.queue.front().unwrap();
         assert_eq!((a.kind, b.kind), (NotificationKind::System, NotificationKind::Security));
-        assert!(a.html.contains("VIGIL ONLINE"));
+        assert!(a.html.contains("Vigil Online"));
     }
 
     #[test]
@@ -605,16 +605,14 @@ mod tests {
         let ctx = AppContext::for_tests();
         assert!(ctx.pairing.redeem("12345678", 5, T0).is_err(), "no code is active in a fresh context");
         let lines = [("User ID".to_string(), "5000".to_string())];
-        assert!(
-            ctx.emit_notice(NotificationKind::Security, "👤", "NEW TELEGRAM USER PAIRED", &lines, &[5000]).unwrap()
-        );
+        assert!(ctx.emit_notice(NotificationKind::Security, "", "New Telegram User Paired", &lines, &[5000]).unwrap());
         let n = ctx.queue.front().unwrap();
         assert_eq!(n.kind, NotificationKind::Security);
         assert_eq!(n.delivered_to, vec![5000]);
-        assert!(n.html.starts_with("👤 <b>NEW TELEGRAM USER PAIRED</b>"), "{}", n.html);
+        assert!(n.html.starts_with("<b>New Telegram User Paired</b>"), "{}", n.html);
         // everything else goes to every user
         ctx.queue.ack(n.id).unwrap();
-        ctx.emit_security("UNAUTHORIZED ACCESS ATTEMPT", &[]).unwrap();
+        ctx.emit_security("Unauthorized Access Attempt", &[]).unwrap();
         assert!(ctx.queue.front().unwrap().delivered_to.is_empty());
         assert!(ctx.settings.is_authorized(TEST_USER_ID));
     }

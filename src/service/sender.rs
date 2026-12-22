@@ -532,7 +532,7 @@ mod tests {
     /// restart the notification goes only to the others (no duplicate).
     #[test]
     fn no_duplicate_after_restart() {
-        let dir = std::env::temp_dir().join(format!("predator-sender-{}", crate::util::rand::hex(4)));
+        let dir = std::env::temp_dir().join(format!("vigil-sender-{}", crate::util::rand::hex(4)));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("queue.json");
         let ctx = two_users();

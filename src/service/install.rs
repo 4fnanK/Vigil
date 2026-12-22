@@ -1,5 +1,6 @@
 //! `install` / `uninstall`: SCM registration and configuration, data directory trust + ACL, logon
-//! audit policy and the tray autostart value. Only our own service is ever opened.
+//! audit policy and the "Installed apps" entry. Only our own service is ever opened. The tray
+//! icon needs no autostart entry: the service starts it in the owner's session.
 //!
 //! Both commands act on the registered service, which always uses the protected default data
 //! directory, so they refuse `--data-dir`. The setup wizard (`setup/`) copies the program into
@@ -22,9 +23,9 @@ use windows_sys::Win32::System::Services::{
 };
 
 use super::commands::{DataCtx, reject_custom_data_dir, require_admin, service_state};
-use super::winsec::{self, DirTrust};
+use super::winsec::{self, DirTrust, RegValue};
 use crate::paths::{
-    DataPaths, SERVICE_DESCRIPTION, SERVICE_DISPLAY_NAME, SERVICE_EXE, SERVICE_NAME, TRAY_EXE, TRAY_RUN_VALUE,
+    DataPaths, PRODUCT_DIR, SERVICE_DESCRIPTION, SERVICE_DISPLAY_NAME, SERVICE_EXE, SERVICE_NAME, UNINSTALL_KEY,
 };
 use crate::sys::ServiceState;
 use crate::util::win::{WinError, last_error, wide};
@@ -50,14 +51,65 @@ fn open_scm(access: u32) -> Result<ScHandle, String> {
     Ok(ScHandle(h))
 }
 
-/// `"<dir>\predator-service.exe"` — always quoted (paths with spaces).
+/// `"<dir>\Vigil.exe"` — always quoted (paths with spaces).
 pub(crate) fn service_command_line(exe_dir: &Path) -> String {
     format!("\"{}\"", exe_dir.join(SERVICE_EXE).display())
 }
 
-/// `"<dir>\predator-tray.exe"` for the HKLM Run value.
-pub(crate) fn tray_command_line(exe_dir: &Path) -> String {
-    format!("\"{}\"", exe_dir.join(TRAY_EXE).display())
+/// Command that Settings → Apps → Installed apps runs for "Uninstall".
+pub(crate) fn uninstall_command_line(exe_dir: &Path) -> String {
+    format!("{} uninstall-app", service_command_line(exe_dir))
+}
+
+/// The values of the "Installed apps" entry for a program in `exe_dir`.
+pub(crate) fn uninstall_entry(exe_dir: &Path, size_kb: u32, date: &str) -> Vec<(&'static str, RegValue)> {
+    let exe = exe_dir.join(SERVICE_EXE);
+    vec![
+        ("DisplayName", RegValue::Text(crate::PRODUCT_NAME.into())),
+        ("DisplayVersion", RegValue::Text(crate::VERSION.into())),
+        ("Publisher", RegValue::Text(crate::PRODUCT_NAME.into())),
+        ("DisplayIcon", RegValue::Text(format!("{},0", exe.display()))),
+        ("InstallLocation", RegValue::Text(exe_dir.display().to_string())),
+        ("InstallDate", RegValue::Text(date.into())),
+        ("UninstallString", RegValue::Text(uninstall_command_line(exe_dir))),
+        ("URLInfoAbout", RegValue::Text("https://github.com/4fnanK/Vigil".into())),
+        ("HelpLink", RegValue::Text("https://github.com/4fnanK/Vigil".into())),
+        ("EstimatedSize", RegValue::Number(size_kb)),
+        ("NoModify", RegValue::Number(1)),
+        ("NoRepair", RegValue::Number(1)),
+    ]
+}
+
+/// Add (or refresh) Vigil in Settings → Apps → Installed apps.
+fn register_installed_app(exe_dir: &Path) -> Result<(), String> {
+    let size_kb = std::fs::metadata(exe_dir.join(SERVICE_EXE)).map(|m| (m.len() / 1024) as u32).unwrap_or(0);
+    let now = crate::util::time::to_local(crate::util::time::now_unix());
+    let date = format!("{:04}{:02}{:02}", now.year, now.month, now.day);
+    winsec::write_uninstall_entry(UNINSTALL_KEY, &uninstall_entry(exe_dir, size_kb, &date))
+}
+
+/// Delete a service of this program by name (also the service of an earlier version). Stops
+/// nothing; a service that does not exist counts as deleted.
+pub(crate) fn delete_service(name: &str) -> Result<(), String> {
+    let scm = open_scm(SC_MANAGER_CONNECT)?;
+    let wname = wide(name);
+    // SAFETY: valid SCM handle, NUL-terminated name.
+    let h = unsafe { OpenServiceW(scm.0, wname.as_ptr(), DELETE) };
+    if h.is_null() {
+        return match last_error() {
+            ERROR_SERVICE_DOES_NOT_EXIST => Ok(()),
+            code => Err(format!("Cannot open the service {name}: {}", WinError::new(code, "OpenServiceW"))),
+        };
+    }
+    let svc = ScHandle(h);
+    // SAFETY: handle opened with DELETE access.
+    if unsafe { DeleteService(svc.0) } == 0 {
+        let code = last_error();
+        if code != ERROR_SERVICE_MARKED_FOR_DELETE {
+            return Err(format!("Cannot delete the service {name}: {}", WinError::new(code, "DeleteService")));
+        }
+    }
+    Ok(())
 }
 
 /// Files next to the executables that a process loads automatically (DLL planting).
@@ -73,11 +125,11 @@ pub(crate) fn check_program_files(exe_dir: &Path) -> Result<(), String> {
     let me = winsec::current_process_facts().map(|f| f.sid);
     let hint = format!(
         "A LocalSystem service must not run from a location other accounts can change. Start \
-         Vigil.exe without arguments (setup copies and protects the files in {}), or copy \
-         both executables to a folder only administrators can modify and run 'install' from there.",
+         Vigil.exe without arguments (setup copies and protects the file in {}), or copy \
+         Vigil.exe to a folder only administrators can modify and run 'install' from there.",
         crate::paths::DEFAULT_INSTALL_DIR
     );
-    for path in [exe_dir.to_path_buf(), exe_dir.join(SERVICE_EXE), exe_dir.join(TRAY_EXE)] {
+    for path in [exe_dir.to_path_buf(), exe_dir.join(SERVICE_EXE)] {
         if !path.exists() {
             continue;
         }
@@ -186,7 +238,7 @@ pub(crate) fn looks_like_data_dir(root: &Path) -> bool {
     if root.parent().is_none() || root.components().count() < 3 {
         return false; // drive root or top-level folder
     }
-    let named = root.file_name().map(|n| n.to_string_lossy().eq_ignore_ascii_case("Predator")).unwrap_or(false);
+    let named = root.file_name().map(|n| n.to_string_lossy().eq_ignore_ascii_case(PRODUCT_DIR)).unwrap_or(false);
     let has_ours =
         ["settings.json", "token.dat", "queue.json", "telegram-state.json"].iter().any(|f| root.join(f).exists());
     named || has_ours
@@ -253,26 +305,26 @@ pub(crate) fn install(data: &DataCtx, start: bool) -> Result<(), String> {
     if !token_present || !paired {
         println!("\nNext steps:");
         if !token_present {
-            println!("  predator-service set-token     (bot token from @BotFather)");
+            println!("  Vigil.exe set-token     (bot token from @BotFather)");
             if start {
-                println!("  predator-service stop && predator-service start   (use the new token)");
+                println!("  Vigil.exe stop && Vigil.exe start   (use the new token)");
             }
         }
         if !paired {
-            println!("  predator-service pair --admin  (link your Telegram account;");
-            println!("                                  or: predator-service set-owner --telegram-id ID)");
+            println!("  Vigil.exe pair --admin  (link your Telegram account;");
+            println!("                           or: Vigil.exe set-owner --telegram-id ID)");
         }
         if !start {
-            println!("  predator-service start");
+            println!("  Vigil.exe start");
         }
     } else if !start {
-        println!("Start it with: predator-service start");
+        println!("Start it with: Vigil.exe start");
     }
     Ok(())
 }
 
-/// Register (or update) the service for `<exe_dir>\predator-service.exe` and everything around
-/// it: trusted data directory, tray owner, failure actions, logon audit policy, tray Run value.
+/// Register (or update) the service for `<exe_dir>\Vigil.exe` and everything around it: trusted
+/// data directory, tray owner, failure actions, logon audit policy, "Installed apps" entry.
 /// `owner_sid` (setup: the account that started it) becomes the tray owner; without it the
 /// installing account is used when no owner is configured yet. Does not start the service.
 pub(crate) fn register(data: &DataCtx, exe_dir: &Path, owner_sid: Option<&str>) -> Result<(), String> {
@@ -280,10 +332,7 @@ pub(crate) fn register(data: &DataCtx, exe_dir: &Path, owner_sid: Option<&str>) 
     require_admin("install")?;
     let service_exe = exe_dir.join(SERVICE_EXE);
     if !service_exe.exists() {
-        return Err(format!(
-            "{} not found — run install from the installed predator-service.exe",
-            service_exe.display()
-        ));
+        return Err(format!("{} not found — run install from the installed Vigil.exe", service_exe.display()));
     }
     check_program_files(exe_dir)?;
 
@@ -397,15 +446,9 @@ pub(crate) fn register(data: &DataCtx, exe_dir: &Path, owner_sid: Option<&str>) 
         println!("WARNING: {e}");
     }
 
-    // 4. Tray autostart for every user.
-    let tray = exe_dir.join(TRAY_EXE);
-    if tray.exists() {
-        match winsec::set_run_value(TRAY_RUN_VALUE, &tray_command_line(exe_dir)) {
-            Ok(()) => println!("Tray autostart registered (HKLM Run\\{TRAY_RUN_VALUE})."),
-            Err(e) => println!("WARNING: {e}"),
-        }
-    } else {
-        println!("WARNING: {} not found; tray autostart not registered.", tray.display());
+    // 4. Settings → Apps → Installed apps (with "Uninstall").
+    if let Err(e) = register_installed_app(exe_dir) {
+        println!("WARNING: {e}");
     }
     Ok(())
 }
@@ -468,10 +511,14 @@ fn uninstall_inner(
     }
     drop(scm);
 
-    match winsec::delete_run_value(TRAY_RUN_VALUE) {
-        Ok(true) => println!("Tray autostart removed."),
+    match winsec::delete_uninstall_entry(UNINSTALL_KEY) {
+        Ok(true) => println!("Removed from Installed apps."),
         Ok(false) => {}
         Err(e) => println!("WARNING: {e}"),
+    }
+    // The tray autostart of version 1, should it still be there.
+    if let Err(e) = winsec::delete_run_value(super::legacy::RUN_VALUE) {
+        println!("WARNING: {e}");
     }
 
     // Audit policy. `audit::restore` deletes the backup itself after a successful restore (and
@@ -512,7 +559,7 @@ fn uninstall_inner(
         };
         return Err(format!(
             "the service was removed, but the original logon audit policy was NOT restored ({e}). {kept} with \
-             'predator-service audit restore' (elevated), or see docs\\TROUBLESHOOTING.md (\"Uninstall leftovers\")."
+             'Vigil.exe audit restore' (elevated), or see docs\\TROUBLESHOOTING.md (\"Uninstall leftovers\")."
         ));
     }
     Ok(())
@@ -560,18 +607,34 @@ mod tests {
 
     #[test]
     fn command_lines_are_quoted() {
-        let d = Path::new(r"C:\Program Files\Predator");
-        assert_eq!(service_command_line(d), r#""C:\Program Files\Predator\predator-service.exe""#);
-        assert_eq!(tray_command_line(d), r#""C:\Program Files\Predator\predator-tray.exe""#);
+        let d = Path::new(r"C:\Program Files\Vigil");
+        assert_eq!(service_command_line(d), r#""C:\Program Files\Vigil\Vigil.exe""#);
+        assert_eq!(uninstall_command_line(d), r#""C:\Program Files\Vigil\Vigil.exe" uninstall-app"#);
+    }
+
+    #[test]
+    fn installed_apps_entry() {
+        let v = uninstall_entry(Path::new(r"C:\Program Files\Vigil"), 2048, "20261222");
+        let get = |k: &str| v.iter().find(|(n, _)| *n == k).map(|(_, v)| v.clone());
+        assert_eq!(get("DisplayName"), Some(RegValue::Text("Vigil".into())));
+        assert_eq!(get("DisplayVersion"), Some(RegValue::Text(crate::VERSION.into())));
+        assert_eq!(get("DisplayIcon"), Some(RegValue::Text(r"C:\Program Files\Vigil\Vigil.exe,0".into())));
+        assert_eq!(
+            get("UninstallString"),
+            Some(RegValue::Text(r#""C:\Program Files\Vigil\Vigil.exe" uninstall-app"#.into()))
+        );
+        assert_eq!(get("EstimatedSize"), Some(RegValue::Number(2048)));
+        assert_eq!(get("NoModify"), Some(RegValue::Number(1)));
+        assert_eq!(get("InstallDate"), Some(RegValue::Text("20261222".into())));
     }
 
     #[test]
     fn planted_modules() {
         assert!(is_loadable_module("version.dll"));
         assert!(is_loadable_module("VERSION.DLL"));
-        assert!(is_loadable_module("predator-service.exe.local"));
-        assert!(is_loadable_module("predator-service.exe.manifest"));
-        assert!(!is_loadable_module("predator-service.exe"));
+        assert!(is_loadable_module("Vigil.exe.local"));
+        assert!(is_loadable_module("Vigil.exe.manifest"));
+        assert!(!is_loadable_module("Vigil.exe"));
         assert!(!is_loadable_module("install-manifest.txt"));
         assert!(!is_loadable_module("README.md"));
     }
@@ -580,7 +643,7 @@ mod tests {
     fn user_writable_program_folder_is_refused() {
         // A folder created by this (test) user under %TEMP% is writable by its non-SYSTEM owner
         // (or, when the tests run elevated, inherits a user-writable ACL from the profile).
-        let dir = std::env::temp_dir().join(format!("predator-prog-{}", crate::util::rand::hex(4)));
+        let dir = std::env::temp_dir().join(format!("vigil-prog-{}", crate::util::rand::hex(4)));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join(SERVICE_EXE), b"MZ").unwrap();
         let e = check_program_files(&dir).unwrap_err();
@@ -590,12 +653,12 @@ mod tests {
 
     #[test]
     fn purge_keeps_only_the_audit_backup() {
-        let tmp = std::env::temp_dir().join(format!("predator-purge-{}", crate::util::rand::hex(4)));
+        let tmp = std::env::temp_dir().join(format!("vigil-purge-{}", crate::util::rand::hex(4)));
         std::fs::create_dir_all(tmp.join("logs")).unwrap();
         std::fs::write(tmp.join("settings.json"), b"{}").unwrap();
         std::fs::write(tmp.join("token.dat"), b"PDT1M").unwrap();
         std::fs::write(tmp.join("audit-backup.json"), b"{}").unwrap();
-        std::fs::write(tmp.join("logs").join("predator.log"), b"x").unwrap();
+        std::fs::write(tmp.join("logs").join("vigil.log"), b"x").unwrap();
         purge_data_dir(&tmp, Some("AUDIT-BACKUP.json")).unwrap();
         let left: Vec<String> =
             std::fs::read_dir(&tmp).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
@@ -609,8 +672,8 @@ mod tests {
     fn purge_guard() {
         assert!(!looks_like_data_dir(Path::new(r"C:\")));
         assert!(!looks_like_data_dir(Path::new(r"C:\Windows")));
-        assert!(looks_like_data_dir(Path::new(r"C:\ProgramData\Predator")));
-        let tmp = std::env::temp_dir().join(format!("predator-purge-{}", crate::util::rand::hex(4)));
+        assert!(looks_like_data_dir(Path::new(r"C:\ProgramData\Vigil")));
+        let tmp = std::env::temp_dir().join(format!("vigil-purge-{}", crate::util::rand::hex(4)));
         std::fs::create_dir_all(&tmp).unwrap();
         assert!(!looks_like_data_dir(&tmp));
         std::fs::write(tmp.join("settings.json"), b"{}").unwrap();

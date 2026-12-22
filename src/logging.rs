@@ -1,6 +1,6 @@
 //! Minimal file logger with size-based rotation and secret redaction.
 //!
-//! * `predator.log`  — operational log (1 MiB, one rotated backup).
+//! * `vigil.log`  — operational log (1 MiB, one rotated backup).
 //! * `security.log`  — unauthorized Telegram access attempts, IPC denials, feature changes
 //!   (1 MiB, three rotated backups). Lines caused by unauthenticated parties go through
 //!   [`security_untrusted`], which is rate-limited per source and globally so nobody can flush
@@ -36,7 +36,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU8, Ordering};
 
 const MAX_LOG_BYTES: u64 = 1024 * 1024;
-/// Rotated generations kept for `predator.log`.
+/// Rotated generations kept for `vigil.log`.
 const MAIN_BACKUPS: u32 = 1;
 /// Rotated generations kept for `security.log` (`security.log.1` … `security.log.3`).
 const SECURITY_BACKUPS: u32 = 3;
@@ -422,7 +422,7 @@ static LOGGER: Mutex<Logger> = Mutex::new(Logger {
 pub fn init(logs_dir: &Path, also_stderr: bool, verbose: bool) {
     let _ = std::fs::create_dir_all(logs_dir);
     let mut l = LOGGER.lock().unwrap_or_else(|e| e.into_inner());
-    l.main = Some(Sink::open(logs_dir.join("predator.log"), MAIN_BACKUPS));
+    l.main = Some(Sink::open(logs_dir.join("vigil.log"), MAIN_BACKUPS));
     l.security = Some(Sink::open(logs_dir.join("security.log"), SECURITY_BACKUPS));
     l.stderr = also_stderr;
     set_min_level(&mut l, if verbose { Level::Debug } else { Level::Info });
@@ -525,7 +525,7 @@ fn log_into(l: &mut Logger, level: Level, site: &str, msg: &str, now: i64) {
     }
 }
 
-/// Write an (already redacted) operational line to stderr (console mode) and `predator.log`.
+/// Write an (already redacted) operational line to stderr (console mode) and `vigil.log`.
 fn write_main(l: &mut Logger, ts: &str, level: Level, text: &str) {
     let line = format!("{ts} {} {text}\r\n", level.as_str());
     if l.stderr {
@@ -590,7 +590,7 @@ pub enum EventKind {
 /// Event id used for every entry (the source has no message file; the text is the insert string).
 const EVENT_ID: u32 = 1000;
 
-/// Write `msg` to the Windows Application event log (source `PredatorRemoteController`) and to
+/// Write `msg` to the Windows Application event log (source `Vigil`) and to
 /// the debugger output. Used for failures that happen before the file logger works (e.g. the
 /// data directory cannot be created), so a service that keeps failing to start is never silent.
 /// Best effort: errors are ignored.
@@ -691,7 +691,7 @@ mod tests {
     #[test]
     fn set_min_level_updates_both_checks() {
         let _serial = LEVEL_TESTS.lock().unwrap_or_else(|e| e.into_inner());
-        let dir = std::env::temp_dir().join(format!("predator-lvl-{}", crate::util::rand::hex(4)));
+        let dir = std::env::temp_dir().join(format!("vigil-lvl-{}", crate::util::rand::hex(4)));
         std::fs::create_dir_all(&dir).unwrap();
         let mut l = test_logger(&dir);
         set_min_level(&mut l, Level::Debug);
@@ -702,7 +702,7 @@ mod tests {
         assert!(!level_enabled(Level::Debug));
         log_into(&mut l, Level::Debug, "x.rs:2", "hidden line", T0 + 1);
         drop(l);
-        let text = std::fs::read_to_string(dir.join("predator.log")).unwrap();
+        let text = std::fs::read_to_string(dir.join("vigil.log")).unwrap();
         assert!(text.contains("DEBUG verbose line") && !text.contains("hidden line"), "{text}");
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -936,7 +936,7 @@ mod tests {
 
     fn test_logger(dir: &Path) -> Logger {
         Logger {
-            main: Some(Sink::open(dir.join("predator.log"), MAIN_BACKUPS)),
+            main: Some(Sink::open(dir.join("vigil.log"), MAIN_BACKUPS)),
             security: Some(Sink::open(dir.join("security.log"), SECURITY_BACKUPS)),
             stderr: false,
             min_level: Level::Info,
@@ -948,7 +948,7 @@ mod tests {
     /// The production incident: a six-line cycle from three call sites at ~1000 lines/s.
     #[test]
     fn a_looping_bug_cannot_flood_the_log() {
-        let dir = std::env::temp_dir().join(format!("predator-flood-{}", crate::util::rand::hex(4)));
+        let dir = std::env::temp_dir().join(format!("vigil-flood-{}", crate::util::rand::hex(4)));
         std::fs::create_dir_all(&dir).unwrap();
         let mut l = test_logger(&dir);
         let cycle = [
@@ -969,7 +969,7 @@ mod tests {
         // a security line flushes nothing here (no run pending), and is never limited
         write_security(&mut l, "lock requested via Telegram: ok");
         drop(l);
-        let text = std::fs::read_to_string(dir.join("predator.log")).unwrap();
+        let text = std::fs::read_to_string(dir.join("vigil.log")).unwrap();
         let n = text.lines().count();
         // per minute: 2 sites × 200 lines + at most a summary per site
         assert!(n <= 2 * (2 * SITE_LINES_PER_MINUTE as usize + 2) + 2, "{n} lines");
@@ -983,7 +983,7 @@ mod tests {
 
     #[test]
     fn security_line_reports_a_pending_run_first_and_redaction_still_applies() {
-        let dir = std::env::temp_dir().join(format!("predator-flood-{}", crate::util::rand::hex(4)));
+        let dir = std::env::temp_dir().join(format!("vigil-flood-{}", crate::util::rand::hex(4)));
         std::fs::create_dir_all(&dir).unwrap();
         let mut l = test_logger(&dir);
         let token = "bot1234567890:AAFakeTokenForTestsOnly_0123456789a";
@@ -993,7 +993,7 @@ mod tests {
         write_security(&mut l, "feature x enabled");
         log_into(&mut l, Level::Warn, "net.rs:5", &format!("request {token} failed"), T0 + 6);
         drop(l);
-        let text = std::fs::read_to_string(dir.join("predator.log")).unwrap();
+        let text = std::fs::read_to_string(dir.join("vigil.log")).unwrap();
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines.len(), 4, "{lines:?}");
         assert!(lines[0].contains("WARN  request bot[REDACTED-TOKEN] failed"), "{lines:?}");
@@ -1006,7 +1006,7 @@ mod tests {
 
     #[test]
     fn security_log_keeps_three_backups() {
-        let dir = std::env::temp_dir().join(format!("predator-log-{}", crate::util::rand::hex(4)));
+        let dir = std::env::temp_dir().join(format!("vigil-log-{}", crate::util::rand::hex(4)));
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join("security.log");
         let mut s = Sink::open(p.clone(), SECURITY_BACKUPS);
@@ -1020,6 +1020,6 @@ mod tests {
         assert_eq!(std::fs::read_to_string(backup_path(&p, 3)).unwrap(), "generation 2\r\n");
         drop(s);
         std::fs::remove_dir_all(&dir).ok();
-        assert_eq!(backup_path(Path::new(r"C:\x\predator.log"), 1), PathBuf::from(r"C:\x\predator.log.1"));
+        assert_eq!(backup_path(Path::new(r"C:\x\vigil.log"), 1), PathBuf::from(r"C:\x\vigil.log.1"));
     }
 }

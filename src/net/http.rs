@@ -9,7 +9,7 @@
 //!   time a request is routed to it.
 //!
 //! Selection ([`Selector`], pure and unit-tested):
-//! 1. At creation: `PREDATOR_HTTP_TRANSPORT=direct|winhttp` forces a backend (no automatic
+//! 1. At creation: `VIGIL_HTTP_TRANSPORT=direct|winhttp` forces a backend (no automatic
 //!    switching between them). Otherwise a static WinHTTP proxy (`netsh winhttp`) starts on WinHTTP
 //!    with `DEFAULT_PROXY`, a manual proxy / PAC URL in the Internet Settings on WinHTTP with
 //!    `AUTOMATIC_PROXY`, and everything else on the direct client ([`super::proxy`]).
@@ -365,7 +365,7 @@ impl std::fmt::Debug for HttpClient {
 
 impl HttpClient {
     /// Create a client with the given User-Agent. No network I/O; reads the
-    /// `PREDATOR_HTTP_TRANSPORT` variable and the proxy configuration (registry).
+    /// `VIGIL_HTTP_TRANSPORT` variable and the proxy configuration (registry).
     pub fn new(user_agent: &str) -> Result<Self, HttpError> {
         let raw = std::env::var(TRANSPORT_ENV).ok();
         let (over, unknown) = proxy::parse_override(raw.as_deref());
@@ -557,13 +557,13 @@ mod tests {
     fn client_is_send_sync_and_starts_without_network() {
         fn check<T: Send + Sync>() {}
         check::<HttpClient>();
-        let c = HttpClient::with_initial("PredatorTest/1.0", AUTO_DIRECT);
+        let c = HttpClient::with_initial("VigilTest/1.0", AUTO_DIRECT);
         assert_eq!(format!("{c:?}"), "HttpClient { .. }");
         assert_eq!(c.transport_name(), TRANSPORT_DIRECT);
         assert!(lock(&c.winhttp).is_none(), "no WinHTTP session on the direct path");
         c.interrupt(); // nothing in flight: harmless
         let forced = HttpClient::with_initial(
-            "PredatorTest/1.0",
+            "VigilTest/1.0",
             Initial { start: Start::WinHttp(ProxyMode::Default), forced: true, reason: "test" },
         );
         assert_eq!(forced.transport_name(), TRANSPORT_WINHTTP);
@@ -571,7 +571,7 @@ mod tests {
 
     #[test]
     fn invalid_target_is_neutral_and_never_echoed() {
-        let c = HttpClient::with_initial("PredatorTest/1.0", AUTO_DIRECT);
+        let c = HttpClient::with_initial("VigilTest/1.0", AUTO_DIRECT);
         for when in [Interruptible::Always, Interruptible::UntilSent] {
             for _ in 0..5 {
                 let e = c
@@ -588,7 +588,7 @@ mod tests {
     fn a_failed_trial_closes_its_session_but_never_the_one_in_use() {
         // WinHttpOpen only (no network): the session a trial opened is closed again, so a direct
         // client keeps no WinHTTP session (and its worker threads) after a failed trial.
-        let c = HttpClient::with_initial("PredatorTest/1.0", AUTO_DIRECT);
+        let c = HttpClient::with_initial("VigilTest/1.0", AUTO_DIRECT);
         c.winhttp_client(ProxyMode::Automatic).expect("WinHttpOpen");
         c.handle(Event::TrialFailed { next_after: 6 });
         assert!(lock(&c.winhttp).is_none());
@@ -597,7 +597,7 @@ mod tests {
         assert!(lock(&c.winhttp).is_none());
         // on WinHTTP (default proxy): its own session stays, a trial's session goes
         let w = HttpClient::with_initial(
-            "PredatorTest/1.0",
+            "VigilTest/1.0",
             Initial { start: Start::WinHttp(ProxyMode::Default), forced: false, reason: "test" },
         );
         w.winhttp_client(ProxyMode::Default).expect("WinHttpOpen");

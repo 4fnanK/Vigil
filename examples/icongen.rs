@@ -1,19 +1,21 @@
-//! Icon generator for Predator Remote Controller: `cargo run --example icongen [-- <output-dir>]`.
+//! Icon generator for Vigil: `cargo run --example icongen [-- <output-dir>]`.
 //!
 //! Renders the ORIGINAL product logo with a small built-in vector rasterizer (signed-distance
 //! shapes, 8x8 supersampling per pixel, premultiplied compositing) and writes:
 //!
-//! * `assets/predator.ico` — normal icon, frames 16, 20, 24, 32, 40, 48, 64, 128, 256 px
-//! * `assets/predator-off.ico` — "service stopped" variant (grey badge + red status dot), 16–48 px
-//! * `assets/predator-256.png`, `assets/predator-off-48.png` — previews for the README
-//! * `assets/preview-sizes.png` — contact sheet of the 16/24/32 px frames at 8x zoom on dark and
-//!   light backgrounds (plus 1:1 strips), used to check legibility of the small sizes
+//! * `assets/vigil.ico` — normal icon, frames 16, 20, 24, 32, 40, 48, 64, 128, 256 px
+//! * `assets/vigil-off.ico` — "service stopped" variant (grey shield, closed eye), 16–48 px
+//! * `assets/vigil-256.png`, `assets/vigil-off-48.png` — previews for the README and the bot
+//! * `assets/preview-sizes.png` — contact sheet: the 16/24/32 px frames at 8x zoom plus every
+//!   frame of both icons at 1:1, on the dark and the light Windows taskbar colour
 //!
-//! Artwork: a dark navy rounded-square badge carrying a bold geometric "P" in neon red-orange whose
-//! round bowl "transmits" cyan signal arcs (remote control). It is drawn from code only — no
-//! external art, fonts or third-party logos. The 16–32 px frames use hand-hinted geometry snapped
-//! to the pixel grid (thicker strokes, a single arc at ≤ 24 px) so they stay crisp in the
-//! notification area.
+//! Artwork: a watchful eye on a heater shield. The shield is a blue diagonal gradient with a soft
+//! top-left light, a thin light edge (so it stays visible on a dark taskbar) and, from 48 px, an
+//! engraved inner outline. The eye is a white almond with an amber iris, a deep navy pupil and a
+//! catchlight. The stopped variant is the same shield in grey with the eye closed (lid line and
+//! lashes). It is drawn from code only — no external art, fonts or third-party logos. The 16–32 px
+//! frames use hand-hinted geometry (shield edges on the pixel grid, a larger eye) so they stay
+//! crisp in the notification area.
 //!
 //! Every frame is a 32-bit RGBA PNG. The PNG container (chunks, CRC-32, row filters) and the zlib
 //! wrapper (header + Adler-32) are written here; only the DEFLATE step uses `miniz_oxide` (a
@@ -31,9 +33,9 @@ use std::process::ExitCode;
 
 type AppResult<T> = Result<T, Box<dyn Error>>;
 
-/// Frames of `predator.ico` (Explorer, taskbar, Alt+Tab, tray at 100–250 % scaling).
+/// Frames of `vigil.ico` (Explorer, taskbar, Alt+Tab, tray at 100–250 % scaling).
 const NORMAL_SIZES: [u32; 9] = [16, 20, 24, 32, 40, 48, 64, 128, 256];
-/// Frames of `predator-off.ico` (tray only).
+/// Frames of `vigil-off.ico` (tray only).
 const OFF_SIZES: [u32; 6] = [16, 20, 24, 32, 40, 48];
 /// Supersampling grid per pixel axis (8x8 = 64 coverage samples per pixel).
 const SUPERSAMPLE: u32 = 8;
@@ -58,10 +60,10 @@ fn run() -> AppResult<()> {
     let normal: Vec<Image> = NORMAL_SIZES.iter().map(|&s| render(s, &logo_layers(s, Variant::Normal))).collect();
     let off: Vec<Image> = OFF_SIZES.iter().map(|&s| render(s, &logo_layers(s, Variant::Stopped))).collect();
 
-    write(&out_dir.join("predator.ico"), &encode_ico(&normal)?)?;
-    write(&out_dir.join("predator-off.ico"), &encode_ico(&off)?)?;
-    write(&out_dir.join("predator-256.png"), &encode_png(find(&normal, 256)?))?;
-    write(&out_dir.join("predator-off-48.png"), &encode_png(find(&off, 48)?))?;
+    write(&out_dir.join("vigil.ico"), &encode_ico(&normal)?)?;
+    write(&out_dir.join("vigil-off.ico"), &encode_ico(&off)?)?;
+    write(&out_dir.join("vigil-256.png"), &encode_png(find(&normal, 256)?))?;
+    write(&out_dir.join("vigil-off-48.png"), &encode_png(find(&off, 48)?))?;
     write(&out_dir.join("preview-sizes.png"), &encode_png(&contact_sheet(&normal, &off)?))?;
     Ok(())
 }
@@ -144,7 +146,14 @@ enum Shape {
         a0: f32,
         a1: f32,
     },
+    /// Line segment from `a` to `b` with round caps and half thickness `hw`.
+    Segment {
+        a: P2,
+        b: P2,
+        hw: f32,
+    },
     Union(Vec<Shape>),
+    Intersect(Vec<Shape>),
     Subtract(Box<Shape>, Box<Shape>),
     /// Grows (`d > 0`) or shrinks (`d < 0`) a shape.
     Offset(Box<Shape>, f32),
@@ -190,7 +199,14 @@ impl Shape {
                     cap(*a0).min(cap(*a1)) - hw
                 }
             }
+            Shape::Segment { a, b, hw } => {
+                let (pa, ba) = (p - *a, *b - *a);
+                let len2 = ba.dot(ba);
+                let t = if len2 > 0.0 { (pa.dot(ba) / len2).clamp(0.0, 1.0) } else { 0.0 };
+                (pa - ba * t).len() - hw
+            }
             Shape::Union(shapes) => shapes.iter().map(|s| s.sd(p)).fold(f32::INFINITY, f32::min),
+            Shape::Intersect(shapes) => shapes.iter().map(|s| s.sd(p)).fold(f32::NEG_INFINITY, f32::max),
             Shape::Subtract(a, b) => a.sd(p).max(-b.sd(p)),
             Shape::Offset(a, d) => a.sd(p) - d,
         }
@@ -298,6 +314,11 @@ impl Layer {
 
     fn glow(shape: Shape, color: Rgba, radius: f32, clip: Shape) -> Layer {
         Layer { shape, paint: Paint::Solid(color), coverage: Coverage::Glow { radius }, clip: Some(clip) }
+    }
+
+    /// Restricts the layer to the inside of `clip`.
+    fn clipped(self, clip: Shape) -> Layer {
+        Layer { clip: Some(clip), ..self }
     }
 
     fn alpha_at(&self, p: P2) -> f32 {
@@ -434,210 +455,213 @@ fn render(size: u32, layers: &[Layer]) -> Image {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Variant {
-    /// Service running: navy badge, red-orange "P", cyan signal arcs.
+    /// Service running: blue shield, open eye with an amber iris.
     Normal,
-    /// Service stopped: grey badge and "P", no signal, red status dot.
+    /// Service stopped: grey shield, closed eye.
     Stopped,
 }
 
 /// Logo geometry for one frame size, in pixels.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct Geom {
     size: f32,
-    /// Badge inset from the frame edge.
-    margin: f32,
-    /// Badge corner radius.
-    radius: f32,
-    /// Width of the badge's inner highlight border.
-    border: f32,
-    /// Left / right edge of the stem of the "P".
-    stem_x0: f32,
-    stem_x1: f32,
-    /// Top of the "P" (stem and bowl) and bottom of the stem.
+    /// Shield: left and right edge, top edge, end of the straight sides and the bottom tip.
+    left: f32,
+    right: f32,
     top: f32,
-    bottom: f32,
-    /// Bottom edge of the bowl.
-    bowl_bottom: f32,
-    /// Centre x of the bowl's half circle.
-    bowl_cx: f32,
-    /// Stroke thickness of the bowl.
-    bowl_t: f32,
-    /// Signal arcs around the bowl centre: (centre-line radius, half thickness).
-    arcs: Vec<(f32, f32)>,
-    /// Half of the angular sweep of the signal arcs, in degrees.
-    sweep_deg: f32,
-    /// Neon glow radius (0 = none; small frames stay flat for crispness).
-    glow: f32,
+    shoulder: f32,
+    tip: f32,
+    /// Radius of the two top corners of the shield.
+    corner: f32,
+    /// Radius that rounds off the bottom tip of the shield.
+    tip_radius: f32,
+    /// Centre of the eye.
+    eye: P2,
+    /// Width and height of the almond-shaped eye.
+    eye_w: f32,
+    eye_h: f32,
+    /// Iris and pupil radius.
+    iris_r: f32,
+    pupil_r: f32,
+    /// Half thickness of the closed-eye stroke (stopped variant).
+    lid_hw: f32,
 }
 
-/// Master design on a 256 px grid; other sizes are scaled from it (and snapped to whole pixels up
-/// to 48 px) unless they have a hand-hinted entry in [`Geom::for_size`].
+/// Master design on a 256 px grid; 40, 48 px and the large frames are scaled from it, the
+/// 16–32 px frames have hand-hinted entries in [`Geom::for_size`].
 const MASTER: Geom = Geom {
     size: 256.0,
-    margin: 8.0,
-    radius: 54.0,
-    border: 3.0,
-    stem_x0: 34.0,
-    stem_x1: 74.0,
-    top: 50.0,
-    bottom: 206.0,
-    bowl_bottom: 160.0,
-    bowl_cx: 106.0,
-    bowl_t: 38.0,
-    arcs: Vec::new(),
-    sweep_deg: 42.0,
-    glow: 14.0,
+    left: 26.0,
+    right: 230.0,
+    top: 10.0,
+    shoulder: 100.0,
+    tip: 250.0,
+    corner: 46.0,
+    tip_radius: 18.0,
+    eye: p2(128.0, 112.0),
+    eye_w: 160.0,
+    eye_h: 94.0,
+    iris_r: 41.0,
+    pupil_r: 18.0,
+    lid_hw: 9.0,
 };
-
-/// Master arcs (not in `MASTER` because a `Vec` constant cannot hold elements).
-const MASTER_ARCS: [(f32, f32); 2] = [(81.0, 11.0), (115.0, 11.0)];
 
 impl Geom {
     fn for_size(size: u32) -> Geom {
         let s = size as f32;
-        let hinted = |margin, radius, x: [f32; 3], y: [f32; 3], t, arcs: Vec<(f32, f32)>, sweep| Geom {
+        // [left, right, top, shoulder, tip], corner, tip radius, eye centre,
+        // [eye width, eye height, iris, pupil, lid half thickness].
+        let hinted = |x: [f32; 5], corner, tip_radius, eye: (f32, f32), e: [f32; 5]| Geom {
             size: s,
-            margin,
-            radius,
-            border: 1.0,
-            stem_x0: x[0],
-            stem_x1: x[1],
-            bowl_cx: x[2],
-            top: y[0],
-            bowl_bottom: y[1],
-            bottom: y[2],
-            bowl_t: t,
-            arcs,
-            sweep_deg: sweep,
-            glow: 0.0,
+            left: x[0],
+            right: x[1],
+            top: x[2],
+            shoulder: x[3],
+            tip: x[4],
+            corner,
+            tip_radius,
+            eye: p2(eye.0, eye.1),
+            eye_w: e[0],
+            eye_h: e[1],
+            iris_r: e[2],
+            pupil_r: e[3],
+            lid_hw: e[4],
         };
         match size {
-            16 => hinted(0.0, 3.5, [3.0, 6.0, 7.0], [3.0, 10.0, 13.0], 2.0, vec![(5.35, 0.9)], 45.0),
-            20 => hinted(0.0, 4.25, [4.0, 7.0, 9.0], [4.0, 13.0, 16.0], 3.0, vec![(6.6, 1.0)], 45.0),
-            24 => hinted(0.0, 5.0, [4.0, 8.0, 10.0], [5.0, 16.0, 19.0], 4.0, vec![(8.0, 1.2)], 45.0),
-            32 => hinted(1.0, 6.5, [5.0, 10.0, 13.0], [6.0, 20.0, 26.0], 5.0, vec![(10.0, 1.3), (14.0, 1.3)], 38.0),
+            16 => hinted([1.0, 15.0, 0.0, 6.0, 16.0], 2.5, 1.0, (8.0, 7.0), [12.6, 7.0, 2.6, 1.15, 1.0]),
+            20 => hinted([1.0, 19.0, 0.0, 8.0, 20.0], 3.5, 1.3, (10.0, 9.0), [15.6, 9.0, 3.3, 1.45, 1.0]),
+            24 => hinted([2.0, 22.0, 1.0, 9.0, 24.0], 4.0, 1.6, (12.0, 10.5), [17.4, 10.0, 3.6, 1.6, 1.15]),
+            32 => hinted([2.0, 30.0, 1.0, 12.0, 32.0], 5.5, 2.2, (16.0, 14.0), [23.0, 13.0, 5.0, 2.1, 1.35]),
             _ => Self::scaled(size),
         }
     }
 
     fn scaled(size: u32) -> Geom {
         let k = size as f32 / MASTER.size;
+        // Shield edges land on whole pixels up to 48 px, so its silhouette stays crisp.
         let snap = |v: f32| if size <= 48 { (v * k).round() } else { v * k };
         Geom {
             size: size as f32,
-            margin: snap(MASTER.margin),
-            radius: MASTER.radius * k,
-            border: (MASTER.border * k).max(1.0),
-            stem_x0: snap(MASTER.stem_x0),
-            stem_x1: snap(MASTER.stem_x1),
+            left: snap(MASTER.left),
+            right: snap(MASTER.right),
             top: snap(MASTER.top),
-            bottom: snap(MASTER.bottom),
-            bowl_bottom: snap(MASTER.bowl_bottom),
-            bowl_cx: snap(MASTER.bowl_cx),
-            bowl_t: snap(MASTER.bowl_t),
-            arcs: MASTER_ARCS.iter().map(|&(r, hw)| (r * k, hw * k)).collect(),
-            sweep_deg: MASTER.sweep_deg,
-            glow: if size >= 64 { MASTER.glow * k } else { 0.0 },
+            shoulder: snap(MASTER.shoulder),
+            tip: snap(MASTER.tip),
+            corner: MASTER.corner * k,
+            tip_radius: MASTER.tip_radius * k,
+            eye: MASTER.eye * k,
+            eye_w: MASTER.eye_w * k,
+            eye_h: MASTER.eye_h * k,
+            iris_r: MASTER.iris_r * k,
+            pupil_r: MASTER.pupil_r * k,
+            lid_hw: (MASTER.lid_hw * k).max(1.0),
         }
     }
 
-    fn bowl_center(&self) -> P2 {
-        p2(self.bowl_cx, (self.top + self.bowl_bottom) * 0.5)
-    }
-
-    fn bowl_radius(&self) -> f32 {
-        (self.bowl_bottom - self.top) * 0.5
-    }
-
-    fn badge(&self) -> Shape {
-        let (m, s) = (self.margin, self.size);
-        Shape::RoundRect { x0: m, y0: m, x1: s - m, y1: s - m, r: self.radius }
-    }
-
-    /// The "P": stem + bowl (rectangle joined to a half disc) minus the counter.
-    fn glyph(&self) -> Shape {
-        let c = self.bowl_center();
-        let outer = Shape::Union(vec![
-            Shape::rect(self.stem_x0, self.top, self.stem_x1, self.bottom),
-            Shape::rect(self.stem_x0, self.top, self.bowl_cx, self.bowl_bottom),
-            Shape::circle(c, self.bowl_radius()),
+    /// Heater shield: straight sides up to the shoulder, then two circular arcs (centred on the
+    /// shoulder line) that meet in a rounded tip.
+    fn shield(&self) -> Shape {
+        let (l, r) = (self.left, self.right);
+        let w = r - l;
+        let cx = (l + r) * 0.5;
+        let depth = self.tip - self.shoulder;
+        // Radius of the side arcs: each touches its side edge at the shoulder and passes through
+        // the tip. `depth >= w / 2` keeps the bottom pointed.
+        let rad = (depth * depth + w * w * 0.25) / w;
+        let e = rad - w * 0.5;
+        // Circle of radius `tip_radius` tangent to both arcs, and the height of the tangent points.
+        let rt = self.tip_radius;
+        let yc = self.shoulder + ((rad - rt).powi(2) - e * e).max(0.0).sqrt();
+        let y_tangent = self.shoulder + (yc - self.shoulder) * rad / (rad - rt);
+        let upper = Shape::RoundRect { x0: l, y0: self.top, x1: r, y1: self.shoulder + self.corner, r: self.corner };
+        let lower = Shape::Intersect(vec![
+            Shape::circle(p2(l + rad, self.shoulder), rad),
+            Shape::circle(p2(r - rad, self.shoulder), rad),
+            // Starts well above the shoulder (inside `upper`), so inward offsets of the union stay
+            // smooth where the straight sides turn into the arcs.
+            Shape::rect(l - 1.0, self.top + self.corner, r + 1.0, y_tangent),
         ]);
-        Shape::subtract(outer, self.glyph_counter())
+        Shape::Union(vec![upper, lower, Shape::circle(p2(cx, yc), rt)])
     }
 
-    /// The counter (hole) of the "P".
-    fn glyph_counter(&self) -> Shape {
-        let c = self.bowl_center();
-        let r_in = (self.bowl_radius() - self.bowl_t).max(0.0);
-        Shape::Union(vec![Shape::rect(self.stem_x1, c.y - r_in, self.bowl_cx, c.y + r_in), Shape::circle(c, r_in)])
+    /// Almond-shaped eye: the lens where two equal circles overlap.
+    fn almond(&self) -> Shape {
+        let (w, h) = (self.eye_w, self.eye_h);
+        let rho = (w * w / (2.0 * h) + h * 0.5) * 0.5;
+        let k = rho - h * 0.5;
+        Shape::Intersect(vec![Shape::circle(self.eye + p2(0.0, k), rho), Shape::circle(self.eye - p2(0.0, k), rho)])
     }
 
-    /// Concentric "signal" arcs radiating from the bowl.
-    fn signal(&self) -> Shape {
-        let half = self.sweep_deg.to_radians();
-        let c = self.bowl_center();
-        Shape::Union(self.arcs.iter().map(|&(r, hw)| Shape::Arc { c, r, hw, a0: -half, a1: half }).collect())
+    /// Closed eye of the stopped variant: a lid line sagging downwards, plus lashes from 20 px up.
+    fn closed_eye(&self) -> Shape {
+        let half_chord = self.eye_w * 0.43;
+        let sag = self.eye_h * 0.34;
+        let rho = (half_chord * half_chord + sag * sag) / (2.0 * sag);
+        let lowest = self.eye.y + sag * 0.5;
+        let c = p2(self.eye.x, lowest - rho);
+        let half = (half_chord / rho).asin();
+        let down = PI * 0.5;
+        let hw = self.lid_hw;
+        let mut parts = vec![Shape::Arc { c, r: rho, hw, a0: down - half, a1: down + half }];
+        if self.size >= 20.0 {
+            let len = (self.eye_h * 0.26).max(2.0);
+            for t in [-0.62f32, 0.0, 0.62] {
+                let a = down + t * half;
+                let dir = p2(a.cos(), a.sin());
+                parts.push(Shape::Segment { a: c + dir * rho, b: c + dir * (rho + len), hw: hw * 0.85 });
+            }
+        }
+        Shape::Union(parts)
     }
 
-    /// Status dot of the stopped variant in the bottom-right corner (the empty quadrant of the
-    /// "P"): (centre, radius, transparent gap around it). Its bounding box is pixel aligned.
-    fn status_dot(&self) -> (P2, f32, f32) {
-        let r = (self.size * 0.125 + 1.0).round();
-        let gap = (self.size * 0.04).round().max(1.0);
-        let c = self.size - r;
-        (p2(c, c), r, gap)
-    }
-
-    /// Cyan "transmitter" dot in the counter of the "P" (large frames only; 0 = none).
-    fn transmitter_radius(&self) -> f32 {
-        if self.size >= 64.0 { (self.bowl_radius() - self.bowl_t) * 0.45 } else { 0.0 }
+    /// Small white highlight on the iris (32 px and up).
+    fn catchlight(&self) -> Option<Shape> {
+        (self.size >= 32.0).then(|| {
+            let off = self.iris_r * 0.38;
+            Shape::circle(self.eye + p2(off, -off), (self.iris_r * 0.24).max(0.9))
+        })
     }
 }
 
 struct Palette {
-    badge_top: Rgba,
-    badge_bottom: Rgba,
+    shield_light: Rgba,
+    shield_dark: Rgba,
     gloss: Rgba,
-    border_top: Rgba,
-    border_bottom: Rgba,
-    mark_top: Rgba,
-    mark_bottom: Rgba,
-    arc_top: Rgba,
-    arc_bottom: Rgba,
-    mark_glow: Rgba,
-    arc_glow: Rgba,
+    edge: Rgba,
+    inset_line: Rgba,
+    /// Eye colour under the upper lid (large frames) and elsewhere.
+    eye_shade: Rgba,
+    eye: Rgba,
+    eye_glow: Rgba,
 }
 
 const NORMAL_PALETTE: Palette = Palette {
-    badge_top: rgb(0x18233F),
-    badge_bottom: rgb(0x06080E),
-    gloss: rgba(0x6F8FE0, 0.20),
-    border_top: rgba(0x6A8AD0, 0.60),
-    border_bottom: rgba(0x2B3B63, 0.50),
-    mark_top: rgb(0xFF6A00),
-    mark_bottom: rgb(0xFF3B30),
-    arc_top: rgb(0x19E3FF),
-    arc_bottom: rgb(0x19E3FF),
-    mark_glow: rgba(0xFF4A1A, 0.45),
-    arc_glow: rgba(0x19E3FF, 0.35),
+    shield_light: rgb(0x4C8EFF),
+    shield_dark: rgb(0x2639C7),
+    gloss: rgba(0xFFFFFF, 0.20),
+    edge: rgba(0xA9C8FF, 0.55),
+    inset_line: rgba(0xFFFFFF, 0.22),
+    eye_shade: rgb(0xC9D8F6),
+    eye: rgb(0xFFFFFF),
+    eye_glow: rgba(0x9EC2FF, 0.55),
 };
 
 const STOPPED_PALETTE: Palette = Palette {
-    badge_top: rgb(0x343943),
-    badge_bottom: rgb(0x16181D),
-    gloss: rgba(0xC0C6D0, 0.12),
-    border_top: rgba(0xA8B0BE, 0.55),
-    border_bottom: rgba(0x5A6270, 0.45),
-    mark_top: rgb(0xD2D7DF),
-    mark_bottom: rgb(0x9DA4AF),
-    arc_top: rgb(0x6B7280),
-    arc_bottom: rgb(0x6B7280),
-    mark_glow: rgba(0x000000, 0.0),
-    arc_glow: rgba(0x000000, 0.0),
+    shield_light: rgb(0x9097A1),
+    shield_dark: rgb(0x4F555F),
+    gloss: rgba(0xFFFFFF, 0.16),
+    edge: rgba(0xD5D9DF, 0.50),
+    inset_line: rgba(0xFFFFFF, 0.20),
+    eye_shade: rgb(0xE6E8EC),
+    eye: rgb(0xFFFFFF),
+    eye_glow: rgba(0x000000, 0.0),
 };
 
-const STATUS_DOT_TOP: Rgba = rgb(0xFF5A4F);
-const STATUS_DOT_BOTTOM: Rgba = rgb(0xE0261C);
+const IRIS_TOP: Rgba = rgb(0xE97800);
+const IRIS_BOTTOM: Rgba = rgb(0xFFCB45);
+const IRIS_RING: Rgba = rgba(0xB4530A, 0.85);
+const PUPIL: Rgba = rgb(0x0B1638);
+const CATCHLIGHT: Rgba = rgba(0xFFFFFF, 0.95);
 
 /// All layers of one frame, back to front.
 fn logo_layers(size: u32, variant: Variant) -> Vec<Layer> {
@@ -646,56 +670,70 @@ fn logo_layers(size: u32, variant: Variant) -> Vec<Layer> {
         Variant::Normal => &NORMAL_PALETTE,
         Variant::Stopped => &STOPPED_PALETTE,
     };
-    let dot = (variant == Variant::Stopped).then(|| g.status_dot());
-    // The stopped variant cuts a transparent ring around the status dot out of everything below.
-    let cut = |shape: Shape| match dot {
-        Some((c, r, gap)) => Shape::subtract(shape, Shape::circle(c, r + gap)),
-        None => shape,
-    };
-    let (top, bottom) = (g.margin, g.size - g.margin);
-    let badge = g.badge();
-    let mut layers =
-        vec![Layer::fill(cut(badge.clone()), Paint::vertical(top, bottom, pal.badge_top, pal.badge_bottom))];
-    if size >= 48 {
-        let gloss = Paint::Radial {
-            center: p2(g.size * 0.3, g.margin),
-            radius: g.size * 0.85,
-            c0: pal.gloss,
-            c1: pal.gloss.with_alpha(0.0),
-        };
-        layers.push(Layer::fill(cut(badge.clone()), gloss));
-    }
-    let ring = Shape::subtract(badge.clone(), Shape::offset(badge, -g.border));
-    layers.push(Layer::fill(cut(ring), Paint::vertical(top, bottom, pal.border_top, pal.border_bottom)));
+    let s = g.size;
+    let shield = g.shield();
+    let body =
+        Paint::Linear { from: p2(g.left, g.top), to: p2(g.right, g.tip), c0: pal.shield_light, c1: pal.shield_dark };
+    let mut layers = vec![Layer::fill(shield.clone(), body)];
 
-    let glyph = g.glyph();
-    let glyph_paint = Paint::vertical(g.top, g.bottom, pal.mark_top, pal.mark_bottom);
+    // Soft light from the top left, and a thin light edge that keeps the silhouette readable on a
+    // dark taskbar.
+    let gloss = Paint::Radial {
+        center: p2(g.left + (g.right - g.left) * 0.2, g.top),
+        radius: s * 0.95,
+        c0: pal.gloss,
+        c1: pal.gloss.with_alpha(0.0),
+    };
+    layers.push(Layer::fill(shield.clone(), gloss));
+    let edge_w = (s / 64.0).max(1.0);
+    let edge = Shape::subtract(shield.clone(), Shape::offset(shield.clone(), -edge_w));
+    layers.push(Layer::fill(edge, Paint::vertical(g.top, g.tip, pal.edge, pal.edge.with_alpha(pal.edge.a * 0.25))));
+    if size >= 48 {
+        // Engraved inner outline, as on a badge.
+        let inset = s * 0.055;
+        let line = (s / 96.0).max(1.0);
+        let ring = Shape::subtract(Shape::offset(shield.clone(), -inset), Shape::offset(shield.clone(), -inset - line));
+        let fade = pal.inset_line.with_alpha(pal.inset_line.a * 0.3);
+        layers.push(Layer::fill(ring, Paint::vertical(g.top, g.tip, pal.inset_line, fade)));
+    }
+
+    if size >= 48 {
+        // Right half a shade darker: a faceted, slightly three-dimensional shield.
+        let cx = (g.left + g.right) * 0.5;
+        let right_half = Shape::Intersect(vec![shield.clone(), Shape::rect(cx, 0.0, s, s)]);
+        layers.push(Layer::fill(right_half, Paint::Solid(rgba(0x000000, 0.07))));
+    }
+
+    let eye_paint = if size >= 48 {
+        Paint::vertical(g.eye.y - g.eye_h * 0.5, g.eye.y - g.eye_h * 0.1, pal.eye_shade, pal.eye)
+    } else {
+        Paint::Solid(pal.eye)
+    };
     match variant {
         Variant::Normal => {
-            let signal = g.signal();
-            let c = g.bowl_center();
-            let reach = g.arcs.last().map_or(0.0, |a| a.0 + a.1);
-            let arc_paint = Paint::vertical(c.y - reach, c.y + reach, pal.arc_top, pal.arc_bottom);
-            if g.glow > 0.0 {
-                // Neon halos, kept inside the badge.
-                layers.push(Layer::glow(signal.clone(), pal.arc_glow, g.glow, g.badge()));
-                layers.push(Layer::glow(glyph.clone(), pal.mark_glow, g.glow, g.badge()));
+            let almond = g.almond();
+            if size >= 64 {
+                layers.push(Layer::glow(
+                    almond.clone(),
+                    pal.eye_glow,
+                    s * 0.07,
+                    Shape::offset(shield.clone(), -s * 0.03),
+                ));
             }
-            layers.push(Layer::fill(signal, arc_paint));
-            layers.push(Layer::fill(glyph, glyph_paint));
-            let tr = g.transmitter_radius();
-            if tr > 0.0 {
-                layers.push(Layer::glow(Shape::circle(c, tr), pal.arc_glow, g.glow * 0.6, g.glyph_counter()));
-                layers.push(Layer::fill(Shape::circle(c, tr), arc_paint));
+            layers.push(Layer::fill(almond.clone(), eye_paint));
+            let iris = Shape::circle(g.eye, g.iris_r);
+            let iris_paint = Paint::vertical(g.eye.y - g.iris_r, g.eye.y + g.iris_r, IRIS_TOP, IRIS_BOTTOM);
+            layers.push(Layer::fill(iris.clone(), iris_paint).clipped(almond.clone()));
+            if size >= 48 {
+                let ring = Shape::subtract(iris, Shape::circle(g.eye, g.iris_r - s / 96.0 * 1.5));
+                layers.push(Layer::fill(ring, Paint::Solid(IRIS_RING)).clipped(almond.clone()));
+            }
+            layers.push(Layer::fill(Shape::circle(g.eye, g.pupil_r), Paint::Solid(PUPIL)).clipped(almond));
+            if let Some(light) = g.catchlight() {
+                layers.push(Layer::fill(light, Paint::Solid(CATCHLIGHT)));
             }
         }
-        Variant::Stopped => {
-            layers.push(Layer::fill(cut(glyph), glyph_paint));
-        }
-    }
-    if let Some((c, r, _)) = dot {
-        let paint = Paint::vertical(c.y - r, c.y + r, STATUS_DOT_TOP, STATUS_DOT_BOTTOM);
-        layers.push(Layer::fill(Shape::circle(c, r), paint));
+        Variant::Stopped => layers.push(Layer::fill(g.closed_eye(), eye_paint)),
     }
     layers
 }
@@ -704,24 +742,25 @@ fn logo_layers(size: u32, variant: Variant) -> Vec<Layer> {
 // Contact sheet.
 // ---------------------------------------------------------------------------------------------
 
-const SHEET_ZOOMED: [u32; 3] = [16, 24, 32];
+const SHEET_ZOOMED: [u32; 4] = [16, 20, 24, 32];
 const SHEET_ZOOM: u32 = 8;
 const SHEET_PAD: u32 = 16;
 /// Windows 11 dark / light taskbar colours.
 const SHEET_BACKGROUNDS: [[u8; 4]; 2] = [[0x1C, 0x1C, 0x1C, 0xFF], [0xF3, 0xF3, 0xF3, 0xFF]];
 
-/// Zoomed 16/24/32 px frames (normal then stopped) on dark and light rows, plus 1:1 strips.
+/// One band per taskbar colour: the 16/20/24/32 px frames (normal, then stopped) at 8x zoom, and
+/// below them every frame of both icons at 1:1.
 fn contact_sheet(normal: &[Image], off: &[Image]) -> AppResult<Image> {
-    let cell_w: u32 = SHEET_ZOOMED.iter().map(|s| s * SHEET_ZOOM + SHEET_PAD).sum::<u32>() * 2;
-    let width = SHEET_PAD + cell_w;
+    let zoom_w: u32 = SHEET_ZOOMED.iter().map(|s| s * SHEET_ZOOM + SHEET_PAD).sum::<u32>() * 2;
+    let strip_w: u32 = normal.iter().chain(off).map(|i| i.width + SHEET_PAD).sum();
+    let width = SHEET_PAD + zoom_w.max(strip_w);
     let zoom_row = 32 * SHEET_ZOOM + 2 * SHEET_PAD;
-    let strip_row = 64 + 2 * SHEET_PAD;
-    let height = (zoom_row + strip_row) * 2;
-    let mut sheet = Image::new(width, height);
-    sheet.fill(SHEET_BACKGROUNDS[0]);
+    let strip_h = normal.iter().chain(off).map(|i| i.height).max().unwrap_or(0);
+    let band_h = zoom_row + strip_h + SHEET_PAD;
+    let mut sheet = Image::new(width, band_h * 2);
     for (row, bg) in SHEET_BACKGROUNDS.iter().enumerate() {
-        let y0 = row as u32 * (zoom_row + strip_row);
-        let mut band = Image::new(width, zoom_row + strip_row);
+        let y0 = row as u32 * band_h;
+        let mut band = Image::new(width, band_h);
         band.fill(*bg);
         sheet.blit(&band, 0, y0, 1);
         let mut x = SHEET_PAD;
@@ -731,10 +770,11 @@ fn contact_sheet(normal: &[Image], off: &[Image]) -> AppResult<Image> {
                 x += size * SHEET_ZOOM + SHEET_PAD;
             }
         }
+        // 1:1 strip, bottom aligned.
         let mut x = SHEET_PAD;
-        let strip_y = y0 + zoom_row;
-        for img in normal.iter().filter(|i| i.width <= 64).chain(off.iter()) {
-            sheet.blit(img, x, strip_y, 1);
+        let base = y0 + zoom_row + strip_h;
+        for img in normal.iter().chain(off) {
+            sheet.blit(img, x, base - img.height, 1);
             x += img.width + SHEET_PAD;
         }
     }
@@ -1040,9 +1080,17 @@ mod tests {
         assert!(arc.sd(p2(10.0, 0.0)) < 0.0);
         assert!(arc.sd(p2(-10.0, 0.0)) > 5.0, "opposite side is outside the sweep");
         assert!(arc.sd(p2(0.0, 0.0)) > 0.0);
-        let ring = Shape::subtract(c.clone(), Shape::offset(c, -1.0));
+        let ring = Shape::subtract(c.clone(), Shape::offset(c.clone(), -1.0));
         assert!(ring.sd(p2(10.0, 10.0)) > 0.0);
         assert!(ring.sd(p2(14.5, 10.0)) < 0.0);
+
+        let seg = Shape::Segment { a: p2(0.0, 0.0), b: p2(10.0, 0.0), hw: 1.0 };
+        assert!((seg.sd(p2(5.0, 3.0)) - 2.0).abs() < 1e-5);
+        assert!((seg.sd(p2(13.0, 4.0)) - 4.0).abs() < 1e-5, "round cap");
+        assert!(seg.sd(p2(5.0, 0.5)) < 0.0);
+        let lens = Shape::Intersect(vec![c, Shape::circle(p2(16.0, 10.0), 5.0)]);
+        assert!(lens.sd(p2(13.0, 10.0)) < 0.0);
+        assert!(lens.sd(p2(8.0, 10.0)) > 0.0 && lens.sd(p2(19.0, 10.0)) > 0.0);
     }
 
     #[test]
@@ -1078,37 +1126,50 @@ mod tests {
     fn hinted_geometry_is_on_the_pixel_grid() {
         for size in [16, 20, 24, 32, 40, 48] {
             let g = Geom::for_size(size);
-            for v in [g.stem_x0, g.stem_x1, g.top, g.bottom, g.bowl_bottom, g.bowl_cx, g.margin, g.bowl_t] {
+            for v in [g.left, g.right, g.top, g.shoulder, g.tip] {
                 assert_eq!(v, v.round(), "{size}px: {v} is not on the pixel grid");
             }
-            // Straight counter edges land on whole pixels when the bowl radius and stroke allow it.
-            let r_in = g.bowl_radius() - g.bowl_t;
-            assert!(r_in >= 1.0, "{size}px: counter too small ({r_in})");
-            assert!(g.stem_x1 - g.stem_x0 >= 3.0, "{size}px: stem thinner than 3 px");
-            assert!(g.bottom - g.bowl_bottom >= 3.0, "{size}px: leg shorter than 3 px");
+            assert!(g.left >= 0.0 && g.top >= 0.0 && g.right <= g.size && g.tip <= g.size, "{size}px: off frame");
+            // The bottom stays pointed (see `Geom::shield`).
+            assert!(g.tip - g.shoulder >= (g.right - g.left) * 0.5, "{size}px: shield bottom not pointed");
         }
     }
 
     #[test]
-    fn artwork_fits_inside_the_badge() {
+    fn shield_outline_is_symmetric_and_closed() {
         for size in NORMAL_SIZES {
             let g = Geom::for_size(size);
-            let inner = Shape::offset(g.badge(), -g.border);
-            let signal = g.signal();
-            let glyph = g.glyph();
-            // Every sample inside the mark must also be inside the badge's inner area.
+            let shield = g.shield();
+            let cx = (g.left + g.right) * 0.5;
+            for (x, y) in [(0.3, 0.2), (0.1, 0.5), (0.2, 0.8), (0.45, 0.95), (0.05, 0.05)] {
+                let (dx, py) = (x * g.size * 0.5, y * g.size);
+                let (a, b) = (shield.sd(p2(cx - dx, py)), shield.sd(p2(cx + dx, py)));
+                assert!((a - b).abs() < 1e-3, "{size}px: asymmetric at ({x}, {y}): {a} vs {b}");
+            }
+            // Straight sides at the shoulder, a rounded tip near the bottom, nothing below it.
+            assert!(shield.sd(p2(g.left + 0.05, g.shoulder)) < 0.0 && shield.sd(p2(g.left - 0.05, g.shoulder)) > 0.0);
+            assert!(shield.sd(p2(cx, g.tip - g.tip_radius)) < 0.0, "{size}px: tip missing");
+            assert!(shield.sd(p2(cx, g.tip + 0.01)) > 0.0, "{size}px: tip too long");
+        }
+    }
+
+    #[test]
+    fn eye_fits_inside_the_shield() {
+        for size in NORMAL_SIZES {
+            let g = Geom::for_size(size);
+            let inner = Shape::offset(g.shield(), -0.5);
+            let (open, closed) = (g.almond(), g.closed_eye());
+            // Every sample of the open or the closed eye keeps half a pixel of shield around it.
             let n = size * 4;
             for yi in 0..n {
                 for xi in 0..n {
                     let p = p2((xi as f32 + 0.5) / 4.0, (yi as f32 + 0.5) / 4.0);
-                    if signal.sd(p) < 0.0 || glyph.sd(p) < 0.0 {
-                        assert!(inner.sd(p) < 0.0, "{size}px: mark leaves the badge at {p:?}");
+                    if open.sd(p) < 0.0 || closed.sd(p) < 0.0 {
+                        assert!(inner.sd(p) < 0.0, "{size}px: eye touches the shield edge at {p:?}");
                     }
                 }
             }
-            // The signal arcs never touch the glyph.
-            let gap = g.arcs.first().map(|a| a.0 - a.1 - g.bowl_radius()).unwrap_or(f32::MAX);
-            assert!(gap >= 0.85, "{size}px: arc gap {gap}");
+            assert!(g.pupil_r < g.iris_r && g.iris_r * 2.0 <= g.eye_h * 1.2, "{size}px: iris proportions");
         }
     }
 
@@ -1118,22 +1179,32 @@ mod tests {
             for &size in sizes {
                 let img = render(size, &logo_layers(size, variant));
                 assert_eq!((img.width, img.height), (size, size));
-                let mid = size / 2;
-                assert_eq!(img.pixel(mid, mid)[3], 255, "{size}px {variant:?}: centre must be opaque");
-                assert!(img.pixel(0, 0)[3] < 128, "{size}px {variant:?}: corner must be rounded");
-                let g = Geom::for_size(size);
-                // Stem pixel: saturated red-orange (normal) or grey (stopped).
-                let px = img.pixel(((g.stem_x0 + g.stem_x1) / 2.0) as u32, ((g.bowl_bottom + g.bottom) / 2.0) as u32);
-                match variant {
-                    Variant::Normal => assert!(px[0] > 200 && px[2] < 80, "{size}px stem colour {px:?}"),
-                    Variant::Stopped => {
-                        assert!(px[0].abs_diff(px[2]) < 40, "{size}px stem must be grey {px:?}")
-                    }
+                for (x, y) in [(0, 0), (size - 1, 0), (0, size - 1), (size - 1, size - 1)] {
+                    assert!(img.pixel(x, y)[3] < 128, "{size}px {variant:?}: corner ({x}, {y}) must be clear");
                 }
-                if variant == Variant::Stopped {
-                    let (c, _, _) = g.status_dot();
-                    let dot = img.pixel(c.x as u32, c.y as u32);
-                    assert!(dot[0] > 200 && dot[1] < 110 && dot[3] == 255, "{size}px status dot {dot:?}");
+                let g = Geom::for_size(size);
+                let at = |x: f32, y: f32| img.pixel(x as u32, y as u32);
+                // Shield body between the eye and the tip.
+                let body = at(g.eye.x, (g.eye.y + g.eye_h * 0.5 + g.tip) * 0.5);
+                assert_eq!(body[3], 255, "{size}px {variant:?}: shield body must be opaque");
+                match variant {
+                    Variant::Normal => {
+                        assert!(body[2] > body[0] + 60, "{size}px: shield must be blue {body:?}");
+                        let pupil = at(g.eye.x, g.eye.y);
+                        assert!(
+                            pupil.iter().take(3).map(|&v| u32::from(v)).sum::<u32>() < 250,
+                            "{size}px pupil {pupil:?}"
+                        );
+                        let white = at(g.eye.x - g.eye_w * 0.36, g.eye.y);
+                        assert!(white.iter().take(3).all(|&v| v > 200), "{size}px: eye white {white:?}");
+                    }
+                    Variant::Stopped => {
+                        let grey =
+                            |px: &[u8]| px.iter().take(3).max().unwrap() - px.iter().take(3).min().unwrap() <= 30;
+                        assert!(img.rgba.chunks_exact(4).all(grey), "{size}px: stopped icon must be grey");
+                        let lid = at(g.eye.x, g.eye.y + g.eye_h * 0.17);
+                        assert!(lid[0] > 200 && lid[3] == 255, "{size}px: closed eye {lid:?}");
+                    }
                 }
             }
         }
@@ -1159,8 +1230,8 @@ mod tests {
     #[test]
     fn checked_in_assets_embed_cleanly() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets");
-        let normal = build_script::res::parse_ico(&fs::read(dir.join("predator.ico")).unwrap()).unwrap();
-        let off = build_script::res::parse_ico(&fs::read(dir.join("predator-off.ico")).unwrap()).unwrap();
+        let normal = build_script::res::parse_ico(&fs::read(dir.join("vigil.ico")).unwrap()).unwrap();
+        let off = build_script::res::parse_ico(&fs::read(dir.join("vigil-off.ico")).unwrap()).unwrap();
         let dims = |v: &[build_script::res::IconImage]| v.iter().map(|i| i.width).collect::<Vec<_>>();
         assert_eq!(dims(&normal), vec![16, 20, 24, 32, 40, 48, 64, 128, 0]);
         assert_eq!(dims(&off), vec![16, 20, 24, 32, 40, 48]);

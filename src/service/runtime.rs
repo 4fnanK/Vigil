@@ -671,6 +671,8 @@ impl Runtime {
         progress();
 
         queue_online_message(&shared, dry_run);
+        // The tray icon of a signed-in owner (after an install, update or restart).
+        super::tray_start::start_trays(&ctx, None, Duration::ZERO);
         let users = match s.authorized_users.len() {
             0 => "none paired (run 'pair')".to_string(),
             1 => "1 user".to_string(),
@@ -705,17 +707,20 @@ impl Runtime {
             ("Computer".to_string(), ctx.computer_name.clone()),
             ("Event".to_string(), "System resumed from sleep or hibernation".to_string()),
         ];
-        match catch(|| ctx.emit_system("☀️", "VIGIL RESUMED", &lines, now, Some(format!("resume:{now}")))) {
+        match catch(|| ctx.emit_system("🟢", "Vigil Resumed", &lines, now, Some(format!("resume:{now}")))) {
             Ok(Ok(_)) => {}
             Ok(Err(e)) => log_warn!("cannot queue the resume notification: {e}"),
             Err(e) => log_error!("cannot render the resume notification: {e}"),
         }
     }
 
-    /// SERVICE_CONTROL_SESSIONCHANGE → monitor fallback.
+    /// SERVICE_CONTROL_SESSIONCHANGE → monitor fallback; a sign-in also starts the tray icon.
     pub fn on_session_change(&self, event_type: u32, session_id: u32) {
         let ctx = self.shared.ctx.clone();
         log_debug!("session change: event {event_type}, session {session_id}");
+        if event_type == super::tray_start::WTS_SESSION_LOGON {
+            super::tray_start::start_trays(&ctx, Some(session_id), Duration::from_secs(3));
+        }
         if let Err(e) = catch(|| crate::monitor::on_session_change(&ctx, event_type, session_id)) {
             log_error!("session-change handler crashed: {e}");
         }
@@ -792,9 +797,9 @@ fn load_initial_token(src: &TokenSource, tg: &TelegramSlot, ctx: &AppContext, co
         },
         TokenLoad::Missing(why) => {
             let how = if console {
-                "'predator-service set-token --data-dir DIR' or 'console --token-file FILE'"
+                "'Vigil.exe set-token --data-dir DIR' or 'console --token-file FILE'"
             } else {
-                "'predator-service set-token'"
+                "'Vigil.exe set-token'"
             };
             log_warn!(
                 "No Telegram bot token configured ({why}). Telegram is disabled: the monitors keep running and alerts \
@@ -814,7 +819,7 @@ fn refresh_audit_status(ctx: &AppContext) {
     match catch(crate::monitor::audit::describe) {
         Ok(Ok((text, sufficient))) => {
             if !sufficient {
-                log_warn!("logon audit policy is incomplete ({text}); run 'predator-service audit enable'");
+                log_warn!("logon audit policy is incomplete ({text}); run 'Vigil.exe audit enable'");
             }
             *ctx.status.audit_policy.lock().unwrap_or_else(|e| e.into_inner()) = Some(text);
         }
@@ -866,7 +871,7 @@ fn queue_online_message(sh: &Shared, dry_run: bool) {
         ));
     }
     let key = Some(format!("online:{}", ctx.started_unix));
-    match catch(|| ctx.emit_system("🟢", "VIGIL ONLINE", &lines, ctx.started_unix, key)) {
+    match catch(|| ctx.emit_system("🟢", "Vigil Online", &lines, ctx.started_unix, key)) {
         Ok(Ok(_)) => {}
         Ok(Err(e)) => log_warn!("cannot queue the online notification: {e}"),
         Err(e) => log_error!("cannot render the online notification: {e}"),
@@ -925,7 +930,7 @@ fn start_offline_send(sh: &Shared, reason: StopReason) -> Option<mpsc::Receiver<
         ("Reason".to_string(), reason.label().to_string()),
         ("Uptime".to_string(), fmt_duration((now - ctx.started_unix).max(0) as u64)),
     ];
-    let html = match catch(|| crate::notify::format::render_system("🔴", "VIGIL GOING OFFLINE", &lines, now)) {
+    let html = match catch(|| crate::notify::format::render_system("🔴", "Vigil Going Offline", &lines, now)) {
         Ok(h) => h,
         Err(e) => {
             log_error!("cannot render the offline notification: {e}");
@@ -1013,7 +1018,7 @@ mod tests {
 
     #[test]
     fn token_sources() {
-        let dir = std::env::temp_dir().join(format!("predator-rt-{}", crate::util::rand::hex(4)));
+        let dir = std::env::temp_dir().join(format!("vigil-rt-{}", crate::util::rand::hex(4)));
         std::fs::create_dir_all(&dir).unwrap();
         let tok = "123456789:AAFakeTokenForTestsOnly_0123456789a";
         assert!(matches!(load_token_from(&TokenSource::DataDir(dir.join("token.dat"))), TokenLoad::Missing(_)));

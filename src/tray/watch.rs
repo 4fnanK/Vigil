@@ -563,7 +563,7 @@ mod tests {
     /// (running, stopped or not installed), sync either watches it or backs off, and pause /
     /// resume close and re-open the watch. Read-only (status queries only).
     #[test]
-    fn live_sync_cycle_on_the_predator_service() {
+    fn live_sync_cycle_on_the_vigil_service() {
         let now = Instant::now();
         let watched = sync([true, false], now).expect("not paused");
         let installed = crate::sys::scm::query(paths::SERVICE_NAME).0 != crate::sys::ServiceState::NotInstalled;

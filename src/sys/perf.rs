@@ -2,7 +2,7 @@
 //! collected ONLY on demand.
 //!
 //! * Nothing runs between calls. A call starts a short-lived child process,
-//!   `predator-service.exe perf-helper` (fixed argument, no input; hidden, kill-on-close job,
+//!   `Vigil.exe perf-helper` (fixed argument, no input; hidden, kill-on-close job,
 //!   [`HELPER_TIMEOUT`]), so the libraries it needs — gdi32/win32u for the D3DKMT GPU
 //!   statistics — are never mapped into the long-running service. The helper prints one JSON line
 //!   ([`PerfReport`]) and exits; the service only parses it.
@@ -40,7 +40,7 @@ use serde::{Deserialize, Serialize};
 
 use super::process;
 
-/// Hidden subcommand of predator-service.exe that runs [`perf_helper_main`].
+/// Hidden subcommand of Vigil.exe that runs [`perf_helper_main`].
 pub const PERF_HELPER_ARG: &str = "perf-helper";
 /// Distance between the two snapshots.
 pub const SAMPLE: Duration = Duration::from_millis(1000);
@@ -387,7 +387,7 @@ fn run_helper(exe: &Path) -> Result<PerfReport, String> {
 
 // ───────────────────────────── helper process ─────────────────────────────
 
-/// Entry point of `predator-service.exe perf-helper`: take the snapshot and print it as one JSON
+/// Entry point of `Vigil.exe perf-helper`: take the snapshot and print it as one JSON
 /// line. Always exit code 0; failures become notes. Needs no logging or data directory.
 pub fn perf_helper_main() -> i32 {
     use std::io::Write;

@@ -643,7 +643,7 @@ mod tests {
 
     #[test]
     fn ok_result() {
-        let body = br#"{"ok":true,"result":{"id":7,"is_bot":true,"first_name":"Predator","username":"PredBot"}}"#;
+        let body = br#"{"ok":true,"result":{"id":7,"is_bot":true,"first_name":"Vigil","username":"PredBot"}}"#;
         let u: User = classify_response(200, body).unwrap();
         assert_eq!(u.id, 7);
         assert_eq!(u.username.as_deref(), Some("PredBot"));
@@ -1078,7 +1078,7 @@ mod tests {
     #[test]
     #[ignore = "needs internet access to api.telegram.org"]
     fn live_invalid_token_reaches_telegram() {
-        let http = HttpClient::new("PredatorTest/1.0").expect("client");
+        let http = HttpClient::new("VigilTest/1.0").expect("client");
         println!("transport: {}", http.transport_name());
         for _ in 0..2 {
             let resp = http

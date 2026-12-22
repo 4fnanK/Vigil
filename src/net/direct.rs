@@ -1526,7 +1526,7 @@ mod tests {
     #[test]
     #[ignore = "needs internet access to api.telegram.org"]
     fn live_invalid_token_twice_on_one_connection() {
-        let c = DirectClient::new("PredatorTest/1.0");
+        let c = DirectClient::new("VigilTest/1.0");
         for round in 1..=2 {
             let t = Instant::now();
             let r = c
@@ -1544,7 +1544,7 @@ mod tests {
     #[test]
     #[ignore = "needs internet access to badssl.com"]
     fn live_bad_certificates_are_rejected() {
-        let c = DirectClient::new("PredatorTest/1.0");
+        let c = DirectClient::new("VigilTest/1.0");
         // Control: a valid certificate on the same infrastructure works (any HTTP status).
         let ok = c.post_classified("badssl.com", "/", b"{}", Duration::from_secs(20), Interruptible::Always);
         println!("badssl.com: {:?}", ok.as_ref().map(|r| r.status));
@@ -1567,7 +1567,7 @@ mod tests {
     #[ignore = "needs internet access to httpbin.org"]
     fn live_interrupt_policies_on_a_slow_response() {
         for (when, expect_ok) in [(Interruptible::Always, false), (Interruptible::UntilSent, true)] {
-            let c = Arc::new(DirectClient::new("PredatorTest/1.0"));
+            let c = Arc::new(DirectClient::new("VigilTest/1.0"));
             let c2 = c.clone();
             let h = std::thread::spawn(move || {
                 let t = Instant::now();
@@ -1593,7 +1593,7 @@ mod tests {
     #[ignore = "needs internet access to api.telegram.org"]
     fn live_tls13_is_negotiated() {
         for (name, protocols) in [("TLS 1.3 only", &[Protocol::Tls13][..]), ("TLS 1.2 only", &[Protocol::Tls12][..])] {
-            let e = Engine::new(TlsDialer::with_protocols(protocols), "PredatorTest/1.0", HTTPS_PORT);
+            let e = Engine::new(TlsDialer::with_protocols(protocols), "VigilTest/1.0", HTTPS_PORT);
             let r =
                 e.post("api.telegram.org", "/botINVALID/getMe", b"{}", Duration::from_secs(20), Interruptible::Always);
             println!("{name}: {:?}", r.as_ref().map(|r| r.status).map_err(|e| e.error.to_string()));

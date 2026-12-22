@@ -536,7 +536,7 @@ mod tests {
     /// A System-log subscription that never has anything to deliver.
     fn idle_system_subscription(signal: HANDLE, flags: u32) -> Subscription {
         let q = "<QueryList><Query Id=\"0\" Path=\"System\"><Select Path=\"System\">\
-                 *[System[Provider[@Name='Predator-No-Such-Provider'] and EventID=65001]]</Select></Query></QueryList>";
+                 *[System[Provider[@Name='Vigil-No-Such-Provider'] and EventID=65001]]</Select></Query></QueryList>";
         Subscription {
             channel: "System".into(),
             handle: subscribe(signal, q, 0, flags).unwrap(),
@@ -574,7 +574,7 @@ mod tests {
     }
 
     /// Live: after 4317 the subscription delivers again as soon as wevtapi signals a new record.
-    /// Writes one event (ID 65002, source "PredatorSpinTest") to the Application log.
+    /// Writes one event (ID 65002, source "VigilSpinTest") to the Application log.
     /// Run with `cargo test --lib monitor::eventlog::tests::live_waiting -- --ignored --nocapture`.
     #[test]
     #[ignore]
@@ -602,12 +602,12 @@ mod tests {
         signal.set();
         assert_eq!(next(&mut out), Ok(Fetch::Waiting), "setting the event ourselves does not end the wait");
         signal.reset();
-        let src = wide("PredatorSpinTest");
+        let src = wide("VigilSpinTest");
         // SAFETY: local event log, NUL-terminated strings, handle deregistered below.
         unsafe {
             let es = RegisterEventSourceW(std::ptr::null(), src.as_ptr());
             assert!(!es.is_null());
-            let body = wide("predator spin test");
+            let body = wide("vigil spin test");
             let strings = [body.as_ptr()];
             ReportEventW(
                 es,
@@ -634,7 +634,7 @@ mod tests {
 
     #[test]
     fn missing_channel_reports_15007() {
-        let e = channel_enabled("Predator-No-Such/Channel").unwrap_err();
+        let e = channel_enabled("Vigil-No-Such/Channel").unwrap_err();
         assert_eq!(e.code, ERROR_EVT_CHANNEL_NOT_FOUND);
         assert!(channel_enabled("System").unwrap());
     }
@@ -721,7 +721,7 @@ mod tests {
 
     #[test]
     fn unusable_bookmark_reports_gap_and_keeps_the_file() {
-        let dir = std::env::temp_dir().join(format!("predator-evt-gap-{}", crate::util::rand::hex(4)));
+        let dir = std::env::temp_dir().join(format!("vigil-evt-gap-{}", crate::util::rand::hex(4)));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("system.xml");
         // a position far beyond the end of the System log (as after a clear + restart)

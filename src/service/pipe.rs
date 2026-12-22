@@ -166,7 +166,7 @@ pub(crate) fn wait_for_close(h: HANDLE, ev: &OwnedEvent, timeout: Duration) {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ServerCheck {
     /// Must be the PID the SCM reports for the Vigil service.
-    PredatorService,
+    VigilService,
     /// Must be exactly this PID (a caller that just queried the SCM itself; tests). 0 never matches.
     Pid(u32),
 }
@@ -242,7 +242,7 @@ fn verify_server(pipe: &OwnedHandle, check: ServerCheck) -> Result<(), String> {
     }
     let expected = match check {
         ServerCheck::Pid(p) => p,
-        ServerCheck::PredatorService => {
+        ServerCheck::VigilService => {
             std::panic::catch_unwind(|| crate::sys::scm::query(crate::paths::SERVICE_NAME).1).unwrap_or(0)
         }
     };
@@ -267,7 +267,7 @@ mod tests {
     #[test]
     fn missing_pipe_is_reported() {
         let r = client_request(
-            r"\\.\pipe\PredatorRemoteController-test-missing-0d1f",
+            r"\\.\pipe\Vigil-test-missing-0d1f",
             &IpcRequest::Status,
             Duration::from_millis(300),
             ServerCheck::Pid(1),

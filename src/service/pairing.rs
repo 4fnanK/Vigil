@@ -48,15 +48,15 @@ const WARN_AFTER_FAILURES: u32 = 3;
 /// `token.dat` holds a user-scope blob written for LocalSystem by an older version.
 const TOKEN_FOR_SERVICE_ONLY: &str = "The stored bot token is protected for the service account only, so it cannot \
                                       be read from this prompt. Enter it again with \
-                                      'predator-service set-token' (the token from @BotFather), then pair again — \
-                                      or set the account directly with 'predator-service set-owner --telegram-id ID'.";
+                                      'Vigil.exe set-token' (the token from @BotFather), then pair again — \
+                                      or set the account directly with 'Vigil.exe set-owner --telegram-id ID'.";
 
 const SERVICE_STARTING: &str = "The Vigil service is starting. Wait a few seconds until it runs, then try again.";
 const SERVICE_STOPPING: &str =
     "The Vigil service is stopping. Wait until it has stopped (or start it again), then try again.";
 const SERVICE_STATE_UNCLEAR: &str = "The state of the Vigil service is unclear (paused, or the Service Control \
-                                     Manager could not be asked). Start it ('predator-service start') or stop it \
-                                     ('predator-service stop'), then try again.";
+                                     Manager could not be asked). Start it ('Vigil.exe start') or stop it \
+                                     ('Vigil.exe stop'), then try again.";
 const SERVICE_STARTED_MEANWHILE: &str = "The Vigil service was started meanwhile and now receives the bot's \
                                          messages. Start the pairing again: it then goes through the service.";
 
@@ -199,7 +199,7 @@ pub(crate) fn ended_message(o: &PairingProgress) -> &'static str {
 pub(crate) fn format_users(users: &[UserInfo], source: &str, date: &dyn Fn(i64) -> String) -> String {
     if users.is_empty() {
         return format!(
-            "No Telegram account is paired yet ({source}). Pair one with 'predator-service pair' (the first \
+            "No Telegram account is paired yet ({source}). Pair one with 'Vigil.exe pair' (the first \
              account becomes an Admin)."
         );
     }
@@ -343,7 +343,7 @@ fn pair_via_service(admin: bool, ttl_secs: u64) -> Result<(), String> {
         let telegram = st.telegram.trim().to_ascii_lowercase();
         if telegram == "not configured" || telegram == "invalid token" {
             return Err(format!(
-                "The service cannot reach the bot ({}). Store a valid bot token first: predator-service set-token",
+                "The service cannot reach the bot ({}). Store a valid bot token first: Vigil.exe set-token",
                 st.telegram.trim()
             ));
         }
@@ -429,7 +429,7 @@ fn pair_direct(data: &DataCtx, admin: bool, ttl_secs: u64) -> Result<(), String>
     data.ensure()?;
     let token = match load_token_from(&TokenSource::DataDir(data.paths.token())) {
         TokenLoad::Loaded(t) => t,
-        TokenLoad::Missing(_) => return Err("No bot token stored yet. Run 'predator-service set-token' first.".into()),
+        TokenLoad::Missing(_) => return Err("No bot token stored yet. Run 'Vigil.exe set-token' first.".into()),
         TokenLoad::Invalid(e) => {
             if matches!(crate::secrets::stored_scope(&data.paths.token()), Ok(Some(crate::secrets::Scope::CurrentUser)))
             {
@@ -488,13 +488,13 @@ fn pair_direct(data: &DataCtx, admin: bool, ttl_secs: u64) -> Result<(), String>
             ("Role".to_string(), user.role.label().to_string()),
             ("Computer".to_string(), computer_name()),
         ];
-        queue_offline_notice(data, "👤", "NEW TELEGRAM USER PAIRED", &lines, &[user.id]);
+        queue_offline_notice(data, "", "New Telegram User Paired", &lines, &[user.id]);
     }
     if running {
         // The service was started meanwhile: it must re-read settings.json (new account).
         tell_service_settings_changed(data);
     } else if data.is_default && service_up() != ServiceState::NotInstalled {
-        println!("Start the service with: predator-service start");
+        println!("Start the service with: Vigil.exe start");
     }
     Ok(())
 }
@@ -744,7 +744,7 @@ pub(crate) fn users_remove(data: &DataCtx, id: i64) -> Result<(), String> {
             Err(e) => {
                 return Err(format!(
                     "The running service did not answer ({e}), so the account was NOT removed. Restart the \
-                     service ('predator-service stop', then 'start') and try again, or stop it first to edit \
+                     service ('Vigil.exe stop', then 'start') and try again, or stop it first to edit \
                      the settings directly."
                 ));
             }
@@ -763,7 +763,7 @@ pub(crate) fn users_remove(data: &DataCtx, id: i64) -> Result<(), String> {
             ("Role".to_string(), removed.role.label().to_string()),
             ("Removed by".to_string(), "an administrator on this PC (command line)".to_string()),
         ];
-        queue_offline_notice(data, "🗑", "TELEGRAM USER REMOVED", &lines, &[]);
+        queue_offline_notice(data, "", "Telegram User Removed", &lines, &[]);
     }
     Ok(())
 }
@@ -1126,7 +1126,7 @@ mod tests {
 
     #[test]
     fn direct_pairing_needs_a_token() {
-        let dir = std::env::temp_dir().join(format!("predator-pair-{}", crate::util::rand::hex(4)));
+        let dir = std::env::temp_dir().join(format!("vigil-pair-{}", crate::util::rand::hex(4)));
         let data = DataCtx::new(Some(&dir));
         let e = pair_interactive(&data, false, 30).unwrap_err();
         assert!(e.contains("set-token"), "{e}");
@@ -1137,7 +1137,7 @@ mod tests {
 
     #[test]
     fn users_in_a_custom_data_dir() {
-        let dir = std::env::temp_dir().join(format!("predator-users-{}", crate::util::rand::hex(4)));
+        let dir = std::env::temp_dir().join(format!("vigil-users-{}", crate::util::rand::hex(4)));
         let data = DataCtx::new(Some(&dir));
         users_list(&data).unwrap(); // empty list, nothing created
         data.ensure().unwrap();
@@ -1156,22 +1156,22 @@ mod tests {
         // the service is not running: the remaining account is told when it starts
         let q = crate::notify::queue::NotificationQueue::open(&data.paths.queue()).unwrap();
         let n = q.front().expect("removal notice queued");
-        assert!(n.html.contains("TELEGRAM USER REMOVED") && n.html.contains("bob"), "{}", n.html);
+        assert!(n.html.contains("Telegram User Removed") && n.html.contains("bob"), "{}", n.html);
         assert!(n.delivered_to.is_empty());
         std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
     fn offline_notices_are_queued_for_the_service() {
-        let dir = std::env::temp_dir().join(format!("predator-notice-{}", crate::util::rand::hex(4)));
+        let dir = std::env::temp_dir().join(format!("vigil-notice-{}", crate::util::rand::hex(4)));
         let data = DataCtx::new(Some(&dir));
         data.ensure().unwrap();
         let lines = vec![("Name".to_string(), "@alice".to_string())];
-        queue_offline_notice(&data, "👤", "NEW TELEGRAM USER PAIRED", &lines, &[ALICE]);
+        queue_offline_notice(&data, "", "New Telegram User Paired", &lines, &[ALICE]);
         let q = crate::notify::queue::NotificationQueue::open(&data.paths.queue()).unwrap();
         let n = q.front().expect("queued");
         assert_eq!(n.kind, NotificationKind::Security);
-        assert!(n.html.contains("NEW TELEGRAM USER PAIRED"));
+        assert!(n.html.contains("New Telegram User Paired"));
         assert_eq!(n.delivered_to, vec![ALICE], "not sent to the new account itself");
         std::fs::remove_dir_all(&dir).ok();
     }

@@ -5,6 +5,79 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.0] - 2026-12-22
+
+### Added
+
+- **Uninstall like any other program.** Vigil is listed in **Settings → Apps → Installed apps**
+  (`HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Vigil`) and can be uninstalled there,
+  from the tray icon menu (**Uninstall Vigil…**) or from the management menu. All three run the
+  new command `Vigil.exe uninstall-app [--yes]`, which asks for administrator rights and a
+  confirmation, then removes the service, the tray icons, the program folder, the Installed apps
+  entry and anything an earlier version left behind, and puts back the audit policy. The data
+  folder is deleted too unless you answer No (the question now defaults to Yes). When the
+  uninstall runs from the program folder, the folder is deleted right after the window closes.
+- **Automatic upgrade from 1.x.** Version 1 used different internal names (service
+  `PredatorRemoteController`, folders `C:\Program Files\Predator` and `%ProgramData%\Predator`,
+  tray startup entry `PredatorTray`). The setup finds such an installation, stops and removes its
+  service and tray icons, deletes its startup entry and program folder, and moves its data folder
+  to `%ProgramData%\Vigil`. The bot token (still readable), Telegram users, settings and history
+  are kept, so nobody has to pair again.
+- **Tailscale step in the setup.** Step 1 shows whether Tailscale is installed, its version, the
+  connection state, the signed-in account and the IP. If it is missing or signed out, the setup
+  can open the download page or the sign-in, check again, or continue without Tailscale.
+- **Verified lock.** `/lock` and the Lock button wait up to 5 seconds until Windows reports the
+  PC locked and reply **PC Locked** (*State: Locked (verified)*) or **Lock Not Confirmed**.
+- **Lock state and battery.** The main menu and `/status` show whether the PC is locked
+  (*Locked*, *Unlocked* or *No user signed in*); `/status` also shows the battery.
+- `Vigil.exe tray` shows the tray icon.
+- **New icon:** a blue shield with an amber, watchful eye. While the service is not running, the
+  tray shows a grey shield with a closed eye.
+
+### Changed
+
+- **One program file.** The release download is `Vigil_<version>.exe` (for example
+  `Vigil_2.0.0.exe`). It is installed as `C:\Program Files\Vigil\Vigil.exe`, which is the service,
+  the setup and management menu, the command-line tool, the tray icon (`Vigil.exe tray`) and the
+  lock helper in one.
+- **New internal names.** Service `Vigil`, data folder `%ProgramData%\Vigil`, log
+  `logs\vigil.log`, pipe `\\.\pipe\Vigil`, event-log source `Vigil`, environment variable
+  `VIGIL_HTTP_TRANSPORT`.
+- **The service starts the tray icon** in the owner's session when it starts and whenever the
+  owner signs in. There is no startup entry in the registry anymore.
+- **Setup.** A new console look: a framed header, numbered steps, coloured status dots and `[n]`
+  choices. Five steps: Tailscale, bot token, Telegram account, install, start. The window of the
+  double-clicked file is hidden while the UAC prompt is open and closes once the administrator
+  window is up; it only comes back if the prompt is declined. The bot token is pasted visibly
+  (also in `set-token`).
+- **Management menu.** The options are numbered without gaps: 1 Status, 2 Pair a Telegram
+  account, 3 Telegram users, 4 Change the bot token, 5 Open the bot, 6 Update (only when
+  available), then Uninstall Vigil and 0 Exit. The status screen shows the service, version,
+  running time, Telegram and bot, sign-in alerts, users, tray icon, Tailscale and the folders.
+- **Telegram look.** Title Case headings, plain-text buttons and emoji only where they carry
+  meaning. The command list no longer says "(immediate)" or "(asks for confirmation)". Alerts and
+  notices use Title Case titles, for example **Windows Sign-in**, **Failed SSH Login**,
+  **Vigil Online**, and plain `Label: value` lines.
+- **`/status`** shows the computer, lock state, battery, uptime, Windows version, the Vigil version
+  and running time, the sessions and then the performance block. The service memory, CPU time,
+  monitor, audit policy and queue lines and the "Measured over…" footnotes are gone.
+- The service also delay-loads `user32.dll` and `imm32.dll`, so it does not load the window
+  libraries that only the tray icon needs.
+
+### Fixed
+
+- **One alert per sign-in after an automatic restart sign-on.** When Windows signs the account in
+  by itself after an update or restart and locks it right away, only the unlock is reported, not
+  a second sign-in. A new sign-in at the PC is held back for up to 20 seconds for this.
+- The one-step hash check in the README looked for the wrong file name in `SHA256SUMS.txt`.
+
+### Removed
+
+- The separate tray program file and the build feature that embedded it, and the
+  `extract-tray` command.
+- The tray startup value in `HKLM\…\Run` (removed during the upgrade) and the matching
+  "Tray autostart" check of `selftest`.
+
 ## [1.1.0] - 2026-12-13
 
 ### Added
@@ -92,6 +165,7 @@ First public release (as Predator Remote Controller).
 - **Build and release tooling.** `scripts/build.ps1`, `scripts/test.ps1` and `scripts/measure.ps1`,
   CI on GitHub Actions, and tag-triggered releases with SHA-256 checksums.
 
+[2.0.0]: https://github.com/4fnanK/Vigil/releases/tag/v2.0.0
 [1.1.0]: https://github.com/4fnanK/Vigil/releases/tag/v1.1.0
 [1.0.2]: https://github.com/4fnanK/Vigil/releases/tag/v1.0.2
 [1.0.1]: https://github.com/4fnanK/Vigil/releases/tag/v1.0.1

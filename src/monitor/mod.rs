@@ -104,7 +104,7 @@ const SPURIOUS_WAIT_LIMIT: u32 = 3;
 const MAX_TIMEOUTS_PER_DRAIN: usize = 3;
 
 const AUDIT_OFF: &str = "Logon auditing is turned off in the Windows audit policy, so logins are not recorded — \
-                         run 'predator-service audit enable' as administrator";
+                         run 'Vigil.exe audit enable' as administrator";
 const QUEUE_STALLED: &str = "notifications cannot be saved to the queue (disk full or access denied?); retrying";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -893,7 +893,7 @@ impl Engine {
             ssh: Channel::new()?,
             ssh_admin: Channel::new()?,
             sup: Supervisor::new(),
-            logon: logon::LogonTracker::new(&computer),
+            logon: logon::LogonTracker::new(&computer).hold_sign_ins(logon::AUTO_SIGN_IN_HOLD_SECS),
             ssh_tracker: ssh::SshTracker::new(&computer),
             eventlog_pid: None,
             last_watchdog: now,
@@ -1253,7 +1253,7 @@ impl Engine {
                 .to_string(),
         ));
         let key = gap.last_record_id.map(|r| format!("gap:{}:{r}", which.key()));
-        match self.ctx.emit_system("⚠️", "LOGIN MONITOR GAP", &lines, crate::util::time::now_unix(), key) {
+        match self.ctx.emit_system("⚠️", "Login Monitor Gap", &lines, crate::util::time::now_unix(), key) {
             Ok(_) => true,
             Err(e) => {
                 crate::log_error!("{}: cannot queue the gap notice: {e}; will retry", which.label());
@@ -1458,8 +1458,8 @@ impl Engine {
         self.deferred_retry_at = (!ok).then(|| now + STALL_RETRY);
     }
 
-    /// Report held console disconnects whose correlation window has passed (`force`: all of
-    /// them). The window is judged by event time; wall-clock time counts only once the
+    /// Report held alerts (console disconnects, fresh sign-ins) whose correlation window has
+    /// passed (`force`: all of them). The window is judged by event time; wall-clock time counts only once the
     /// Security log was read to the end (so a backlog cannot release them too early).
     /// Returns false when a report could not be queued (they stay held).
     fn release_held(&mut self, force: bool) -> bool {
@@ -1475,7 +1475,7 @@ impl Engine {
                 time_filetime: h.time_filetime,
             };
             if let Err(e) = deliver_outcome(&self.ctx, Which::Security, &c) {
-                crate::log_error!("Security log: cannot queue a console-disconnect alert ({e}); will retry");
+                crate::log_error!("Security log: cannot queue a held alert ({e}); will retry");
                 due.push_front(h);
                 self.logon.requeue(due.into());
                 return false;
@@ -1579,10 +1579,10 @@ impl Engine {
                             "Windows does not record some logon/logoff events, so no alert can be sent for them."
                                 .to_string(),
                         ),
-                        ("Fix".to_string(), "Run 'predator-service audit enable' as administrator.".to_string()),
+                        ("Fix".to_string(), "Run 'Vigil.exe audit enable' as administrator.".to_string()),
                     ];
                     let now = crate::util::time::now_unix();
-                    if let Err(e) = self.ctx.emit_system("⚠️", "AUDIT POLICY INSUFFICIENT", &lines, now, None) {
+                    if let Err(e) = self.ctx.emit_system("⚠️", "Audit Policy Insufficient", &lines, now, None) {
                         crate::log_error!("cannot queue the audit-policy notice: {e}");
                     }
                 } else if sufficient && self.audit_sufficient == Some(false) {
@@ -2546,7 +2546,7 @@ mod tests {
 
     /// A System-log query that never matches anything (a subscription that always is "idle").
     const IDLE_SYSTEM_QUERY: &str = "<QueryList><Query Id=\"0\" Path=\"System\"><Select Path=\"System\">\
-         *[System[Provider[@Name='Predator-No-Such-Provider'] and EventID=65001]]</Select></Query></QueryList>";
+         *[System[Provider[@Name='Vigil-No-Such-Provider'] and EventID=65001]]</Select></Query></QueryList>";
 
     #[test]
     fn engine_ends_an_incident_only_after_five_healthy_minutes() {
@@ -2662,7 +2662,7 @@ mod tests {
     }
 
     fn temp_dir(tag: &str) -> std::path::PathBuf {
-        let d = std::env::temp_dir().join(format!("predator-mon-{tag}-{}", crate::util::rand::hex(4)));
+        let d = std::env::temp_dir().join(format!("vigil-mon-{tag}-{}", crate::util::rand::hex(4)));
         std::fs::create_dir_all(&d).unwrap();
         d
     }
@@ -2780,8 +2780,8 @@ mod tests {
             }
         }
         // a missing channel in a structured query
-        let q = ssh::OPENSSH_QUERY.replace("OpenSSH/Operational", "Predator-No-Such/Operational");
-        match Subscription::open("Predator-No-Such/Operational", &q, signal.raw(), &dir.join("x.xml")) {
+        let q = ssh::OPENSSH_QUERY.replace("OpenSSH/Operational", "Vigil-No-Such/Operational");
+        match Subscription::open("Vigil-No-Such/Operational", &q, signal.raw(), &dir.join("x.xml")) {
             Ok(_) => panic!("missing channel accepted"),
             Err(e) => println!("missing channel: {e} → {}", open_error_text(Which::Ssh, &e)),
         }
@@ -2803,7 +2803,7 @@ mod tests {
     /// Live, end to end: the real engine loop with both OpenSSH channels while failed SSH logins
     /// arrive on ONE of them (the trigger of the production spin: a signal on one channel used to
     /// read the others too, and their 4317 was taken for a failure). Generates harmless failed
-    /// logins for the fake user `predator-spin-test` against the local sshd.
+    /// logins for the fake user `vigil-spin-test` against the local sshd.
     /// Run with `cargo test --lib monitor::tests::live_engine_no_spin -- --ignored --nocapture`.
     #[test]
     #[ignore]
@@ -2828,7 +2828,7 @@ mod tests {
         for _ in 0..4 {
             let _ = std::process::Command::new(r"C:\Windows\System32\OpenSSH\ssh.exe")
                 .args(["-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=NUL"])
-                .arg("predator-spin-test@127.0.0.1")
+                .arg("vigil-spin-test@127.0.0.1")
                 .arg("exit")
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())

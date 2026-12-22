@@ -249,7 +249,7 @@ pub(crate) fn run(sh: &Arc<Shared>) {
             if !logged_invalid {
                 log_error!(
                     "Telegram rejected the bot token (401 Unauthorized). Store a new one with \
-                     'predator-service set-token'; re-checking every 30 minutes."
+                     'Vigil.exe set-token'; re-checking every 30 minutes."
                 );
                 ctx.status.set_last_error("Telegram bot token rejected (401)");
                 logged_invalid = true;
@@ -599,7 +599,7 @@ mod tests {
     }
 
     fn temp_state(tag: &str) -> (std::path::PathBuf, std::path::PathBuf) {
-        let dir = std::env::temp_dir().join(format!("predator-poll-{tag}-{}", crate::util::rand::hex(4)));
+        let dir = std::env::temp_dir().join(format!("vigil-poll-{tag}-{}", crate::util::rand::hex(4)));
         let p = dir.join("telegram-state.json");
         (dir, p)
     }

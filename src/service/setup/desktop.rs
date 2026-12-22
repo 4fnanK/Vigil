@@ -1,11 +1,11 @@
-//! What the elevated setup does on the signed-in user's desktop WITHOUT elevation: start the tray
-//! app and open the bot link. Both are handed to `explorer.exe`, which passes them to the shell
-//! that is already running in this session, so they start as the signed-in user at normal
-//! integrity (the "explorer.exe trick"). That only works when the shell belongs to the same
-//! account as this process; otherwise nothing is started (the tray then starts at the next
-//! sign-in through its Run value).
+//! What the elevated setup does on the signed-in user's desktop WITHOUT elevation: open a link
+//! (the bot chat, the Tailscale download page) in the user's browser. It is handed to
+//! `explorer.exe`, which passes it to the shell that is already running in this session, so it
+//! opens as the signed-in user at normal integrity (the "explorer.exe trick"). That only works
+//! when the shell belongs to the same account as this process.
 //!
-//! Also: small process queries (image path, session, owner) used to find the installed tray.
+//! The tray icon is started by the service itself (in the owner's session, as that user); setup
+//! only waits for it to appear. Also: small process queries (image path, session, owner).
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -21,6 +21,9 @@ use windows_sys::Win32::System::Threading::{
 
 use crate::paths::TRAY_EXE;
 use crate::util::win::{OwnedHandle, WinError, from_wide};
+
+/// How long setup waits for the tray icon that the service starts.
+const TRAY_WAIT: Duration = Duration::from_secs(8);
 
 /// Full image path of the process behind `h` (opened with at least
 /// PROCESS_QUERY_LIMITED_INFORMATION).
@@ -119,11 +122,13 @@ pub(crate) fn same_path(a: &Path, b: &Path) -> bool {
     norm(a) == norm(b)
 }
 
-/// PIDs of `predator-tray.exe` processes started from exactly `tray` (any session).
-pub(crate) fn tray_processes(tray: &Path) -> Vec<u32> {
+/// PIDs of processes started from exactly `exe` (any session), except this process and the
+/// processes that started it (the tray icon is the same program file as setup).
+pub(crate) fn tray_processes(exe: &Path) -> Vec<u32> {
+    let spared = crate::sys::process::self_and_ancestors();
     crate::sys::process::find_processes(TRAY_EXE)
         .into_iter()
-        .filter(|pid| process_image(*pid).is_some_and(|img| same_path(&img, tray)))
+        .filter(|pid| !spared.contains(pid) && process_image(*pid).is_some_and(|img| same_path(&img, exe)))
         .collect()
 }
 
@@ -171,56 +176,38 @@ fn run_via_shell(target: &str) -> Result<(), String> {
         .map_err(|e| format!("cannot start {}: {e}", explorer.display()))
 }
 
-/// Result of [`start_tray`].
+/// Result of [`wait_for_tray`].
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum TrayStart {
-    Started,
-    AlreadyRunning,
-    /// Started through the shell, but no process showed up within a few seconds.
+    Running,
+    /// No tray icon showed up in this session within a few seconds.
     NotConfirmed,
-    /// Not started; the text says why.
-    Skipped(String),
 }
 
 impl TrayStart {
     pub(crate) fn describe(&self) -> String {
         match self {
-            TrayStart::Started => "started (not elevated)".into(),
-            TrayStart::AlreadyRunning => "already running".into(),
-            TrayStart::NotConfirmed => {
-                "start requested; it may take a moment to appear (it also starts at every sign-in)".into()
-            }
-            TrayStart::Skipped(why) => format!("starts at the next sign-in ({why})"),
+            TrayStart::Running => "running".into(),
+            TrayStart::NotConfirmed => "starts with your next sign-in".into(),
         }
     }
 }
 
-/// Start the installed tray app in this session as the signed-in (non-elevated) user.
-pub(crate) fn start_tray(tray: &Path, my_sid: Option<&str>) -> TrayStart {
-    let Some(my_sid) = my_sid else { return TrayStart::Skipped("the account of this window is unknown".into()) };
-    if !tray.is_file() {
-        return TrayStart::Skipped(format!("{} is missing", tray.display()));
-    }
-    if let Err(why) = check_shell(my_sid) {
-        return TrayStart::Skipped(why);
-    }
+/// Wait until the tray icon that the service starts (`<exe> tray`) runs in this session.
+pub(crate) fn wait_for_tray(exe: &Path) -> TrayStart {
     // SAFETY: trivial query of the current process id.
     let session = process_session(unsafe { GetCurrentProcessId() });
-    let running_here = || tray_processes(tray).into_iter().any(|pid| process_session(pid) == session);
-    if running_here() {
-        return TrayStart::AlreadyRunning;
-    }
-    if let Err(e) = run_via_shell(&tray.display().to_string()) {
-        return TrayStart::Skipped(e);
-    }
-    let deadline = Instant::now() + Duration::from_secs(6);
-    while Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(500));
+    let running_here = || tray_processes(exe).into_iter().any(|pid| process_session(pid) == session);
+    let deadline = Instant::now() + TRAY_WAIT;
+    loop {
         if running_here() {
-            return TrayStart::Started;
+            return TrayStart::Running;
         }
+        if Instant::now() >= deadline {
+            return TrayStart::NotConfirmed;
+        }
+        std::thread::sleep(Duration::from_millis(400));
     }
-    TrayStart::NotConfirmed
 }
 
 /// `https://t.me/<username>` when the username has Telegram's form (5–32 of `[A-Za-z0-9_]`).
@@ -240,6 +227,18 @@ pub(crate) fn open_link(url: &str, my_sid: Option<&str>) -> Result<(), String> {
     run_via_shell(url)
 }
 
+/// Start an installed program (an existing `.exe`, full path) as the signed-in user.
+pub(crate) fn open_program(exe: &Path, my_sid: Option<&str>) -> Result<(), String> {
+    let path = exe.display().to_string();
+    let is_exe = exe.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe"));
+    if !exe.is_absolute() || !is_exe || !exe.is_file() || path.contains('"') {
+        return Err(format!("{path} is not an installed program"));
+    }
+    let my_sid = my_sid.ok_or("the account of this window is unknown")?;
+    check_shell(my_sid)?;
+    run_via_shell(&path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -247,8 +246,8 @@ mod tests {
     #[test]
     fn path_comparison() {
         assert!(same_path(
-            Path::new(r"C:\Program Files\Predator\predator-tray.exe"),
-            Path::new(r"c:\program files\predator\PREDATOR-TRAY.EXE")
+            Path::new(r"C:\Program Files\Vigil\Vigil.exe"),
+            Path::new(r"c:\program files\vigil\VIGIL.EXE")
         ));
         assert!(same_path(Path::new(r"\\?\C:\X\a.exe"), Path::new(r"C:\X\a.exe")));
         assert!(same_path(Path::new("C:/X/a.exe"), Path::new(r"C:\X\a.exe")));
@@ -273,7 +272,7 @@ mod tests {
         };
         let pid = child.id();
         // Another image path: untouched.
-        assert_eq!(stop_if_image(pid, Path::new(r"C:\nonexistent\predator-tray.exe")), Ok(false));
+        assert_eq!(stop_if_image(pid, Path::new(r"C:\nonexistent\Vigil.exe")), Ok(false));
         assert!(child.try_wait().unwrap().is_none(), "the other program still runs");
         // This process is never stopped.
         // SAFETY: trivial query.
@@ -308,10 +307,8 @@ mod tests {
         assert!(sid.starts_with("S-1-"), "{sid}");
         assert!(windows_dir().join("explorer.exe").is_file());
         assert!(open_link("http://example.com", Some(&sid)).unwrap_err().contains("https"));
-        assert!(tray_processes(Path::new(r"C:\nonexistent\predator-tray.exe")).is_empty());
-        assert!(matches!(
-            start_tray(Path::new(r"C:\nonexistent\predator-tray.exe"), Some(&sid)),
-            TrayStart::Skipped(_)
-        ));
+        assert!(tray_processes(Path::new(r"C:\nonexistent\Vigil.exe")).is_empty());
+        // This process (and the runner that started it) never count as a tray icon.
+        assert!(tray_processes(&std::env::current_exe().unwrap()).is_empty());
     }
 }

@@ -198,6 +198,46 @@ pub fn find_processes(name: &str) -> Vec<u32> {
     pids
 }
 
+/// `(pid, parent pid)` of every running process.
+fn process_parents() -> Vec<(u32, u32)> {
+    // SAFETY: plain snapshot call; the handle is owned below.
+    let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snap.is_null() || snap == INVALID_HANDLE_VALUE {
+        return Vec::new();
+    }
+    let snap = OwnedHandle(snap);
+    let mut entry = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+    let mut out = Vec::new();
+    // SAFETY: valid snapshot handle; `entry.dwSize` is initialised as required.
+    let mut ok = unsafe { Process32FirstW(snap.raw(), &mut entry) } != 0;
+    while ok {
+        out.push((entry.th32ProcessID, entry.th32ParentProcessID));
+        // SAFETY: as above.
+        ok = unsafe { Process32NextW(snap.raw(), &mut entry) } != 0;
+    }
+    out
+}
+
+/// The chain `pid`, its parent, the parent's parent, ... from a `(pid, parent)` table (stops at
+/// a missing parent or a cycle created by PID reuse).
+fn ancestry(pid: u32, table: &[(u32, u32)]) -> Vec<u32> {
+    let mut chain = vec![pid];
+    let mut cur = pid;
+    while let Some(&(_, parent)) = table.iter().find(|(p, _)| *p == cur) {
+        if parent == 0 || chain.contains(&parent) || !table.iter().any(|(p, _)| *p == parent) {
+            break;
+        }
+        chain.push(parent);
+        cur = parent;
+    }
+    chain
+}
+
+/// This process and the processes that started it (parent, grandparent, ...).
+pub fn self_and_ancestors() -> Vec<u32> {
+    ancestry(current_pid(), &process_parents())
+}
+
 /// Terminate a process by PID.
 pub fn terminate_process(pid: u32) -> Result<(), String> {
     if let Some(reason) = refuse_to_terminate(pid, current_pid()) {
@@ -513,6 +553,18 @@ mod tests {
     use super::*;
     use std::io::Cursor;
     use std::path::PathBuf;
+
+    #[test]
+    fn ancestry_chain() {
+        let table = [(10, 4), (20, 10), (30, 20), (40, 99), (50, 50)];
+        assert_eq!(ancestry(30, &table), vec![30, 20, 10]);
+        assert_eq!(ancestry(40, &table), vec![40], "parent already gone");
+        assert_eq!(ancestry(50, &table), vec![50], "cycle");
+        assert_eq!(ancestry(7, &table), vec![7]);
+        let me = self_and_ancestors();
+        assert_eq!(me[0], std::process::id());
+        assert!(me.len() >= 2, "the test runner has a parent: {me:?}");
+    }
 
     fn system32(exe: &str) -> PathBuf {
         let root = std::env::var_os("SystemRoot").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Windows"));

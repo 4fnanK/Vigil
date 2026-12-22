@@ -1,6 +1,6 @@
 # Vigil — Architecture
 
-This document describes how Vigil 1.0.0 is built: processes and threads,
+This document describes how Vigil 2.0.0 is built: processes and threads,
 data files, multi-user authorization and pairing, the Telegram protocol, the single-file setup,
 the event-log monitor, the HTTPS transport, the security model and the techniques that keep the
 idle footprint small. User-facing instructions are in the [README](../README.md),
@@ -32,9 +32,8 @@ sections of this document.
 
 ## 1. Product summary
 
-A Windows 10/11 x64 background service (`predator-service.exe`, service name
-`PredatorRemoteController`, runs as **LocalSystem**, automatic start at boot, before any user
-signs in) that:
+A Windows 10/11 x64 background service (`Vigil.exe`, service name `Vigil`, runs as
+**LocalSystem**, automatic start at boot, before any user signs in) that:
 
 * monitors Windows logons (Security log 4624/4625/4634/4647/4778/4779, plus 4719 audit-policy
   changes and 1102 log cleared) and OpenSSH logons (`OpenSSH/Operational`, plus `OpenSSH/Admin`
@@ -52,10 +51,13 @@ signs in) that:
   `/clear` (§12);
 * queues notifications on disk while offline and delivers them (with original timestamps) when
   the internet returns, to every user who does not have them yet;
-* has a separate per-user tray app (`predator-tray.exe`) that talks to the service over a secured
-  named pipe and never duplicates monitoring or Telegram;
-* is released as one file, `Vigil.exe` (the service executable with the tray
-  embedded), which installs, updates and uninstalls itself (§9).
+* has a per-user tray icon (`Vigil.exe tray`, the same program file, started by the service in the
+  owner's session, §10) that talks to the service over a secured named pipe and never duplicates
+  monitoring or Telegram;
+* is one program file: released as `Vigil_<version>.exe`, installed as
+  `C:\Program Files\Vigil\Vigil.exe`. The same file is the service, the setup and management
+  console, the command-line tool, the tray icon and the lock helper; it installs, updates and
+  uninstalls itself and lists itself in *Installed apps* (§9).
 
 **Top priorities: extremely low RAM, ~zero idle CPU, reliability, security.**
 No async runtime (no tokio). Native Win32 via `windows-sys` 0.61 (+ `windows` 0.62 *only* for the
@@ -63,12 +65,14 @@ WinRT/NLM Wi-Fi SSID lookup, which runs in the `ssid-helper` child process, neve
 `schannel` 0.1.30 (thin SChannel bindings on the same `windows-sys` 0.61) for the direct HTTPS
 transport (§16). `serde`/`serde_json` for JSON. Nothing else at runtime.
 
-`build.rs` delay-loads, for `predator-service` only, the DLLs that are needed on demand:
+`build.rs` delay-loads the DLLs that the service needs only on demand (or never):
 `winhttp` (HTTPS proxy fallback only, §16), `ole32`, `oleaut32`, `combase`,
 `api-ms-win-core-winrt-l1-1-0`, `wlanapi` (SSID helper only), `powrprof` (power), `version`
 (Tailscale CLI version), `userenv` (processes in a user session), `wtsapi32` (session queries),
-`shell32` (only the interactive setup's elevation prompt) and `gdi32` (D3DKMT GPU statistics, only
-in the `perf-helper` child of `/performance`). DLLs on the idle path
+`shell32` (only the interactive setup's elevation prompt), `gdi32` (D3DKMT GPU statistics, only
+in the `perf-helper` child of `/performance`), and `user32` and `imm32` (only the tray icon, the
+`--lock` helper and the setup console of the same file use them, so the service never connects
+to the window manager). DLLs on the idle path
 (`kernel32`, `advapi32`, `wevtapi`, `iphlpapi`, `ntdll`, and for the direct HTTPS transport
 `ws2_32`, `secur32` and `crypt32`) stay static imports; a unit test in `build.rs` pins both
 lists (§18).
@@ -114,13 +118,14 @@ usable token, for which the poller's idle wait ends once at the trim's due time.
 
 Child processes of the service (all created under `sys::process::SPAWN_LOCK`, never through a
 shell, fixed arguments): `tailscale.exe status --json --peers=false | up | down` (plain
-`status --json` only for a CLI without `--peers`), `predator-tray.exe --lock` in a user session,
-`predator-service.exe ssid-helper` (8 s timeout), `predator-service.exe perf-helper` (12 s
-timeout, 64 KB output cap; `/performance` and `/status`), the detached `predator-service.exe
-restart-helper --data-dir <root>`, and the Tailscale app `tailscale-ipn.exe` (no arguments),
-started by `/tailscale up` in the active user's session with `session::launch_in_session` (no job,
-no wait, user environment; it keeps running on its own, §13). The interactive setup is a separate
-elevated console process, not the service; what it starts is listed in §9.
+`status --json` only for a CLI without `--peers`), `Vigil.exe --lock` in a user session,
+`Vigil.exe ssid-helper` (8 s timeout), `Vigil.exe perf-helper` (12 s timeout, 64 KB output cap;
+`/performance` and `/status`), the detached `Vigil.exe restart-helper --data-dir <root>`, the tray
+icon `Vigil.exe tray` in the owner's sessions (`service::tray_start`, §10; no wait), and the
+Tailscale app `tailscale-ipn.exe` (no arguments), started by `/tailscale up` in the active user's
+session with `session::launch_in_session` (no job, no wait, user environment; it keeps running on
+its own, §13). The interactive setup is a separate elevated console process, not the service;
+what it starts is listed in §9.
 
 Stopping: the orchestrator switches EcoQoS off (the stop has a hard time budget), sets
 `ctx.stop`, queues the "going offline" message durably and delivers it to every paired user on an
@@ -141,7 +146,7 @@ executed twice after a restart.
 
 ## 3. Data and files
 
-Data directory `%ProgramData%\Predator`. ACL: owner Administrators, protected DACL
+Data directory `%ProgramData%\Vigil`. ACL: owner Administrators, protected DACL
 `O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)` (`paths::DATA_DIR_SDDL`) — SYSTEM + Administrators
 only, inherited by everything inside. See §19 for when an existing folder is trusted.
 
@@ -155,7 +160,7 @@ only, inherited by everything inside. See §19 for when an existing folder is tr
 | chat-cleanup.json | telegram/janitor.rs | chat auto-clean list `{version, bot_id, entries:[{chat_id, message_id, sent_unix, active_unix}]}`, ≤ 500 entries, no message text (§12) |
 | bookmarks/security.xml, bookmarks/openssh.xml, bookmarks/openssh-admin.xml | monitor | event-log bookmarks (one subscription per channel) |
 | audit-backup.json | monitor/audit.rs | original audit policy (restored on uninstall; deleted only after a verified restore) |
-| logs/predator.log | logging.rs | rotated at 1 MiB, 1 backup, tokens redacted, flood guard (§14) |
+| logs/vigil.log | logging.rs | rotated at 1 MiB, 1 backup, tokens redacted, flood guard (§14) |
 | logs/security.log | logging.rs | rotated at 1 MiB, 3 backups (`security.log.1` … `.3`), tokens redacted |
 | DRY_RUN (marker) | service | presence = simulate power/lock/logout/Tailscale up+down (read at start) |
 
@@ -170,10 +175,11 @@ A corrupt `settings.json` or `queue.json` is renamed to `*.json.corrupt` and def
 An untrusted existing data folder is renamed to `Vigil.untrusted-YYYYMMDD-HHMMSS` by setup /
 `install` and never read.
 
-Program files: `<ProgramFilesDir>\Predator` (read from
-`HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion`, default `C:\Program Files\Predator`) with
-`predator-service.exe` and `predator-tray.exe` (§9). Tray autostart: the HKLM Run value
-`PredatorTray`.
+Program files: `<ProgramFilesDir>\Vigil` (read from
+`HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion`, default `C:\Program Files\Vigil`) with the one
+program file `Vigil.exe` (§9). There is no tray autostart entry: the service starts the tray icon
+(§10). *Installed apps* entry: `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Vigil`
+(§9).
 
 ## 4. Module map
 
@@ -191,11 +197,13 @@ Program files: `<ProgramFilesDir>\Predator` (read from
 | `ipc` | named-pipe protocol (`IpcRequest`, `IpcResponse`) and client (`request`, `request_to_pid`) |
 | `secrets` | DPAPI token storage |
 | `paths`, `logging`, `util` | data paths and atomic writes, the logger, small helpers (signals, stop flag, backoff, time, randomness, Win32 handles) |
-| `service` | `main_entry`: SCM plumbing (`scm.rs`), runtime threads (`runtime.rs`, `poller.rs`, `sender.rs`, `ipc_server.rs`, `pipe.rs`, `slot.rs`), command line (`cli.rs`, `commands.rs`, `pairing.rs`, `install.rs`, `selftest.rs`, `console.rs`), Windows security helpers (`winsec.rs`), interactive setup (`setup/`) |
-| `tray` | the tray app: Win32 part (`ui.rs`), pure decisions (`model.rs`), SCM notifications (`watch.rs`) |
+| `service` | `main_entry`: SCM plumbing (`scm.rs`), runtime threads (`runtime.rs`, `poller.rs`, `sender.rs`, `ipc_server.rs`, `pipe.rs`, `slot.rs`), tray start in the owner's sessions (`tray_start.rs`), command line (`cli.rs`, `commands.rs`, `pairing.rs`, `install.rs`, `selftest.rs`, `console.rs`), Windows security helpers (`winsec.rs`), interactive setup and uninstall (`setup/`), takeover of a 1.x installation (`legacy.rs`) |
+| `tray` | the tray icon (`Vigil.exe tray`) and the `--lock` helper: Win32 part (`ui.rs`), pure decisions (`model.rs`), SCM notifications (`watch.rs`) |
 
-Binaries: `src/bin/predator-service.rs` calls `service::main_entry`, `src/bin/predator-tray.rs`
-calls `tray::main_entry`.
+One binary: `src/bin/vigil.rs` calls `vigil::app_main` (`src/lib.rs`), which picks the role from
+the arguments: `--lock` → `tray::lock_main` (`LockWorkStation`, exit code = result), exactly
+`tray` → `tray::main_entry`, anything else → `service::main_entry` (SCM dispatcher, setup,
+management menu or command line, §8/§9).
 
 Invariants that the rest of the code relies on:
 
@@ -230,13 +238,16 @@ Invariants that the rest of the code relies on:
 * Never execute shell/PowerShell/CMD or any program path derived from Telegram input. The only
   child processes of the service: the discovered `tailscale.exe` (fixed argument lists:
   `status --json --peers=false`, legacy `status --json`, bare `up`, bare `down`), the Tailscale
-  app `tailscale-ipn.exe` next to it (no arguments, `session::launch_in_session` only), our own
-  `predator-tray.exe --lock`, our own `predator-service.exe ssid-helper`, our own
-  `predator-service.exe perf-helper` and our own `predator-service.exe restart-helper`. Every spawn holds `sys::process::SPAWN_LOCK`; handles are
+  app `tailscale-ipn.exe` next to it (no arguments, `session::launch_in_session` only) and our own
+  program file with fixed arguments: `Vigil.exe --lock`, `Vigil.exe tray` (owner's sessions),
+  `Vigil.exe ssid-helper`, `Vigil.exe perf-helper` and `Vigil.exe restart-helper`. Every spawn
+  holds `sys::process::SPAWN_LOCK`; handles are
   only made inheritable while that lock is held. The only foreign processes ever terminated are
   `tailscale-ipn.exe` instances whose image lies in the Tailscale install folder and
   `tailscaled.exe` instances that outlive the stopped `Tailscale` service (§13); setup terminates
-  only `predator-tray.exe` processes whose image is exactly the installed tray (§9).
+  only `Vigil.exe` processes whose image is exactly the installed program (tray icons, during an
+  update or uninstall, §9) and, when it takes over a 1.x installation, that version's tray
+  processes.
 * Operational log lines go through the flood guard (§14); do not add your own throttling for
   ordinary log lines, but never log inside a tight loop either.
 * Keep allocations modest; prefer stack buffers; free every Win32 allocation; close every handle
@@ -322,26 +333,27 @@ Invariants that the rest of the code relies on:
   chat (`chat.id == from.id`); an account that is already authorized gets the ordinary denial
   there. Then `redeem`. On success the account is added (`add_user` with the display name, the
   code's role and `added_unix = now`), the result is recorded for `PairingStatus`, a security-log
-  line is written, the reply is `✅ Paired with DESKTOP-01. Send /menu to start.` with
-  `[🏠 Open Menu]`, and `👤 NEW TELEGRAM USER PAIRED` (Name, User ID, Role, Computer) is queued for
+  line is written, the reply is **Pairing Complete** `Paired with DESKTOP-01. Send /menu to start.`
+  with `[Main Menu]`, and *New Telegram User Paired* (Name, User ID, Role, Computer) is queued for
   every other user (`emit_notice(Security, …, exclude = [new id])`; kept in the chat, §12). The
   pairing message and the reply are short-lived chat messages like any other command.
 * Every failure — no code, wrong code, expired, invalidated, rate-limited sender, 20 accounts
   already paired, `settings.json` not writable — is answered exactly like any other unauthorized
-  message (`deny_message`, §7): at most one generic `⛔ Access denied. This bot is private.` per
+  message (`deny_message`, §7): at most one generic `Access denied. This bot is private.` per
   sender per hour, the reason only in the local security log, and the message text in logs and
   alerts as `/pair (pairing code hidden)`. An outsider cannot tell whether a code exists.
 * An authorized user who sends `/pair …` or opens a pairing link in their own chat gets
-  `ℹ️ You are already paired.` plus how pairing works; the code is neither compared nor used up.
+  `This Telegram account is already paired.` plus how pairing works; the code is neither compared
+  nor used up.
 
 ### Where codes come from
 
 | Source | Path | Role of the new account | Caller needs |
 |---|---|---|---|
 | Tray "Pair Telegram User…" | IPC `StartPairing { ttl_secs: 600, admin: false }` | User (Admin if it is the first) | the tray owner's account (no elevation) |
-| Setup menu "2 Pair a Telegram user" | `pair_interactive` (asks "Make this account an Admin?") | User or Admin | elevated (setup always is) |
+| Setup menu "2 Pair a Telegram account" | `pair_interactive` (asks "Make this account an Admin?") | User or Admin | elevated (setup always is) |
 | Setup wizard, step 3 | `pair_interactive(admin = true)`, direct path (the service is not installed yet) | Admin | elevated |
-| `predator-service pair [--admin] [--ttl SECS]` | through the running service, otherwise direct | User, or Admin with `--admin` | tray owner for User codes through the service; elevation for `--admin` and for the direct path |
+| `Vigil.exe pair [--admin] [--ttl SECS]` | through the running service, otherwise direct | User, or Admin with `--admin` | tray owner for User codes through the service; elevation for `--admin` and for the direct path |
 
 Command-line pairing (`service/pairing.rs`):
 * `route(is_default, service state)`: Running → through the service; Stopped / NotInstalled →
@@ -372,17 +384,17 @@ Command-line pairing (`service/pairing.rs`):
   pairing ("The Vigil service was started meanwhile…"); other errors, including a 409 from
   another program, are retried every 3 s. After success the consumed updates are confirmed (not
   while the service polls), `telegram-state.json` is written with the bot id (the service resumes
-  after them), `NEW TELEGRAM USER PAIRED` is queued in `queue.json` for the other accounts (only
+  after them), *New Telegram User Paired* is queued in `queue.json` for the other accounts (only
   while the service does not run), and a service that started meanwhile is asked to reload its
   settings. Ctrl+C simply ends the process; the code existed only there.
 
 ### Listing and removing accounts
 * Telegram `/users` (any paired account, §7): every account with name, id, role and date added.
-  Admins get one `🗑 Remove <name>` button per other account (`um:rm:<id>`). Removing is
+  Admins get one `Remove <name>` button per other account (`um:rm:<id>`). Removing is
   immediate (no confirmation, §7), refused for non-admins (`Only admins can remove users.`), for
   the admin's own entry and for the last Admin. A backlogged remove press is not executed (§7).
   The removed account's pending power confirmation is discarded, a security-log line is written
-  and `🗑 TELEGRAM USER REMOVED` (Name, User ID, Role, Removed by) is queued for every remaining
+  and *Telegram User Removed* (Name, User ID, Role, Removed by) is queued for every remaining
   account.
 * IPC `ListUsers` (tray "Telegram Users…" — a list only; `users list`; setup menu 3) and
   `RemoveUser { id }` (`users remove ID`; setup menu 3). `RemoveUser` needs LocalSystem or an
@@ -402,6 +414,11 @@ Alerts and notices go to every paired account, each delivery recorded per recipi
 Parse mode **HTML** everywhere. Every dynamic value goes through `notify::format::esc` (truncate,
 control characters → spaces, bidirectional-text controls removed, then `escape_html`).
 
+Style (`telegram/ui.rs`): a bold Title Case heading, `Label: value` lines, sections separated by a
+blank line, plain-text buttons. Emoji appear only where they carry meaning: 🟢/🔴 (online/offline,
+on/off), 🟡 (in between), 🔒 (locked), ⚠️ on the power confirmation and one marker on alert
+titles (§8).
+
 ### Authorization (every update, before anything else)
 * An account may use the bot when its numeric id is in `settings.authorized_users` (§6). While
   nobody is paired, everything except a pairing code is rejected.
@@ -417,17 +434,17 @@ control characters → spaces, bidirectional-text controls removed, then `escape
 * Unauthorized private messages (including failed pairing attempts) → `security.log` through
   `security_untrusted("tg:<id>")`: id, @username, display name (≤ 64 chars), chat id, the first
   64 chars of the text (pairing codes hidden) and, for a failed pairing, the reason. Reply
-  `⛔ Access denied. This bot is private.` and alert every paired account with
-  `ctx.emit_security("UNAUTHORIZED ACCESS ATTEMPT", lines)` (User ID, Username, Name, Message) —
-  both at most once per sender per hour (tracking table bounded at 256 senders).
-* Unauthorized callbacks → `answer_callback("⛔ Not authorized", alert)` + security log (no alert
+  `Access denied. This bot is private.` and alert every paired account with
+  `ctx.emit_security("Unauthorized Access Attempt", lines)` (🚨; User ID, Username, Name,
+  Message) — both at most once per sender per hour (tracking table bounded at 256 senders).
+* Unauthorized callbacks → `answer_callback("Not authorized.", alert)` + security log (no alert
   to the users).
 
 ### Stale commands and backlogged button presses
 State-changing commands (`/shutdown` `/restart` `/sleep` `/hibernate` `/lock` `/logout`
 `/tailscale up` `/tailscale down`) whose `message.date` is older than `settings.stale_command_secs`
 (300 s) are NOT executed; reply
-`⌛ Ignored /lock sent at 14:02:11 — older than 5 minutes (sent while the PC was offline?)`.
+`Ignored /lock sent at 14:02:11 — older than 5 minutes (sent while the PC was offline?)`.
 A missing date counts as stale. Read-only commands are answered normally.
 
 A callback query carries no timestamp. The poller therefore marks updates as *backlog*
@@ -439,25 +456,28 @@ backlog update, state-changing callbacks — `act:lock`, `act:logout`, `ts:up`, 
 `pw:*`, `cf:*` and `um:rm:*` (`CallbackAction::changes_state`) — are NOT executed: the callback is
 answered, a warning is logged (nonces redacted), and the pressed message is edited (send as
 fallback) to
-`⌛ Ignored a button press that was queued while Vigil was offline. Press it again if you still want this.`
-with a keyboard offering the same button again (feature toggles for `ft:*`, `[🛡 Tailscale]
-[⬅️ Back]` for `ts:*`, `[👥 Users] [⬅️ Back]` for `um:rm:*`, the main menu otherwise). A
+`Ignored a button press that was queued while Vigil was offline. Press it again if you still want this.`
+with a keyboard offering the same button again (feature toggles for `ft:*`, `[Tailscale] [Back]`
+for `ts:*`, `[Users] [Back]` for `um:rm:*`, the main menu otherwise). A
 backlogged `cf:<nonce>` also takes and discards the matching pending confirmation. `nav:*`,
 `cx:*` and `um:ls` work normally. Messages ignore the flag (their date drives the stale rule).
 
 ### Commands
-`/start`, `/menu` → main menu · `/help` · `/status` (live performance block first) ·
-`/performance` `/perf` (live performance, §11) · `/network` · `/battery` · `/history` ·
-`/features` · `/shutdown` `/restart` `/sleep` `/hibernate` (confirmation) · `/lock` `/logout`
-(immediate) · `/cancel` · `/clear` (delete every tracked short-lived message of this chat now,
-§12) · `/tailscale` (status + buttons) · `/tailscale status|up|down` · `/users` (paired accounts;
-admins can remove them) · `/pair CODE` (only meaningful for a new account, §6).
+`/start`, `/menu` → main menu · `/help` · `/status` (lock state, battery, sessions, then the
+live performance block) · `/performance` `/perf` (live performance, §11) · `/network` ·
+`/battery` · `/history` · `/features` · `/shutdown` `/restart` `/sleep` `/hibernate`
+(confirmation) · `/lock` `/logout` (immediate; `/lock` is verified, see below) · `/cancel` ·
+`/clear` (delete every tracked short-lived message of this chat now, §12) · `/tailscale` (status +
+buttons) · `/tailscale status|up|down` · `/users` (paired accounts; admins can remove them) ·
+`/pair CODE` (only meaningful for a new account, §6).
 The `setMyCommands` list (`Bot::command_list`) registers `menu status performance network battery
-history features tailscale lock logout shutdown restart sleep hibernate cancel clear users pair help`.
+history features tailscale lock logout shutdown restart sleep hibernate cancel clear users pair help`
+with plain descriptions (no "(immediate)" / "(asks for confirmation)" notes; the confirmation
+rule is explained in `/help`).
 Commands may have a `@botname` suffix (`/status@YourPcBot`) — it is stripped.
-Unknown command → `❓ Unknown command. Send /help for the list.` `/tailscale <other>` → usage
-text. Plain text → `ℹ️ I only understand commands. Open the control panel with /menu or see
-/help.` with `[🏠 Open Menu]`.
+Unknown command → `Unknown command. Send /help for the list of commands.` `/tailscale <other>` →
+usage text. Plain text → `I only understand commands. Open the control panel with /menu or see
+/help.` with `[Main Menu]`.
 
 ### Confirmation policy (strict)
 ONLY shutdown, restart, sleep and hibernate require confirmation. Everything else (lock, logout,
@@ -467,89 +487,114 @@ shutdown, restart, sleep, hibernate, lock and logout.
 
 Confirmation flow:
 1. `/shutdown` (or the Shutdown button) → if Power Management is disabled → rejection message.
-   Else `sys.check_power(action)`; if Err → `❌ Shutdown is not available: …`. Else create a
+   Else `sys.check_power(action)`; if Err → **Shutdown Unavailable** with the reason. Else create a
    pending confirmation `{action, nonce: rand::hex(16), created: Instant, created_unix, chat_id,
    message_id}` — **one per chat, i.e. per user**. The table holds at most 20 entries; when it is
    full, the oldest entry of another chat gives way. A newer request of the same user replaces
    that user's older one, whose message is edited to
-   `⏭ Superseded — this shutdown request was replaced by a newer one.`; other users'
+   `Superseded: this shutdown request was replaced by a newer one.` (italic); other users'
    confirmations are independent. Message:
    ```
-   ⚠️ <b>CONFIRM SHUTDOWN</b>
+   ⚠️ <b>Confirm Shutdown</b>
 
-   🖥 Computer: <code>DESKTOP-01</code>
+   Computer: <code>DESKTOP-01</code>
    Open apps will be closed. Unsaved work may be lost.
-   ⏳ Expires in 1 minute.
+   Expires in 1 minute.
    ```
-   Buttons: `[✅ Confirm Shutdown]` (`cf:<nonce>`) `[❌ Cancel]` (`cx:<nonce>`).
+   Buttons: `[Confirm Shutdown]` (`cf:<nonce>`) `[Cancel]` (`cx:<nonce>`).
 2. Confirm pressed → atomically TAKE the pending entry **of this chat** whose nonce matches
    (constant-time compare) — a user can only ever confirm their own dialog, and only once. Then:
    * the account is gone or was paired after the dialog was created (removed and paired again
      meanwhile, `added_unix > created_unix`) → dialog edited to
-     `⌛ Confirmation expired. Send /shutdown again.`, alert `This confirmation is no longer valid.`;
+     `Confirmation expired. Send /shutdown again.`, alert `This confirmation is no longer valid.`;
    * expired (`settings.confirm_timeout_secs`, default 60 s) → the same edit, toast
-     `⌛ Confirmation expired.`;
+     `Confirmation expired.`;
    * Power Management disabled meanwhile → disabled screen;
-   * otherwise toast `⏻ Shutdown…`, edit to `⏳ Shutting down…`, security log, `sys.execute_power`,
-     then edit with the result `✅ Shutdown initiated — DESKTOP-01 will power off in 5 seconds.`
-     or `❌ Shutdown failed: …`.
+   * otherwise toast `Shutdown…`, edit to `Shutting down…`, security log, `sys.execute_power`,
+     then edit with the result **Shutting Down** `DESKTOP-01 will power off in 5 seconds.` or
+     **Shutdown Failed** with the error.
 
    A wrong or used nonce → alert `This confirmation is no longer valid.`
 3. Cancel button or `/cancel` → clears the caller's own pending confirmation and edits its message
-   to `❌ Shutdown cancelled.` (`/cancel` also replies with that text); `/cancel` with nothing
-   pending → `ℹ️ Nothing to cancel.` (an already expired dialog is edited to
-   `⌛ Confirmation expired…` and gets the same reply). `/cancel` does nothing else (it does NOT
+   to `Shutdown cancelled.` (`/cancel` also replies with that text); `/cancel` with nothing
+   pending → `Nothing to cancel.` (an already expired dialog is edited to
+   `Confirmation expired…` and gets the same reply). `/cancel` does nothing else (it does NOT
    abort an already initiated shutdown) and never touches another user's confirmation.
 4. Chat cleanup (§12): the dialog message is *protected* (never deleted) while it can still be
    confirmed; it is released when it is confirmed, cancelled, superseded or expired (an expired
    one is released by the next message of that user or by the poller's sweep). `/clear` takes and
    discards the caller's pending confirmation and deletes its dialog.
 
-Sleep/hibernate: the result says `💤 DESKTOP-01 is going to sleep now.` /
-`🌙 DESKTOP-01 is hibernating now.` In dry-run mode the dry-run text returned by
-`execute_power` is shown.
+Sleep/hibernate: the result says **Going to Sleep** `DESKTOP-01 is going to sleep now.` /
+**Hibernating** `DESKTOP-01 is hibernating now.` In dry-run mode **Dry Run** and the text returned
+by `execute_power` are shown.
+
+### Lock and logout
+`/lock` and the Lock button (no confirmation, gated by Power Management) call
+`SystemActions::lock_verified`: `lock()` (the `Vigil.exe --lock` helper in every active session),
+then `wait_until_locked` reads the lock state of the active sessions every 250 ms
+(`LOCK_POLL_INTERVAL`) for up to 5 s (`LOCK_VERIFY_TIMEOUT`). The button is answered with the
+toast `Locking…` first. Result (`ui::lock_result`): `🔒 <b>PC Locked</b>` + `State: Locked
+(verified)`, or `🟡 <b>Lock Not Confirmed</b>` (Windows did not report the PC locked within 5
+seconds) + the state read last, or **Lock Failed** with the error; the helper's message follows in
+italics. In dry-run mode nothing is locked (**Lock Simulated**, state read once). `/logout` →
+**Log Out** / **Log Out Failed** with the result.
 
 ### Main menu (`/start`, `/menu`, `nav:main`)
 ```
-🖥 <b>VIGIL REMOTE CONTROL</b>
-━━━━━━━━━━━━━━━━━━
-🟢 <b>Online</b> · <code>DESKTOP-01</code>
-⏱ Uptime: 3h 12m · Service: 2h 5m
-🔐 Login monitor: 🟢 Active · SSH: 🟢 Active
-📬 Queued alerts: 0
+<b>Vigil Remote Control</b>
+
+Computer: <code>DESKTOP-01</code>
+Status: 🟢 Online
+State: 🔒 Locked                    (Unlocked / No user signed in / Unknown)
+Uptime: 3h 12m
 ```
 Keyboard (callback data in parentheses):
 ```
-[📊 System Status (nav:status)] [📈 Performance (nav:perf)]
-[🌐 Network (nav:net)] [🔋 Battery (nav:bat)]
-[📜 Login History (nav:hist)] [⚙️ Features (nav:feat)]
-[⏻ Shutdown (pw:shutdown)] [🔄 Restart (pw:restart)]
-[💤 Sleep (pw:sleep)] [🌙 Hibernate (pw:hibernate)]
-[🔒 Lock (act:lock)] [🚪 Logout (act:logout)]
-[🛡 Tailscale (nav:ts)]
-[❓ Help (nav:help)]
+[Status (nav:status)] [Performance (nav:perf)]
+[Network (nav:net)] [Battery (nav:bat)]
+[Login History (nav:hist)] [Features (nav:feat)]
+[Shutdown (pw:shutdown)] [Restart (pw:restart)]
+[Sleep (pw:sleep)] [Hibernate (pw:hibernate)]
+[Lock (act:lock)] [Log Out (act:logout)]
+[Tailscale (nav:ts)]
+[Help (nav:help)]
 ```
-Navigation edits the menu message in place (`edit_message`, with a new message as fallback when
-Telegram refuses the edit); sub-screens get `[🔄 Refresh (nav:<same>)] [⬅️ Back (nav:main)]`.
-Slash commands send a new message. Every callback is answered (`answer_callback`) so the spinner
-stops (errors ignored). Disabled features: button presses and commands reply
-`🚫 <b>Battery Information is disabled.</b>\nEnable it in /features.` with `[⚙️ Features]
-[⬅️ Back]`. Dry-run banner (main menu and status screen):
-`🧪 <i>DRY-RUN mode — power, lock, logout and Tailscale up/down are simulated.</i>`
+`State` is `LockState::from_sessions` over the active user sessions. Navigation edits the menu
+message in place (`edit_message`, with a new message as fallback when Telegram refuses the edit);
+sub-screens get `[Refresh (nav:<same>)] [Back (nav:main)]`. Slash commands send a new message.
+Every callback is answered (`answer_callback`) so the spinner stops (errors ignored). Disabled
+features: button presses and commands reply
+`<b>Battery Information is disabled</b>\nEnable it in /features.` with `[Features] [Back]`.
+Dry-run banner (main menu and status screen):
+`<i>Dry-run mode: power, lock, logout and Tailscale up/down are simulated.</i>`
 
 ### Screens
-* **Live performance** (`nav:perf`, gated by Performance Information): the `perf_block` tree —
-  CPU, GPUs, memory, temperatures, drives (activity once per physical disk), network — and a
-  footer with the sample length, the helper's peak memory and the service's own memory.
+* **Live performance** (`nav:perf`, gated by Performance Information):
+  `<b>Live Performance</b> · <code>DESKTOP-01</code>`, then the `perf_block` tree — CPU, GPUs,
+  memory, temperatures, drives (activity once per physical disk), network. No footer.
   Refresh/Back.
-* **System status**: the same live block first (when Performance Information is on), then
-  computer, OS version, uptime (boot), service uptime and version, service RAM
-  (private + working set, in MB with 1 decimal), service CPU time, Telegram status, monitors
-  state, audit policy state, queued and delivered alerts, signed-in sessions (user ·
-  Console/RDP · state · client address · 🔒 if locked; at most 10), dry-run banner if enabled.
+* **System status** (`nav:status`, `/status`):
+  ```
+  <b>System Status</b>
+
+  Computer: <code>DESKTOP-01</code>
+  State: Unlocked
+  Battery: 85% · Charging            (only with Battery Information on)
+  Uptime: 3h 12m
+  OS: Windows 11 Pro 25H2 (build 26200.7171)
+  Vigil: v2.0.0 · running for 3h 11m
+
+  <b>Sessions</b>
+  • alex · Console · Active · Unlocked
+  ```
+  Sessions: user · Console/RDP · state · `from <client address>` · the lock state of active
+  sessions; at most 10. Then the live performance block (when Performance Information is on), and
+  the dry-run banner if enabled. Service memory, CPU time, monitor, audit-policy and queue details
+  are not shown here (`Vigil.exe status` prints them).
 * **Network**:
   ```
-  🌐 <b>NETWORK STATUS</b>
+  <b>Network Status</b>
 
   Connection: Wi-Fi
   SSID: ExampleWiFi
@@ -560,141 +605,155 @@ stops (errors ignored). Disabled features: button presses and commands reply
   The SSID comes from the `ssid-helper` child process (§8).
 * **Battery**:
   ```
-  🔋 <b>BATTERY STATUS</b>
+  <b>Battery Status</b>
 
-  Battery: 85%
+  Charge: 85%
   Status: Charging
-  Power: AC Connected
+  Power: AC connected
   ```
-  (`Fully charged`, `Discharging (≈ 2h 10m left)`); desktops: `🔌 No battery detected — this PC
-  runs on AC power.`
-* **Login history**: last 10 `EventDetails` newest first, one compact line each:
-  `🟢 25 Nov 14:30 · alex · Interactive` / `🔴 … · failed` / `🚪 … · logout` /
-  `🔐 … · SSH 192.168.1.20`.
-* **Features**: title `⚙️ <b>VIGIL FEATURES</b>` + one line per feature
+  (`Fully charged`, `Plugged in, not charging`, `Discharging` + `Time left: about 2h 10m`,
+  `Battery saver: On`); desktops: `No battery detected. This PC runs on AC power.`
+* **Login history**: `<b>Login History</b>`, *Last N events, newest first*, then the last 10
+  `EventDetails`, one compact line each: `• 25 Nov 14:30 · alex · Sign-in · Interactive` /
+  `🔴 … · Failed sign-in · 192.168.1.20` / `• … · Sign-out` / `• … · SSH login · 192.168.1.20`.
+* **Features**: title `<b>Features</b>` + one line per feature
   (`🟢 Windows Login Monitoring` / `🔴 Failed Login Notifications`), then two italic footnotes
   (toggles take effect immediately; `Power Management covers shutdown, restart, sleep, hibernate,
   lock and logout.`); keyboard: one toggle button per feature, 2 per row, text `🟢 Login Monitor`
-  / `🔴 Failed Logins` (`ft:<index>`), plus `[⬅️ Back]`. Toggling edits in place immediately (no
+  / `🔴 Failed Logins` (`ft:<index>`), plus `[Back]`. Toggling edits in place immediately (no
   confirmation) and answers the callback with e.g. `SSH Monitoring disabled`. `/features` works
   even if every other feature is disabled.
-* **Tailscale** (`nav:ts`, `/tailscale`, `/tailscale status`): installed (+ version), service
-  state, `App: 🟢 Running` / `App: ⚪ Not running` (`TailscaleStatus.app_running`: is
-  `tailscale-ipn.exe` running in any session — one process snapshot, no CLI call), connection
-  line, Tailscale IPv4, hostname, tailnet, health warnings (max 3), login URL if present (with the
-  warning that whoever opens it binds this PC to their tailnet).
+* **Tailscale** (`nav:ts`, `/tailscale`, `/tailscale status`): `<b>Tailscale</b>`, installed (+
+  version), service state, `App: 🟢 Running` / `App: Not running`
+  (`TailscaleStatus.app_running`: is `tailscale-ipn.exe` running in any session — one process
+  snapshot, no CLI call), connection line, Tailscale IPv4, hostname, tailnet, *Health Warnings*
+  (max 3), login URL if present (with the warning that whoever opens it binds this PC to their
+  tailnet).
   Connection line: whenever the Tailscale service is not running →
   `🔴 Disconnected (Tailscale service stopped|starting|stopping|paused|not installed)` (also right
   after a successful `/tailscale down`); otherwise `🟢 Connected`, `🔴 Disconnected` (backend
   Stopped), `🟡 Needs login`, `🟡 Needs admin approval (…)`, `🟡 In use by another Windows user`,
-  `🟡 Starting…`, `🟡 Connecting…` (NoState), and `⚪ <state>` for anything unrecognised.
-  Buttons `[▶️ Up (ts:up)] [⏹ Down (ts:down)]` (only when installed) `[🔄 Refresh] [⬅️ Back]`.
-  Up/Down: no confirmation; first edit/send `⏳ Bringing Tailscale up…`, run on a worker thread
-  (one Tailscale operation at a time; if busy `⏳ A Tailscale operation is already running.`),
-  then edit with the step log (✅ / ℹ️ / ⚠️ / ❌ lines, at most 12) + the final status. Tailscale
-  Management disabled → rejection. The steps themselves are described in §13.
+  `🟡 Starting…`, `🟡 Connecting…` (NoState), and the backend state as is for anything
+  unrecognised.
+  Buttons `[Up (ts:up)] [Down (ts:down)]` (only when installed) `[Refresh] [Back]`.
+  Up/Down: no confirmation; first edit/send `Bringing Tailscale up…`, run on a worker thread
+  (one Tailscale operation at a time; if busy the alert `A Tailscale operation is already
+  running.`), then edit to **Tailscale Up Completed** / **Tailscale Up Failed** with the step log
+  (✅ / ℹ️ / ⚠️ / ❌ lines, at most 12) + *Current Status*. Tailscale Management disabled →
+  rejection. The steps themselves are described in §13.
 * **Users** (`/users`, `um:ls`):
   ```
-  👥 <b>TELEGRAM USERS</b> (2 of 20)
+  <b>Telegram Users</b> (2 of 20)
 
-  👑 <b>@alex</b> · <code>123456789</code> · Admin · added 25 Nov 2026 <i>(you)</i>
-  👤 <b>Sam</b> · <code>234567890</code> · User · added 26 Nov 2026
+  • <b>@alex</b> · <code>123456789</code> · Admin · added 25 Nov 2026 <i>(you)</i>
+  • <b>Sam</b> · <code>234567890</code> · User · added 26 Nov 2026
   ```
-  followed by a note on roles and how to pair. An Admin viewer gets `[🗑 Remove Sam]`
-  (`um:rm:234567890`) for every other account; everyone gets `[🔄 Refresh (um:ls)] [⬅️ Back]`.
+  followed by a note on roles and how to pair. An Admin viewer gets `[Remove Sam]`
+  (`um:rm:234567890`) for every other account; everyone gets `[Refresh (um:ls)] [Back]`.
   Results: toast `Removed Sam`; alerts `Only admins can remove users.`,
   `You cannot remove your own account here. Ask another admin, or remove it on the PC
-  (Vigil.exe → Telegram users, or 'predator-service users remove ID').`, or the
+  (Vigil.exe → Telegram users, or 'Vigil.exe users remove ID').`, or the
   last-admin error. The list is edited in place afterwards.
 * **Help**: grouped list of commands (Information, Power, Session, Tailscale, Users, Chat), the
   Power Management scope (all six actions), the Tailscale Management feature name, how a new
   account is paired, a *Chat* section (`/clear` and, when auto-clean is on, "deleted
   automatically when you send the next command or after <chat_clean_after_secs> without use …
   Login, logout and security alerts are always kept"; when it is off, a note naming
-  `auto_clean_chat`), the confirmation policy (a confirmation can only be confirmed by the user
-  who asked for it) and a security note (only paired accounts by numeric id, everyone else is
-  reported to every paired user, stale commands, late button presses must be pressed again).
+  `auto_clean_chat`), the *Confirmation Policy* (only the four power actions ask; a confirmation
+  can only be confirmed by the user who asked for it) and a *Security* note (only paired
+  accounts by numeric id, everyone else is reported to every paired user, stale commands, late
+  button presses must be pressed again).
 
 ### Notification formats (`notify::format`)
 `render_event`:
 ```
-🔐 <b>NEW WINDOWS LOGIN</b>
+🔒 <b>Windows Sign-in</b>
 
-🖥 Computer: <code>DESKTOP-01</code>
-👤 User: <code>alex</code>
-🔑 Login Method: Interactive
-🌍 Source IP: 192.168.1.20        (only when present)
-💻 Client: LAPTOP-02              (only when present)
-🕒 Time: 14:30:25 · 25 Nov 2026
-✅ Status: Successful
+Computer: <code>DESKTOP-01</code>
+User: <code>alex</code>
+Method: Interactive
+Source IP: 192.168.1.20        (only when present)
+Client: LAPTOP-02              (only when present)
+Time: 14:30:25 · 25 Nov 2026
 ```
-Titles: Login → `🔐 NEW WINDOWS LOGIN`; FailedLogin → `⚠️ FAILED WINDOWS LOGIN` (+ `❗ Reason:` and
-`❌ Status: Failed`); Logout → `🚪 WINDOWS LOGOUT` (+ `📝 Type:` reason); SshLogin → `🔐 NEW SSH LOGIN`
-(User, Source IP, Auth method, Key if in extra, Time, Status); SshFailed → `⚠️ FAILED SSH LOGIN`;
-SshLogout → `🚪 SSH SESSION CLOSED`. Extra key/values appended before Time.
+Titles (one marker each): Login → `🔒 Windows Sign-in`; FailedLogin → `⚠️ Failed Windows Sign-in`
+(+ `Reason:`); Logout → `🚪 Windows Sign-out` (+ `Type:`); SshLogin → `🔒 SSH Login` (`Method:` is
+the authentication method, e.g. `publickey`; a key or fingerprint in `<code>`); SshFailed →
+`⚠️ Failed SSH Login`; SshLogout → `🚪 SSH Session Closed`. The title says whether it worked, so
+there is no status line (only a failed System/Security event gets `Status: Failed`). Extra
+key/values are appended before Time.
 
 `render_system(emoji, title, lines, time)` renders lifecycle, security and user notices as
-`<emoji> <b>TITLE</b>`, one `Key: value` line each (≤ 30 lines), then `🕒 Time: …`. Examples:
-`🟢 VIGIL ONLINE`, `🔴 VIGIL GOING OFFLINE`, `☀️ VIGIL RESUMED`, `⚙️ FEATURE CHANGED`,
-`⚠️ AUDIT POLICY INSUFFICIENT`, `⚠️ LOGIN MONITOR GAP` (kind System, auto-deleted, §12);
-`🚨 UNAUTHORIZED ACCESS ATTEMPT`, `🚨 SECURITY LOG CLEARED`, `👤 NEW TELEGRAM USER PAIRED`,
-`🗑 TELEGRAM USER REMOVED` (kind Security, kept).
+`<emoji> <b>Title</b>` (no marker when `emoji` is empty), one `Key: value` line each (≤ 30
+lines), then `Time: …`. Examples: `🟢 Vigil Online`, `🔴 Vigil Going Offline`,
+`🟢 Vigil Resumed`, `Feature Changed`, `⚠️ Audit Policy Insufficient`, `⚠️ Login Monitor Gap`
+(kind System, auto-deleted, §12); `🚨 Unauthorized Access Attempt`, `🚨 Security Log Cleared`,
+`New Telegram User Paired`, `Telegram User Removed` (kind Security, kept).
 
-`late_delivery_note` → `\n\n📨 <i>Delivered late — queued while offline (sent 15:02:11)</i>` for a
+`late_delivery_note` → `\n\n<i>Delivered late (queued while offline, sent 15:02:11)</i>` for a
 delivery at least 60 s after the event.
 Failed-login rate limit: 10 alerts per 10-minute window keyed by event time; the rest are counted
-and reported as `⚠️ FAILED LOGIN ALERTS SUPPRESSED` ("N failed login attempts suppressed between
+and reported as `⚠️ Failed Login Alerts Suppressed` ("N failed login attempts suppressed between
 HH:MM and HH:MM") when the window closes or with the next failure.
 
 ## 8. Service runtime
 
-* **`main_entry`**: first `SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32)` (§9). No
+* **`main_entry`** (reached from `vigil::app_main` for every argument list except `tray` and
+  `--lock`, §4): first `SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32)` (§9). No
   arguments → run under the SCM (`StartServiceCtrlDispatcherW`); when that fails with
   `ERROR_FAILED_SERVICE_CONTROLLER_CONNECT` (1063 — the program was not started by the SCM, e.g.
   a double-click) → the interactive setup (§9). `service` → SCM only (prints the usage on 1063).
-  Subcommands (see `service/cli.rs` and `predator-service help`):
+  Subcommands (see `service/cli.rs` and `Vigil.exe help`):
   `setup [--token-file F] [--telegram-id ID] [--yes]`, `pair [--admin] [--ttl SECS]` (60–3600,
   default 600; `--timeout SECS` is accepted as an alias and raised to at least 60, `--force` is
   accepted and ignored), `users [list | remove ID]`, `set-owner --telegram-id ID`,
-  `install [--start]`, `uninstall [--keep-audit-policy] [--purge-data]`, `start`, `stop`,
-  `status`, `set-token [--file PATH | --stdin] [--no-verify]` (hidden prompt without options),
+  `install [--start]`, `uninstall [--keep-audit-policy] [--purge-data]`, `uninstall-app [--yes]`
+  (§9), `tray` (the tray icon, §10), `start`, `stop`,
+  `status`, `set-token [--file PATH | --stdin] [--no-verify]` (pasted at a visible prompt
+  without options),
   `set-owner-sid (--user NAME | --sid S)`, `features [list | enable KEY | disable KEY]`,
   `audit (status|enable|restore)`, `selftest [--tailscale]`, `performance` (the `/performance`
   screen as plain text, no administrator rights needed),
   `console [--token-file F] [--stdin-commands] [--dry-run]`, `version`, `help`; common options
   `--data-dir DIR` and `--verbose`/`-v`. Internal (not in the usage text): `restart-helper`,
-  `ssid-helper`, `perf-helper`, `extract-tray PATH` (used by `scripts/build.ps1`) and
-  `setup --invoking-sid SID` (the elevated relaunch). `perf-helper` is dispatched like
+  `ssid-helper`, `perf-helper` and `setup --invoking-sid SID` (the elevated relaunch). `perf-helper` is dispatched like
   `ssid-helper` and returns `sys::perf::perf_helper_main()` (one JSON `PerfReport` line).
   `ssid-helper` is dispatched right after parsing, before any logging or
   data-directory setup, and returns `sys::network::ssid_helper_main()` (exit code 0, one JSON line
   `{"ssid":string|null,"note":string|null}` on stdout; extra arguments are rejected).
-  `setup`, `install`, `uninstall`, `start` and `stop` refuse `--data-dir` (the service always
+  `setup`, `install`, `uninstall`, `uninstall-app`, `start` and `stop` refuse `--data-dir` (the
+  service always
   uses the default directory; `commands::reject_custom_data_dir`).
   CLI commands that need admin rights say so clearly when not elevated.
-* **`install`**: refuses when the exe folder or either exe can be modified by non-admins (SDDL
+* **`install`**: refuses when the exe folder or `Vigil.exe` can be modified by non-admins (SDDL
   check) or when `.dll/.ocx/.cpl/.local/.manifest` files sit next to the exe
   (`install::check_program_files`); prepares the data directory (trust check → move aside →
   atomic creation → strict `secure_data_dir` → check again, §19); sets the tray owner SID to the
   installing user when none is configured; creates or updates the service; enables the logon
-  audit policy (saving `audit-backup.json` once); registers the HKLM Run value `PredatorTray`;
-  prints the next steps (`set-token`, `pair --admin`, `start`). Setup uses the same
-  `install::register` with the account that started setup as the tray owner (§9).
+  audit policy (saving `audit-backup.json` once); writes the *Installed apps* entry
+  (`HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Vigil`, §9); prints the next steps
+  (`set-token`, `pair --admin`, `start`). There is no tray autostart entry: the service starts
+  the tray (below). Setup uses the same `install::register` with the account that started setup
+  as the tray owner (§9).
 * **Service configuration** (`register`): own process, auto start, LocalSystem, depends on
   `EventLog`, description, failure actions restart after 5 s / 10 s / 30 s (reset 1 day; the
   last action repeats), `SERVICE_CONFIG_FAILURE_ACTIONS_FLAG = 1`, preshutdown timeout 15 s, SID
   type unrestricted.
-* **`uninstall`**: stops and deletes the service, removes the Run value, restores the audit
+* **`uninstall`**: stops and deletes the service, removes the *Installed apps* entry (and the
+  tray autostart value of a 1.x installation, should it still exist, §9), restores the audit
   policy (not from an untrusted directory or a backup with a foreign ACL). With `--purge-data`
   it deletes the data directory, except `audit-backup.json` when the restore failed; a failed
   restore makes the command return an error (non-zero exit) naming where the original values are
-  kept. It does not delete the program files (the setup menu's Uninstall does, §9).
+  kept. It does not delete the program files and does not stop running tray icons
+  (`uninstall-app` does both, §9).
 * **Control handler** accepts STOP | PRESHUTDOWN | POWEREVENT | SESSIONCHANGE. POWEREVENT
   PBT_APMRESUMEAUTOMATIC → `Runtime::on_resume` (interrupt + kick poller and sender, queue
-  `☀️ VIGIL RESUMED` at most once a minute); PBT_APMSUSPEND is only logged. SESSIONCHANGE →
+  `🟢 Vigil Resumed` at most once a minute); PBT_APMSUSPEND is only logged. SESSIONCHANGE →
+  `Runtime::on_session_change`: a `WTS_SESSION_LOGON` starts the tray in that session when it
+  belongs to the owner (`tray_start::start_trays(Some(session), 3 s)`), then
   `monitor::on_session_change`.
 * **Fatal failures** (start failed, main thread panicked, `RegisterServiceCtrlHandlerExW` failed)
-  are written to the Application event log (source `PredatorRemoteController`, event id 1000,
+  are written to the Application event log (source `Vigil`, event id 1000,
   plus `OutputDebugStringW`) and end the process with service-specific exit codes 1 / 2 / 3.
 * **Startup**: `DataPaths::ensure_dirs` (as LocalSystem: atomic creation with the protected
   DACL); as LocalSystem `winsec::secure_data_dir(root, true)` (re-applies the ACL only when it
@@ -708,9 +767,18 @@ HH:MM and HH:MM") when the window closes or with the next failure.
   `PairingSlot`); `RealSystem::new(dry_run, start)` (dry_run = settings.dry_run || DRY_RUN marker
   || console); `TelegramSlot`, `Bot::new`; audit status; start monitors, connectivity watcher,
   poller, sender, IPC server. If the token is missing/invalid the monitors still run and queue
-  alerts; Telegram threads wait (re-check every 30 min, log once). Queue `🟢 VIGIL ONLINE`
+  alerts; Telegram threads wait (re-check every 30 min, log once). Queue `🟢 Vigil Online`
   (computer, service started, version, boot time, dry-run mode) when
-  `settings.lifecycle_notifications`.
+  `settings.lifecycle_notifications`. Then start the tray icon in every session of the owner
+  (below).
+* **Tray start** (`service/tray_start.rs`): the service — not a registry autostart — starts
+  `Vigil.exe tray` (its own image path, fixed argument) once at service start and at every
+  `WTS_SESSION_LOGON`, in each session (≠ 0, with a signed-in user) whose user SID equals
+  `owner_windows_sid`, via `session::launch_in_session` (the user's token, not elevated,
+  `DETACHED_PROCESS`, no console). It runs on a short-lived `tray-start` thread (128 KiB stack;
+  3 s delay after a sign-in so Explorer is up), so the SCM control loop is never held up. No
+  owner configured, or console mode → nothing is started. A second start in a session with a
+  running tray is harmless: the tray's per-session mutex makes it exit (§10).
 * **Connectivity hint**: `net::connectivity::current()` is advisory. While it says Disconnected or
   LocalOnly, poller and sender wait on their wake signal at most `OFFLINE_RECHECK` = 60 s (ended
   early by a connectivity change, resume, new token or stop — not by queue pushes) and then try
@@ -768,7 +836,7 @@ HH:MM and HH:MM") when the window closes or with the next failure.
   Accounts paired later also receive what is still queued. The "going offline" notice at stop
   uses the same pass (§2). On retryable errors the sender backs off 2 s … 5 min waiting on
   `ctx.sender_wake` (a connectivity change resets it); 401 marks the token invalid.
-* **IPC server** (`ipc_server.rs`): pipe `\\.\pipe\PredatorRemoteController`, DACL
+* **IPC server** (`ipc_server.rs`): pipe `\\.\pipe\Vigil`, DACL
   `D:P(D;;GA;;;NU)(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x12019b;;;IU)` (interactive users read/write
   without FILE_CREATE_PIPE_INSTANCE), first instance with `FILE_FLAG_FIRST_PIPE_INSTANCE`,
   `PIPE_REJECT_REMOTE_CLIENTS`. One JSON request line (≤ 4 KiB, 1.5 s read timeout) per
@@ -782,11 +850,11 @@ HH:MM and HH:MM") when the window closes or with the next failure.
   gets `Error` with an explanation (rate-limited security log). Requests:
   * `Status` → `ServiceStatusInfo` (Tailscale from the cache only; `owner_configured` = at least
     one account paired; `transport` = the HTTPS backend in use, `None` while no token is loaded).
-    `predator-service status` prints it as `HTTPS transport: …`;
+    `Vigil.exe status` prints it as `HTTPS transport: …`;
   * `SetFeature` → `settings.set_feature` + security log
     `feature <key> enabled|disabled via local IPC (tray or CLI) by <DOMAIN\user> (<SID>)` + system
-    notification `⚙️ FEATURE CHANGED` (Feature, State, `Changed by: tray/CLI on this PC (user …)`);
-    the same request serves the tray and `predator-service features enable|disable`. Changes made
+    notification `Feature Changed` (Feature, State, `Changed by: tray/CLI on this PC (user …)`);
+    the same request serves the tray and `Vigil.exe features enable|disable`. Changes made
     in Telegram are logged `via Telegram`;
   * `ReloadSettings` → `SettingsStore::reload_from_disk()`; when something changed, a security-log
     line names what (Telegram users, tray owner SID, bot username, features, options), the sender
@@ -794,7 +862,7 @@ HH:MM and HH:MM") when the window closes or with the next failure.
     `Ok "Settings unchanged"`, or `Error`. A changed `dry_run` takes effect at the next start;
   * `TailscaleStatus` (worker) → live status unless Tailscale Management is off;
   * `RestartService` (worker, service mode only) → spawn detached
-    `predator-service.exe restart-helper --data-dir <root>` (stops + starts the service via SCM);
+    `Vigil.exe restart-helper --data-dir <root>` (stops + starts the service via SCM);
     security log `service restart requested via local IPC (tray or CLI) by <user> (<SID>)`;
   * `StartPairing { ttl_secs, admin }` → refused at 20 accounts; `admin: true` needs a privileged
     caller; creates (replaces) the code and answers `Pairing { code, expires_unix, bot_username }`.
@@ -805,7 +873,7 @@ HH:MM and HH:MM") when the window closes or with the next failure.
   * `CancelPairing` → forgets the active code (security log when one was active);
   * `ListUsers` → `Users { users: [{id, name, role, added_unix}] }`;
   * `RemoveUser { id }` → privileged callers only; last-admin rule; revoked at once; security log;
-    `🗑 TELEGRAM USER REMOVED` to every remaining account.
+    `Telegram User Removed` to every remaining account.
 
   Quick requests (everything except `TailscaleStatus` and `RestartService`) are answered on the
   accept thread. The client side (`ipc::request`) verifies that the pipe server PID equals the PID
@@ -829,7 +897,7 @@ HH:MM and HH:MM") when the window closes or with the next failure.
   dry-run (power/lock/logout/Tailscale up+down are simulated); there is no flag to disable that.
   The IPC server is disabled when the pipe cannot be created (e.g. while the service runs).
 * **Network info** (`sys/network.rs`): route and interface classification run in-process; only on
-  Wi-Fi is `<exe dir>\predator-service.exe ssid-helper` started through
+  Wi-Fi is `<exe dir>\Vigil.exe ssid-helper` started through
   `process::run_with_timeout` (hidden, kill-on-close job, 8 s). The helper resolves the Wi-Fi
   interface itself and tries WLAN API → WinRT `GetConnectedSsid` → NLM on its main thread. The
   parent cleans and length-limits the reply (SSID ≤ 64 chars, note ≤ 200); any failure becomes
@@ -838,23 +906,26 @@ HH:MM and HH:MM") when the window closes or with the next failure.
 ## 9. Single-file release and setup
 
 ### The release file
-`Vigil.exe` is `predator-service.exe` built with the Cargo feature
-`embed-tray`: `scripts/build.ps1` builds `predator-tray.exe` first and then the service with
-`PREDATOR_EMBED_TRAY=<full path of that tray>`. `build.rs` checks the file (absolute path, at least
-1 KiB, `MZ` header) and passes its SHA-256 on as `PREDATOR_EMBED_TRAY_SHA256`;
-`setup/embedded.rs` includes the bytes (`include_bytes!`) in the read-only data section. They are
-never touched — so never paged in — unless setup extracts them, which keeps the installed service's
-memory use unchanged. A build without the feature installs the `predator-tray.exe` found next to
-the executable instead. Installed, the same image is called `predator-service.exe`.
+There is one binary, `vigil` (`src/bin/vigil.rs` → `vigil::app_main`, §4). `scripts/build.ps1`
+builds it with `cargo build --release --target x86_64-pc-windows-msvc --bin vigil` and copies it
+to `dist\Vigil_<version>.exe` (plus `SHA256SUMS.txt`, README and LICENSE, §18). The released file
+is the whole program — service, setup and management console, command-line tool, tray icon
+(`Vigil.exe tray`) and lock helper (`Vigil.exe --lock`) — so setup installs simply a verified
+copy of its own bytes. Whatever the download is called, the installed file is always
+`<ProgramFilesDir>\Vigil\Vigil.exe`.
 
 ### Start without arguments
 1. `main_entry` → SCM dispatcher; error 1063 (not started by the SCM) → `setup::run`.
-   `predator-service setup [...]` enters the same code directly.
+   `Vigil.exe setup [...]` enters the same code directly.
 2. Setup refuses `--data-dir`. Not elevated → it relaunches its own executable with
    `ShellExecuteExW("runas")` (UAC prompt) and the arguments `setup --invoking-sid <SID of the
-   starting account>` plus the options given (a relative `--token-file` is made absolute),
-   waits for it and passes its exit code on. A declined prompt changes nothing. The token itself
-   is never passed on a command line.
+   starting account>` plus the options given (a relative `--token-file` is made absolute). The
+   token itself is never passed on a command line. A console window of its own (double-click,
+   `elevate::console_is_ours`) is hidden while the UAC prompt is up and the process exits as soon
+   as the elevated copy, which opens its own window, has started; the window is shown again only
+   when the prompt is declined or fails ("Administrator rights were not granted, so nothing was
+   changed."). Started from a terminal or with `--yes`, it waits for the elevated copy and passes
+   its exit code on. A declined prompt changes nothing.
 3. Elevated: `--invoking-sid` is validated (`winsec::canonical_sid`, never LocalSystem) and
    becomes the tray owner; without it the account of the elevated process is used. The two differ
    when another administrator's credentials were typed into the UAC prompt.
@@ -862,59 +933,104 @@ the executable instead. Installed, the same image is called `predator-service.ex
    otherwise the wizard. The console window waits for Enter at the end when it belongs to this
    process only (it would close at once otherwise) — never with `--yes`.
 
+The console look (`setup/style.rs`): a framed banner (`VIGIL · <title>`, version, subtitle),
+`STEP n OF 5 · <title>` headings, aligned `label  value` rows, coloured status dots (`●`) and marks
+(`√` done, `!` attention, `×` failed), `[n]` choices and a `►` prompt. Colours are ANSI sequences,
+switched on only when the console accepts them; only WGL4 characters are used, so every console
+font shows them. Everything typed is visible, the bot token included (`setup/io.rs`).
+
 ### Wizard (`wizard.rs`; the machine side is `actions.rs`)
-An overview (program folder, data folder) and "Install now?", then six steps:
-1. **Telegram bot token** — a short @BotFather guide, hidden input (`ask_secret`), whitespace
-   removed, format check (`is_valid_token_format`), `getMe` (must be a bot account), at most 5
-   attempts; Enter alone cancels. A token already stored in a *trusted* data folder can be kept.
-   `--token-file F` replaces the prompt.
-2. **Protected data folder** — `install::prepare_data_dir` (trust check; an untrusted folder is
-   moved aside; atomic creation with `DATA_DIR_SDDL`; strict re-secure; check again, §19), then
-   the token is stored with DPAPI (machine scope) and the bot username written to `settings.json`.
-3. **Link your Telegram account** — the first account is paired as Admin
+The banner, the program and data folders, then five numbered steps:
+1. **Tailscale** — why it matters, then a read-only check (status only, never `up` or `down`):
+   state, version, signed-in account (login name from the full `tailscale status --json`, else
+   the tailnet) and device name (`setup/tailscale.rs`). Not installed, service missing or not
+   signed in → `[1]` open the download page
+   (or the sign-in link / the Tailscale app, as the signed-in user, below), `[2]` check again,
+   `[3]` continue without Tailscale (everything except the `/tailscale` commands works without
+   it), `[0]` cancel setup; `--yes` continues without asking. Any other state (connected, turned
+   off, service stopped, waiting for approval …) → the *Run unattended* tip, and on.
+
+   Then, if an installation of version 1.x is found (*Takeover of version 1.x* below), what was
+   found and that its token, accounts and settings are kept; then `Install Vigil now? [Y/n]`.
+   Nothing on the PC is changed before this confirmation. A confirmed takeover runs now.
+2. **Telegram bot** — a short @BotFather guide and the token prompt (visible input, whitespace
+   removed, format check `is_valid_token_format`, `getMe` (must be a bot account), at most 5
+   attempts; Enter alone cancels). A token already stored in a *trusted* data folder can be kept
+   (also the one taken over from 1.x). `--token-file F` replaces the prompt. Then
+   `install::prepare_data_dir` (trust check; an untrusted folder is moved aside; atomic creation
+   with `DATA_DIR_SDDL`; strict re-secure; check again, §19); a new token is stored with DPAPI
+   (machine scope) and the bot username written to `settings.json`.
+3. **Your Telegram account** — the first account is paired as Admin
    (`pair_interactive(admin = true)`; direct path, the service is not installed yet, §6). On
    failure: try again, or continue without an account (pair later from the menu). With accounts
    already present (kept data folder) it offers to pair another Admin. `--telegram-id N`
    authorizes N as Admin without pairing.
-4. **Program files** — `files::install_program` into `<ProgramFilesDir>\Predator` (see *Program
-   files* below).
-5. **Windows service** — `install::register` (data directory, tray owner = invoking account,
-   service create/update and configuration, logon audit policy, HKLM Run value) and start (40 s).
-6. **Tray icon and Tailscale** — the tray is started in the signed-in session through Explorer
-   (below); then a short "Why Tailscale?" text and a read-only Tailscale check (status only, never
-   `up` or `down`) with advice (install Tailscale, enable *Run unattended*).
+4. **Install** — `files::install_program` into `<ProgramFilesDir>\Vigil` (see *Program files*
+   below), then `install::register` (data directory, tray owner = invoking account, service
+   create/update and configuration, logon audit policy, *Installed apps* entry).
+5. **Start** — start the service (40 s). The service starts the tray icon in the owner's session
+   (§8); setup only waits up to 8 s for a `Vigil.exe` process with the installed image in its own
+   session (`desktop::wait_for_tray`; otherwise "starts with your next sign-in").
 
-A summary follows (folders, service state, bot, accounts, tray, Tailscale). Nothing is rolled back
-when a step fails; running setup again continues where it stopped. Unattended install:
+A summary follows (service, bot, Telegram users, tray icon, Tailscale, program folder) with
+"Next: open your bot in Telegram and send /menu." Nothing is rolled back when a step fails;
+running setup again continues where it stopped. Unattended install:
 `setup --token-file F --telegram-id N --yes` (both are required unless a kept trusted data folder
-already has a token and accounts).
+— or a 1.x installation that is taken over — already has a token and accounts).
+
+### Takeover of version 1.x (`legacy.rs`)
+Version 1 used other internal names: service `PredatorRemoteController`, program folder
+`<ProgramFilesDir>\Predator` (`predator-service.exe`, `predator-tray.exe`), data folder
+`%ProgramData%\Predator`, tray autostart value `PredatorTray` under
+`HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Run`, log `predator.log`. `legacy::detect` looks
+for exactly these (read-only); `legacy::migrate` then stops and deletes the old service (an error
+here stops setup with the old service intact), stops the old tray processes (image check), deletes
+the Run value, renames the old data folder to `%ProgramData%\Vigil` when that does not exist yet
+and the old one is trusted (same volume, so the protected ACL stays; the DPAPI machine-scope token
+stays readable; token, users, settings, history and the saved audit policy move along) and
+renames `predator.log[.N]` to `vigil.log[.N]`, then removes the old program folder
+(`remove_install_dir`). The logon audit policy is left as it is; the saved original is restored
+when this version is uninstalled. `uninstall-app` runs the same takeover first when it finds
+leftovers of 1.x, so they are removed too.
 
 ### Management menu (`menu.rs`)
 ```
-Vigil 1.0.0 - installed
-  Service: Running | Bot: @YourPcBot | Telegram users: 2
-  Installed in C:\Program Files\Predator (version 1.0.0)
+  ┌────────────────────────────────────────────────────────────────┐
+  │  VIGIL  ·  Manage                                      v2.0.0  │
+  │  Installed in C:\Program Files\Vigil  ·  version 2.0.0         │
+  └────────────────────────────────────────────────────────────────┘
 
-  1  Status
-  2  Pair a Telegram user
-  3  Telegram users (list / remove)
-  4  Change bot token
-  5  Update installed program to this version (1.0.0)
-  6  Open the bot in Telegram
-  7  Uninstall
-  0  Exit
+    Service       ● Running
+    Bot           @YourPcBot
+    Telegram users 2 paired
+
+    [1]  Status
+    [2]  Pair a Telegram account
+    [3]  Telegram users (list / remove)
+    [4]  Change the bot token
+    [5]  Open the bot in Telegram
+    [6]  Uninstall Vigil
+    [0]  Exit
+
+  ► Choose an option:
 ```
-* **1** `status` plus program/data folders and the Tailscale advice.
-* **2** asks "Make this account an Admin (can also remove users)?", then `pair_interactive`
-  (through the running service, §6).
-* **3** lists the accounts; typing an id (and confirming) removes it (`users remove`).
-* **4** the token dialog of the wizard; the token is stored and the running service can be
-  restarted to use it. Paired accounts stay authorized; with a token of a different bot every
-  account has to open the new bot and press Start once.
-* **5** is offered only when the running file differs from the installed one (path and SHA-256
-  compared): *Update with rollback* below.
-* **6** opens `https://t.me/<bot>` in the signed-in user's browser through Explorer.
-* **7** *Uninstall* below; asks whether the data folder is deleted too.
+The options are numbered without gaps (`menu_items`): when the running file differs from the
+installed one, `[6] Update the installed program to <version>` is inserted (with a note above the
+list) and Uninstall becomes `[7]`. `0`, `q` and `exit` leave the menu.
+* **Status**: service state (and PID), version, running time, Telegram connection and bot,
+  sign-in alerts (monitor state), Telegram users, tray icon, a Tailscale summary, program and
+  data folders; a dry-run note when it applies.
+* **Pair a Telegram account** asks "Make this account an Admin (can also remove users)?", then
+  `pair_interactive` (through the running service, §6).
+* **Telegram users** lists the accounts; typing an id (and confirming) removes it (`users remove`).
+* **Change the bot token**: the token dialog of the wizard; the token is stored and the running
+  service can be restarted to use it. Paired accounts stay authorized; with a token of a different
+  bot every account has to open the new bot and press Start once.
+* **Open the bot in Telegram** opens `https://t.me/<bot>` in the signed-in user's browser through
+  Explorer (below).
+* **Update** is offered only when the running file differs from the installed one (path and
+  SHA-256 compared, or the installed file is missing): *Update with rollback* below.
+* **Uninstall Vigil**: *Uninstall* below.
 
 `--yes` on an installed PC: update when the running file differs, store `--token-file` (and
 restart a running service), authorize `--telegram-id` as Admin, then print the status.
@@ -923,73 +1039,118 @@ restart a running service), authorize `--telegram-id` as Admin, then print the s
 * `prepare_install_dir` refuses a folder that is not absolute, a drive root or top-level folder, a
   system folder (Windows, System32, Program Files itself, ProgramData, the user profile folders),
   a junction or symbolic link, or an existing folder holding files that are not Vigil's (no
-  Vigil executable or leftover in it). A new folder is created atomically with
+  Vigil executable, 1.x executable or leftover in it). A new folder is created atomically with
   `INSTALL_DIR_SDDL` =
   `O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)(A;OICI;RC;;;OW)`
-  (SYSTEM + Administrators full, Users read/execute, OWNER RIGHTS only READ_CONTROL); an existing
-  one gets the same owner and protected DACL. Afterwards nobody but SYSTEM and administrators may
-  be able to write to it and the DACL must be protected, otherwise setup stops.
-* Before installing, loadable modules (`.dll/.ocx/.cpl/.local/.manifest` — Vigil ships none) and
-  leftovers of interrupted runs are removed from the folder (`clean_dir`).
-* Images: the service image is this executable's own bytes; the tray is the embedded copy,
-  verified against the SHA-256 recorded at build time before anything is written.
+  (SYSTEM + Administrators full, Users read/execute — the tray runs from it in the user's
+  session — OWNER RIGHTS only READ_CONTROL); an existing one gets the same owner and protected
+  DACL. Afterwards nobody but SYSTEM and administrators may be able to write to it and the DACL
+  must be protected, otherwise setup stops.
+* Before installing, loadable modules (`.dll/.ocx/.cpl/.local/.manifest` — Vigil ships none),
+  leftovers of interrupted runs and files of the old PowerShell installer are removed from the
+  folder (`clean_dir`).
+* Image (`Images::load`): this executable's own bytes (must start with `MZ`).
 * `stage`: a file that already has exactly the expected bytes stays (`Unchanged`); otherwise a
-  new `<name>.new-<8 hex>` is created inside the protected folder (so it gets its ACL) with
+  new `Vigil.exe.new-<8 hex>` is created inside the protected folder (so it gets its ACL) with
   `create_new`, written, `fsync`ed, read back and its SHA-256 compared. `commit`: the current file
-  is renamed to `<name>.old-<8 hex>` (a running program can be renamed, not overwritten), the new
-  copy takes its name; renames are retried briefly (an antivirus scanner may hold a fresh file).
-  `finish` deletes the `.old` file, or — when it is still in use — schedules it for deletion at
-  the next restart (`MoveFileExW(MOVEFILE_DELAY_UNTIL_REBOOT)`). `rollback` restores the previous
-  file.
+  is renamed to `Vigil.exe.old-<8 hex>` (a running program can be renamed, not overwritten), the
+  new copy takes its name; renames are retried briefly (an antivirus scanner may hold a fresh
+  file). `finish` deletes the `.old` file, or — when it is still in use — schedules it for
+  deletion at the next restart (`MoveFileExW(MOVEFILE_DELAY_UNTIL_REBOOT)`). `rollback` restores
+  the previous file.
 
 ### Update with rollback (`actions.rs`)
 1. `install::check_program_files` on the installed folder: an unprotected folder is not updated.
-2. Stage service and tray; both unchanged → "already this version".
-3. Stop the service (40 s; failure → discard, abort) and every `predator-tray.exe` whose image is
-   exactly the installed tray (image check and termination on the same process handle).
-4. Commit the service, then the tray; a failed commit rolls back and restarts the previous
-   version.
-5. `install::register` with the new version's configuration, then start the service (40 s).
-6. The new version does not start: if the old one was running, stop the pending start, roll both
-   files back, start the previous version and report the failure; if it was not running before
+2. Stage `Vigil.exe`; unchanged → "already this version".
+3. Stop the service (40 s; failure → discard, abort) and every tray icon running from the
+   installed `Vigil.exe` (`stop_installed_trays`: same image name, image path checked and the
+   process terminated on the same handle; this process is never stopped).
+4. Commit; a failed commit starts the previous version again (when it was running).
+5. `install::register` with the new version's configuration (failure actions, audit policy,
+   *Installed apps* entry with the new version), then start the service (40 s). The service starts
+   the tray again (§8); setup waits for it like step 5 of the wizard.
+6. The new version does not start: if the old one was running, stop the pending start, roll the
+   file back, start the previous version and report the failure; if it was not running before
    either, the update stays (with a warning).
-7. Success: the `.old` files are deleted (or scheduled), the tray is started again.
+7. Success: the `.old` file is deleted (or scheduled).
 
-### Uninstall (menu 7)
-`install::uninstall_steps` (stop and delete the service, remove the Run value, restore the audit
-policy, optionally delete the data folder). Only when the service registration is gone: stop the
-installed trays and `remove_install_dir`, which deletes only Vigil's own files —
-`predator-service.exe`, `predator-tray.exe` and `.new-*` / `.old-*` leftovers, and in a dedicated
-folder named `Vigil` also Vigil's README, `assets\predator*.ico` and `docs\*.md`. It never
-follows junctions or symbolic links, never descends into folders it does not know, removes the
-folder only when it is empty and lists what it kept. Files in use are renamed to `.old-<hex>` and
-deleted at the next restart. A folder that does not look like Vigil's is refused.
+### *Installed apps* entry (`install.rs`)
+`install::register` writes `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Vigil`
+(`paths::UNINSTALL_KEY`, `uninstall_entry`): `DisplayName` and `Publisher` `Vigil`,
+`DisplayVersion`, `DisplayIcon` `<dir>\Vigil.exe,0`, `InstallLocation`, `InstallDate`
+(`YYYYMMDD`), `UninstallString` `"C:\Program Files\Vigil\Vigil.exe" uninstall-app`,
+`URLInfoAbout`/`HelpLink` (the repository), `EstimatedSize` (KB), `NoModify` = `NoRepair` = 1.
+So Vigil appears in Settings → Apps → Installed apps (and Programs and Features), and its
+*Uninstall* button runs `uninstall-app`. Every `install`/update refreshes it; `uninstall` deletes
+it.
+
+### Uninstall (`uninstall-app`, menu option, tray menu)
+Three entry points run the same code: *Installed apps* (the `UninstallString`), the tray menu item
+**Uninstall Vigil…** (`ShellExecuteW("runas", <its own Vigil.exe>, "uninstall-app")`, §10) and the management menu's **Uninstall Vigil**. `Vigil.exe uninstall-app [--yes]`
+(`setup::run_uninstall_app`) refuses `--data-dir` and elevates itself exactly like setup (console
+hidden during the UAC prompt). Elevated, it finds the program folder (the registered service's,
+else the folder of this file when it holds `Vigil.exe`, else the default), and:
+* nothing installed and no 1.x leftovers → "Vigil is not installed on this PC." (a stale
+  *Installed apps* entry is deleted);
+* otherwise `menu::confirm_uninstall`: explains what is removed, asks `Uninstall Vigil? [y/N]`
+  and then `Also delete the bot token, Telegram users, settings and logs? (No keeps them) [Y/n]`
+  — the data folder is deleted by default; `--yes` asks nothing and deletes it;
+* leftovers of 1.x are taken over first (above), so they go too;
+* `menu::finish_uninstall` → `MenuEnv::uninstall` (`actions.rs`): the current directory moves to
+  System32 (nothing of this process may keep the folder open);
+  `install::uninstall_steps` (stop and delete the service, delete the *Installed apps* entry and a
+  1.x Run value, restore the audit policy, optionally delete the data folder, §8). Only when the
+  service registration is gone: stop the installed trays (`stop_installed_trays`; a tray icon that
+  started this uninstall stops too) and `remove_install_dir`, which deletes only Vigil's own files
+  — `Vigil.exe`, the 1.x executables and `.new-*` / `.old-*` leftovers, and in a dedicated folder
+  (named `Vigil` or like the 1.x folder, or written by the old installer) also that installer's
+  README, scripts, manifest, `assets\` icons and `docs\*.md`. It never follows junctions or
+  symbolic links, never descends into folders it does not know, removes the folder only when it
+  is empty and lists what it kept. Files in use are renamed to `.old-<hex>` and deleted at the
+  next restart.
+* When the uninstall runs from the installed `Vigil.exe` itself (Installed apps, tray), that file
+  is still in use: it is renamed to `.old-<hex>`, and when nothing else is left in the folder
+  (`only_leftovers`) a hidden `cmd.exe` from System32 (`CREATE_NO_WINDOW`, started in System32)
+  waits about 3 s and then deletes the leftover file and the empty folder (`delete_after_exit`;
+  paths with characters `cmd` would interpret are refused). A file still in use at that moment
+  stays scheduled for deletion at the next restart.
+
+The result is "Vigil was removed from this PC." — or a warning (for example: the audit policy was
+not restored) and "Vigil was removed, but see the warning above." The command-line `uninstall`
+(§8) only removes the service and keeps the program files.
 
 ### Acting as the signed-in user (`desktop.rs`)
-The elevated setup never starts the tray or a browser elevated. It hands the target (installed
-tray path or an `https://t.me/...` link) to `explorer.exe` from the Windows directory, which passes
-it to the shell already running in the session, so it starts as the signed-in user at normal
-integrity. This is done only when an Explorer shell runs in the same session and belongs to the
-same account as the setup process; otherwise it is skipped (the tray then starts at the next
-sign-in through the Run value). A tray start is confirmed by finding a `predator-tray.exe` with the
-installed image in this session within 6 s.
+The elevated setup never starts a browser or the Tailscale app elevated. It hands the target (an
+`https://` link — the bot chat, the Tailscale download or sign-in page — or the installed
+`tailscale-ipn.exe`) to `explorer.exe` from the Windows directory, which passes it to the shell
+already running in the session, so it starts as the signed-in user at normal integrity. This is
+done only when an Explorer shell runs in the same session and belongs to the same account as the
+setup process; otherwise it is refused with the reason (and the link is shown to open by hand).
+The tray icon is not started by setup at all: the service starts it (§8), and setup only waits
+for it (`wait_for_tray`).
 
 ### DLL-planting hardening
 The release file is typically started — and elevated — from a download folder, where a planted
 `version.dll` or similar would otherwise run as administrator:
 * `main_entry` first calls `SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32)`: DLLs loaded
   later by name (delay-loaded imports, on-demand system DLLs) come from System32 only.
-* The service image is linked with `/DEPENDENTLOADFLAG:0x800` (`LOAD_LIBRARY_SEARCH_SYSTEM32`
+* The program is linked with `/DEPENDENTLOADFLAG:0x800` (`LOAD_LIBRARY_SEARCH_SYSTEM32`
   for the static imports, honoured since Windows 10 1607), so even imports that are not KnownDLLs
   (secur32, crypt32, iphlpapi, wevtapi, …) never come from the executable's folder.
-* `shell32.dll` is delay-loaded: only setup's `ShellExecuteExW("runas")` needs it, so it is never
-  mapped into the running service.
+* `shell32.dll` is delay-loaded: only setup's `ShellExecuteExW("runas")` (and the tray's
+  `ShellExecuteW`) need it, so it is never mapped into the running service. The same holds for
+  `user32.dll` and `imm32.dll` (tray, lock helper and setup console only).
 * `install` and setup refuse to register a service whose folder contains loadable modules, and
   setup removes them from the program folder (above).
 
 ## 10. Tray
 
-GUI-subsystem, single instance per session (named mutex `Local\PredatorRemoteControllerTray`). A
+`Vigil.exe tray` (`tray::main_entry`, the same program file as the service; `--lock` and `tray`
+are recognised in `app_main` before anything else, §4). The service starts it in the owner's
+sessions, as that user, not elevated, detached without a console (§8); a tray started from a
+terminal releases it at once (`FreeConsole`). There is no autostart entry; a tray closed with
+*Exit Tray Application* comes back at the next sign-in or service start. Single instance per
+session (named mutex `Local\VigilTray`): a second start exits at once. A
 hidden top-level tool window (not message-only, so the `TaskbarCreated` broadcast reaches it) +
 `Shell_NotifyIconW` (NOTIFYICON_VERSION_4, re-add on `TaskbarCreated`). Icons from resources:
 id 1 = normal, id 2 = service-stopped variant. Tooltip, e.g.
@@ -1032,7 +1193,8 @@ Event-driven refresh (`tray/watch.rs`, decisions in `tray/model.rs`):
   expired (balloon), became invalid (balloon), was replaced by another code (silently), or 30 s
   after the expiry when the service does not answer. No timer runs otherwise.
 
-Footprint: `ImmDisableIME(-1)` at start (linked `raw-dylib` from `imm32`; the tray takes no text
+Footprint: `ImmDisableIME(-1)` at start (linked `raw-dylib` from the delay-loaded `imm32`, so
+the service never maps it; the tray takes no text
 input, so the IME / Text Services Framework is never loaded; measured: about 0.1–0.2 MB less
 private memory and 0.8–1.4 MB less working set). The tray trims its working set after start-up,
 after each menu or dialog, and after a periodic refresh when the last trim is at least 5 min old.
@@ -1055,14 +1217,18 @@ Disable|Enable Tailscale
 Feature Settings ▸             (all 10 features by name with check marks)
 ───────────
 Start Service (admin)…         (only while stopped/paused/unknown; greyed when not installed;
-                                ShellExecute "runas" <exe dir>\predator-service.exe start)
+                                ShellExecute "runas" <this Vigil.exe> start)
 Restart Service                (always listed; greyed unless running; IPC RestartService)
+───────────
+Uninstall Vigil…               (ShellExecute "runas" <this Vigil.exe> uninstall-app: an elevated
+                                console explains, asks and removes everything, this tray included;
+                                §9)
 Exit Tray Application
 ```
 The pairing dialog says that the first account becomes an Admin, that other accounts get the role
 User, and that whoever sends the code first gets access (Ctrl+C copies the dialog text).
-`--lock` argument → call `LockWorkStation()` and exit with 0 or the Win32 error (session helper,
-no window, no mutex).
+`Vigil.exe --lock` → `tray::lock_main`: `LockWorkStation()` and exit with 0 or the Win32 error
+(session helper started by the service in each active session for `/lock`; no window, no mutex).
 
 ## 11. Login monitor (event log)
 
@@ -1090,6 +1256,13 @@ Code: `monitor/mod.rs` (engine, `Supervisor`), `monitor/eventlog.rs` (wevtapi wr
   account that is signed in and was not locked since its reported logon is a re-verification and
   is ignored. 4800 (locked), 4802 (screen saver) and a reported logoff end that state, with a
   12-hour safety net.
+* One sign-in, one alert after Windows' automatic restart sign-on (ARSO, "use my sign-in info to
+  automatically finish setting up after an update or restart"): Windows signs the account in at
+  boot and locks it seconds later, and the person then unlocks it. A fresh sign-in (4624 type
+  2/11, not an unlock) is therefore held back (`HeldEvent`, like a console disconnect during an
+  RDP takeover) for `AUTO_SIGN_IN_HOLD_SECS` = 20 s; a 4800/4802 lock of the same account within
+  that time drops it, and only the unlock is reported (method "Unlock"). Otherwise the held alert
+  is released when the hold expires (the monitor's next deadline, §2) or at stop.
 * OpenSSH (`ssh.rs`): only the `payload` field is parsed — `Accepted <method> for <user> from
   <ip> …`, `Failed …`, `Invalid user …`, MaxAuthTries lines (in `OpenSSH/Admin`, read by a second,
   independent subscription), disconnects and post-authentication connection ends; `user: …`
@@ -1097,7 +1270,7 @@ Code: `monitor/mod.rs` (engine, `Supervisor`), `monitor/eventlog.rs` (wevtapi wr
 
 ### Live performance (`/performance`, `sys/perf.rs`)
 
-* **On demand only.** `SystemActions::performance` runs `predator-service.exe perf-helper`
+* **On demand only.** `SystemActions::performance` runs `Vigil.exe perf-helper`
   through `process::run_with_timeout_capped`: a hidden child in a kill-on-close job, with a
   12 s timeout and a 64 KB output cap. The helper takes two snapshots one second apart, prints
   one JSON line (`PerfReport`) and exits. The service only parses and re-validates that line
@@ -1215,11 +1388,11 @@ chat with the bot, and what one user does never deletes anything in another user
   (menus, screens, results, confirmations, errors, hints, the pairing reply — an edit keeps the
   message id), every message a paired user sends in their private chat (commands, text, the
   `/pair` message), and delivered `System` notifications in each recipient's chat
-  (`is_ephemeral_kind` is true only for `NotificationKind::System`): `VIGIL ONLINE`,
-  `VIGIL GOING OFFLINE`, `VIGIL RESUMED`, `FEATURE CHANGED`, `AUDIT POLICY INSUFFICIENT`,
-  `LOGIN MONITOR GAP`.
+  (`is_ephemeral_kind` is true only for `NotificationKind::System`): *Vigil Online*,
+  *Vigil Going Offline*, *Vigil Resumed*, *Feature Changed*, *Audit Policy Insufficient*,
+  *Login Monitor Gap*.
 * **Never tracked** (kept forever): `Login`, `Logout`, `FailedLogin` (including
-  `FAILED LOGIN ALERTS SUPPRESSED`), `SshLogin`, `SshFailed`, `SshLogout`, `Security` (unauthorized
+  *Failed Login Alerts Suppressed*), `SshLogin`, `SshFailed`, `SshLogout`, `Security` (unauthorized
   access attempts, security log cleared, new account paired, account removed).
 * **Deletion paths**
   1. *New message of a user* (`Bot::on_message`): `note_previous` first releases expired
@@ -1257,7 +1430,7 @@ chat with the bot, and what one user does never deletes anything in another user
   read through `AppContext::auto_clean_after() -> Option<u64>` (`None` = off) whenever they are
   needed, so they apply as soon as the service has the changed `settings.json` (settings reload or
   restart).
-* **Not covered**: the `⛔ Access denied` replies to strangers (they are not in a paired chat) and
+* **Not covered**: the `Access denied` replies to strangers (they are not in a paired chat) and
   the messages exchanged by the command line's direct pairing (no janitor runs there) stay.
 
 ## 13. Tailscale management
@@ -1305,7 +1478,7 @@ this work before anyone signs in (setup recommends it).
   5. success = service stopped, no `tailscaled.exe`, app not running.
 * **Status**: `tailscale status --json --peers=false` (15 s); `TailscaleStatus.app_running` comes
   from one process snapshot (no CLI call); the Telegram screen shows `App: 🟢 Running` /
-  `App: ⚪ Not running`. The tray's refreshes (§10) never start the CLI; setup only reads the
+  `App: Not running`. The tray's refreshes (§10) never start the CLI; setup only reads the
   status.
 * **Measured on an installed service:** `down` closed app and service in about 2 s; `up` started
   service and app and reached `Running` in about 6 s. Worst case with every time limit reached:
@@ -1315,7 +1488,7 @@ this work before anyone signs in (setup recommends it).
 
 Code: `logging.rs`.
 
-* `predator.log` (1 MiB + 1 backup) and `security.log` (1 MiB + 3 backups); every line is
+* `vigil.log` (1 MiB + 1 backup) and `security.log` (1 MiB + 3 backups); every line is
   token-redacted. Security lines are written to both files.
 * **Cost of a suppressed line**: the `log_*!` macros first ask `logging::level_enabled` (one
   relaxed atomic load of `MIN_LEVEL`) and only then evaluate their arguments and format them
@@ -1404,8 +1577,8 @@ registry only — no WinHTTP call, so `winhttp.dll` stays unloaded:
 
 | Condition | Start on | Automatic switching |
 |---|---|---|
-| `PREDATOR_HTTP_TRANSPORT=direct` | direct | none (for diagnostics) |
-| `PREDATOR_HTTP_TRANSPORT=winhttp` | WinHTTP, `DEFAULT_PROXY` mode (`AUTOMATIC_PROXY` when only the Internet Settings name a proxy/PAC) | never back to direct; `DEFAULT_PROXY` may still move to `AUTOMATIC_PROXY` |
+| `VIGIL_HTTP_TRANSPORT=direct` | direct | none (for diagnostics) |
+| `VIGIL_HTTP_TRANSPORT=winhttp` | WinHTTP, `DEFAULT_PROXY` mode (`AUTOMATIC_PROXY` when only the Internet Settings name a proxy/PAC) | never back to direct; `DEFAULT_PROXY` may still move to `AUTOMATIC_PROXY` |
 | a static WinHTTP proxy in `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Internet Settings\Connections\WinHttpSettings` (`netsh winhttp set proxy`) | WinHTTP, `DEFAULT_PROXY` | may move to `AUTOMATIC_PROXY` |
 | a manual proxy or PAC URL in the Internet Settings that apply to the process: `HKCU` (for the service: LocalSystem's own hive), or `HKLM` when the policy `ProxySettingsPerUser = 0` makes them machine-wide; binary `DefaultConnectionSettings` or the plain `ProxyEnable`+`ProxyServer` / `AutoConfigURL` values | WinHTTP, `AUTOMATIC_PROXY` | none (last step) |
 | anything else | direct | may move to WinHTTP `AUTOMATIC_PROXY` |
@@ -1494,9 +1667,9 @@ long poll on a dead connection ends at its 65 s receive limit.
 
 ### Diagnostics
 `HttpClient::transport_name()` → `direct (SChannel)`, `WinHTTP (default proxy)` or
-`WinHTTP (automatic proxy)`. Shown by `predator-service status` (`HTTPS transport:`, from the
+`WinHTTP (automatic proxy)`. Shown by `Vigil.exe status` (`HTTPS transport:`, from the
 running service over IPC), by `selftest` (`Telegram HTTP transport:`, the CLI's own client, §8)
-and in `predator.log` (start decision, switch, failed trials). `DirectClient` also counts the
+and in `vigil.log` (start decision, switch, failed trials). `DirectClient` also counts the
 connections opened and reused (used by the live tests).
 
 ### Tests
@@ -1515,11 +1688,11 @@ Measured on a Windows 11 x64 PC, both services idle, both monitors on:
 
 | Process | Private bytes | Working set | Wake-ups | CPU | Handles |
 |---|---|---|---|---|---|
-| `predator-service.exe` | ≈ 2.4 MB | ≈ 3.3 MB (avg) | ≈ 5 per minute | ≈ 18.5 M cycles per 10 min (effectively 0 %) | ≈ 245 |
-| `predator-tray.exe` | | | ≈ 5.7 per minute | | |
+| `Vigil.exe (service)` | ≈ 2.4 MB | ≈ 3.3 MB (avg) | ≈ 5 per minute | ≈ 18.5 M cycles per 10 min (effectively 0 %) | ≈ 245 |
+| `Vigil.exe tray` | | | ≈ 5.7 per minute | | |
 
-`scripts/measure.ps1` samples CPU time, private bytes, working set, threads and handles of the
-installed service and tray (read-only; it changes nothing).
+`scripts/measure.ps1` samples CPU time, private bytes, working set, threads and handles of the installed service and of
+every tray icon (`Vigil.exe` in a user session) (read-only; it changes nothing).
 
 ### Where idle cost comes from
 Vigil's own threads block in the kernel (§2). In a WinHTTP-based build the largest idle cost
@@ -1539,7 +1712,7 @@ remaining techniques remove smaller, steady costs.
 | Queue | Coalesced acks and delivery marks; synchronous, durable pushes; buffer shrink after bursts | `notify/queue.rs`, `service/sender.rs` |
 | Logging | Level check before formatting | §14; `logging.rs` |
 | Tray | `ImmDisableIME`; SCM notifications instead of a polling timer; 5 min safety refresh; `ipc::request_to_pid`; pairing check only while its own code is active | §10; `tray/` |
-| Build | `opt-level = "z"`, fat LTO, `codegen-units = 1`; delay-loaded DLLs; static CRT; the embedded tray stays in the read-only data section | §18; `Cargo.toml`, `build.rs` |
+| Build | `opt-level = "z"`, fat LTO, `codegen-units = 1`; delay-loaded DLLs (the window-manager DLLs too, so the service never maps them); static CRT | §18; `Cargo.toml`, `build.rs` |
 
 ### Working-set trim rules (`TrimPolicy`)
 * Consulted only at quiet points of the poller loop — after a `getUpdates` cycle that returned no
@@ -1593,36 +1766,38 @@ remaining techniques remove smaller, steady costs.
 
 ## 18. Assets and build
 
-* **Icons**: `examples/icongen.rs` renders an original Vigil logo (anti-aliased vector shapes,
-  no external art) to `assets/predator.ico` (16,20,24,32,40,48,64,128,256; PNG-compressed frames
-  via `miniz_oxide`, a dev-dependency only) and `assets/predator-off.ico` (greyscale + red status
-  dot; 16–48).
+* **Icons**: `cargo run --example icongen` (`examples/icongen.rs`) renders the original Vigil
+  logo — a watchful eye on a shield: blue shield, white eye with an amber iris — from code only
+  (signed-distance shapes, 8×8 supersampling, no external art or fonts) to `assets/vigil.ico`
+  (16, 20, 24, 32, 40, 48, 64, 128, 256 px) and `assets/vigil-off.ico` ("service stopped": grey
+  shield, closed eye; 16–48 px), plus the previews `assets/vigil-256.png` and
+  `assets/vigil-off-48.png`. The 16–32 px frames use hand-hinted geometry so they stay crisp in
+  the notification area. Every frame is a 32-bit PNG; only the DEFLATE step uses `miniz_oxide`
+  (a dev-dependency, never linked into the release binary). `cargo test --example icongen`
+  checks the icons against the `.res` writer of `build.rs`.
 * **Resources**: `build.rs` writes `.res` files directly (RT_ICON/RT_GROUP_ICON, RT_VERSION,
-  RT_MANIFEST — no rc.exe) and links them with `cargo:rustc-link-arg-bin=<bin>=<path.res>`. A
+  RT_MANIFEST — no rc.exe; original file name `Vigil.exe`) and links them with
+  `cargo:rustc-link-arg-bin=vigil=<path.res>`. A
   missing icon only produces a warning (so `icongen` can bootstrap); a corrupt one is an error.
-* **Linker options for `predator-service`**: `/DELAYLOAD:<dll>` for the 12 DLLs in
+* **Linker options for `vigil`**: `/DELAYLOAD:<dll>` for the 14 DLLs in
   `DELAY_LOAD_DLLS` (§1), `/IGNORE:4199` (a delay-loaded DLL without imports in a test harness is
   informational only), `/DEPENDENTLOADFLAG:0x800` (§9) and `delayimp.lib`.
-* **`embed-tray`** feature: see §9. `build.rs` re-runs when `PREDATOR_EMBED_TRAY` or the tray
-  file changes.
 * **Release profile** (`Cargo.toml`): `opt-level = "z"` (measured smaller than `"s"`: about
   232 KB less service image and 0.2 MB less working set; the service is I/O bound, so the slower
   code paths do not matter), fat LTO, `codegen-units = 1`, `strip = true`, no debug info,
   `incremental = false`, and `panic = "unwind"` on purpose (crash isolation, §5 and §17).
-  `.cargo/config.toml` links the C runtime statically (`+crt-static`), so neither executable needs
+  `.cargo/config.toml` links the C runtime statically (`+crt-static`), so `Vigil.exe` does not need
   `VCRUNTIME140.dll`; the Universal CRT ships with Windows 10/11.
 * **Toolchain**: Windows 10/11 x64, Rust stable with the MSVC target (1.88 or newer), Visual
   Studio Build Tools with "Desktop development with C++" (MSVC + Windows SDK).
 * **`scripts/build.ps1`** (`-OutDir DIR`, `-SkipChecks`; honours `CARGO_TARGET_DIR`): runs, in
   order, `cargo fmt --all -- --check`, `cargo check --all-targets`, `cargo test --all-targets`,
-  `cargo clippy --all-targets -- -D warnings` (skipped with `-SkipChecks`), then
-  `cargo build --release --target x86_64-pc-windows-msvc --bin predator-tray` and
-  `cargo build --release --target x86_64-pc-windows-msvc --bin predator-service --features
-  embed-tray` with `PREDATOR_EMBED_TRAY` set to that tray. It writes `dist\` (default; a different
-  `-OutDir` must be a plain, empty or previously generated folder):
-  `Vigil.exe`, `README.md`, `LICENSE` and `SHA256SUMS.txt`, and verifies the
-  result: `version` prints the Cargo version, `help` works, and the tray written by the hidden
-  `extract-tray` diagnostic is byte-identical to the tray that was built. Nothing is installed.
+  `cargo clippy --all-targets -- -D warnings` (skipped with `-SkipChecks`), then one
+  `cargo build --release --target x86_64-pc-windows-msvc --bin vigil`. It writes `dist\`
+  (default, recreated; a different `-OutDir` must be a plain, empty or previously generated
+  folder): `Vigil_<version>.exe` (the whole program), `README.md`, `LICENSE` and
+  `SHA256SUMS.txt` (SHA-256 of every file in the folder), and verifies the result: `version`
+  prints the Cargo version and `help` works. Nothing is installed and no service is touched.
 * **`scripts/test.ps1`** runs the tests (`-Ignored` adds the live `#[ignore]` tests);
   **`scripts/measure.ps1`** measures the installed processes (§17).
 * **CI**: `.github/workflows/ci.yml` runs `scripts/build.ps1` on `windows-latest` for pushes to
@@ -1668,14 +1843,13 @@ of a paired user, and Telegram itself.
 
 ### Program folder and binaries
 * A LocalSystem service binary must not be modifiable by non-admins. Setup creates
-  `<ProgramFilesDir>\Predator` atomically with `INSTALL_DIR_SDDL` or takes an existing Vigil
+  `<ProgramFilesDir>\Vigil` atomically with `INSTALL_DIR_SDDL` or takes an existing Vigil
   folder over (owner Administrators + protected DACL), refuses system folders, junctions and
   folders of other programs, and verifies the result (§9). The Program Files location comes from
   HKLM, which only administrators can change.
 * Files are written as `.new-<hex>` inside the protected folder (so they get its ACL), read back
-  and compared by SHA-256 with the image in memory, and only then renamed into place. The tray
-  image is checked against the SHA-256 recorded at build time. Loadable modules next to the
-  executables are removed.
+  and compared by SHA-256 with the image in memory (this process's own bytes), and only then
+  renamed into place. Loadable modules next to the executable are removed.
 * `install::check_program_files` independently refuses to register (or update) the service when
   its folder or executables can be written by non-admins or when loadable modules
   (`.dll/.ocx/.cpl/.local/.manifest`) sit next to the exe.
@@ -1684,13 +1858,18 @@ of a paired user, and Telegram itself.
 
 ### Setup and DLL planting
 * DLL search restricted to System32 for on-demand loads (`SetDefaultDllDirectories`) and for the
-  static imports (`/DEPENDENTLOADFLAG:0x800`); `shell32` delay-loaded and used only by setup (§9).
+  static imports (`/DEPENDENTLOADFLAG:0x800`); `shell32`, `user32` and `imm32` delay-loaded and
+  used only by setup and the tray (§9).
 * The elevated relaunch passes only `setup`, `--invoking-sid`, an absolute `--token-file` path,
-  `--telegram-id`, `--yes` and `--verbose`; the elevated side validates the SID (never
-  LocalSystem). The token never appears on a command line.
-* The elevated setup starts the tray and browser links only through the signed-in user's own shell
-  (`explorer.exe`), never elevated; it stops only `predator-tray.exe` processes whose image is
-  exactly the installed tray, checked on the same process handle that is terminated.
+  `--telegram-id`, `--yes` and `--verbose` (for `uninstall-app`: only `uninstall-app`, `--yes`
+  and `--verbose`); the elevated side validates the SID (never LocalSystem). The token never
+  appears on a command line.
+* The elevated setup opens browser links and the Tailscale app only through the signed-in user's
+  own shell (`explorer.exe`), never elevated. The tray icon is started by the service with the
+  session user's own token, not elevated, and only in the tray owner's sessions (§8). Setup and
+  `uninstall-app` stop only `Vigil.exe` processes whose image is exactly the installed program
+  (and, during a takeover, the 1.x tray processes), checked on the same process handle that is
+  terminated.
 
 ### Token scope
 * Decision: machine-scope DPAPI blob, protected by the file ACL (SYSTEM + Administrators), no
@@ -1699,7 +1878,7 @@ of a paired user, and Telegram itself.
   direct pairing path and `selftest`.
 * Consequence: any process that can read `token.dat` on this PC can decrypt it, so the
   data-directory trust rule is what guarantees the file was written by an administrator. The blob
-  is useless on another PC. The token is never passed on a command line (hidden prompt, stdin or a
+  is useless on another PC. The token is never passed on a command line (prompt, stdin or a
   file path), never written in plain text, and log lines are redacted.
 * A user-scope (`U`) blob still loads in the service; the direct `pair` path detects it and asks
   for the token again (`set-token`), and setup asks for a new token when the stored one cannot be
@@ -1802,7 +1981,7 @@ of a paired user, and Telegram itself.
   Settings that apply to the service name a proxy or PAC script, for a trial request, or after a
   switch (§16). A rogue WPAD or PAC answer on the local network can at worst route the traffic
   through a proxy, which still only sees a validated TLS tunnel.
-* **Who can choose the transport.** The service reads `PREDATOR_HTTP_TRANSPORT` from its own
+* **Who can choose the transport.** The service reads `VIGIL_HTTP_TRANSPORT` from its own
   environment (the system environment plus the service's `Environment` registry value) and the
   proxy configuration from `HKLM` and LocalSystem's own `HKCU` (`HKU\S-1-5-18`). With the default
   Windows ACLs all of these are writable only by SYSTEM and Administrators, so a standard user

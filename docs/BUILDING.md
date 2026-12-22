@@ -30,8 +30,8 @@ rustup component add rustfmt clippy
 ```
 
 No other tools are needed. `build.rs` writes the icons, version information and application
-manifest into the executables itself, so `rc.exe` is not required. The C runtime is linked
-statically through `.cargo/config.toml` (`+crt-static`), so the executables do not need the
+manifest into the executable itself, so `rc.exe` is not required. The C runtime is linked
+statically through `.cargo/config.toml` (`+crt-static`), so the program does not need the
 Visual C++ Redistributable.
 
 ## Get the source
@@ -57,22 +57,20 @@ The script runs these steps in order and stops at the first failure:
 | 2. Type check | `cargo check --all-targets` |
 | 3. Tests | `cargo test --all-targets` |
 | 4. Lints | `cargo clippy --all-targets -- -D warnings` |
-| 5. Tray | `cargo build --release --target x86_64-pc-windows-msvc --bin predator-tray` |
-| 6. Service with the tray inside | `cargo build --release --target x86_64-pc-windows-msvc --bin predator-service --features embed-tray`, with `PREDATOR_EMBED_TRAY` set to the tray from step 5 |
+| 5. Release build | `cargo build --release --target x86_64-pc-windows-msvc --bin vigil` |
 
 It then writes the release folder, `dist\` by default:
 
 | File | Content |
 |---|---|
-| `Vigil.exe` | The whole program in one file: service, setup and management menu, command-line tool and the embedded tray |
+| `Vigil_<version>.exe`, for example `Vigil_2.0.0.exe` | The whole program in one file: setup and management menu, service, command-line tool and tray icon. The version comes from `Cargo.toml`. |
 | `SHA256SUMS.txt` | The SHA-256 of every file in the folder, one `<hash> *<file>` line each |
 | `README.md`, `LICENSE` | Copied from the repository |
 
 Finally it checks the result:
 
-- `Vigil.exe version` must print the version from `Cargo.toml`;
-- `help` must work;
-- the tray extracted from the exe must be byte-for-byte the same as the tray built in step 5.
+- `Vigil_<version>.exe version` must print the version from `Cargo.toml`;
+- `help` must work.
 
 The script installs nothing and never touches a service. The exit code is 0 on success and the
 failing cargo exit code (or 1) otherwise. If an error has a likely fix, the script prints a hint,
@@ -82,66 +80,57 @@ such as `cargo fmt --all` or `rustup component add clippy`.
 
 | Parameter | Meaning |
 |---|---|
-| `-OutDir <folder>` | Release folder instead of `<repo>\dist`. It must be a dedicated folder: not a drive root, not the repository root, not a junction or symbolic link. The default `dist\` is recreated on every run. A different folder must be empty, or contain only the four release files. |
-| `-SkipChecks` | Only run the two release builds (steps 5 and 6) and skip formatting, check, tests and clippy. Meant for quick local iterations. |
+| `-OutDir <folder>` | Release folder instead of `<repo>\dist`. It must be a dedicated folder: not a drive root, not the repository root, not a junction or symbolic link. The default `dist\` is recreated on every run. A different folder must be empty, or contain only release files (`Vigil_*.exe`, `SHA256SUMS.txt`, `README.md`, `LICENSE`). |
+| `-SkipChecks` | Only run the release build (step 5) and skip formatting, check, tests and clippy. Meant for quick local iterations. |
 
 The script also respects `CARGO_TARGET_DIR`, and it adds `%USERPROFILE%\.cargo\bin` to `PATH` when
 cargo is installed there but not on the path.
 
-## The two-stage build: putting the tray inside the service
+## One program file
 
-The release is a single file, but the program has two executables:
+The program is a single executable, built from `src/bin/vigil.rs` (Cargo package and binary
+`vigil`). Released, it is called `Vigil_<version>.exe`; installed, it is always
+`C:\Program Files\Vigil\Vigil.exe`. The arguments decide what it does (`vigil::app_main` in
+`src/lib.rs`):
 
-- `predator-service.exe`: the service, setup, management menu and command-line tool;
-- `predator-tray.exe`: the tray icon, which runs in each user's session.
+| Started as | Role |
+|---|---|
+| `Vigil.exe` by the Service Control Manager | The Windows service |
+| `Vigil.exe` (double-click) or `Vigil.exe setup` | The setup, or the management menu when Vigil is installed |
+| `Vigil.exe <command>` | The command-line tool (`help` lists the commands) |
+| `Vigil.exe tray` | The tray icon, started by the service in the owner's session |
+| `Vigil.exe --lock` | The lock helper, started by the service in a user's session |
 
-To ship them as one file, the tray is built first and then embedded into the service:
+The libraries only the tray icon needs (`user32.dll`, `imm32.dll`, `gdi32.dll` and others) are
+delay-loaded (`DELAY_LOAD_DLLS` in `build.rs`), so the service does not load them.
 
-1. `predator-tray.exe` is built normally, **without** the `embed-tray` feature.
-2. `predator-service.exe` is built with the Cargo feature **`embed-tray`**. The environment
-   variable **`PREDATOR_EMBED_TRAY`** must hold the *full path* of the tray from stage 1.
-   - `build.rs` checks that the file is a Windows executable and computes its SHA-256 (passed on
-     as `PREDATOR_EMBED_TRAY_SHA256`).
-   - `src/service/setup/embedded.rs` includes the bytes with `include_bytes!`.
-3. During setup and updates, the program checks the embedded tray against that hash before it
-   writes `C:\Program Files\Predator\predator-tray.exe`. A damaged download is refused.
-
-The embedded bytes live in the read-only data section of the executable. They are never loaded
-into memory unless setup extracts them, so the running service does not pay for them.
-
-Use the `embed-tray` feature only with `--bin predator-service`, and build the tray without it.
-Without `PREDATOR_EMBED_TRAY`, a build with the feature fails with a clear message.
-
-## Building the binaries with cargo
+## Building with cargo
 
 The release build by hand, exactly as `build.ps1` does it:
 
 ```powershell
-cargo build --release --target x86_64-pc-windows-msvc --bin predator-tray
-$env:PREDATOR_EMBED_TRAY = (Resolve-Path .\target\x86_64-pc-windows-msvc\release\predator-tray.exe).Path
-cargo build --release --target x86_64-pc-windows-msvc --bin predator-service --features embed-tray
-Remove-Item Env:PREDATOR_EMBED_TRAY
+cargo build --release --target x86_64-pc-windows-msvc --bin vigil
+# result: target\x86_64-pc-windows-msvc\release\vigil.exe
 ```
 
-Without the embedded tray, for example during development:
+During development:
 
 ```powershell
-cargo build --release --target x86_64-pc-windows-msvc    # both binaries
-cargo build                                              # debug build, in target\debug
+cargo build                     # debug build, target\debug\vigil.exe
+cargo check --all-targets
 ```
-
-A `predator-service.exe` built without `embed-tray` still works. When it installs itself, it takes
-the tray from the `predator-tray.exe` next to it. If that file is missing, setup stops with an
-explanation.
 
 Two related notes:
 
-- **Installing a development build.** `predator-service.exe install` refuses to register the
-  service from a folder that other accounts can change, such as `target\`, because a LocalSystem
-  service must not run from there. Start the built exe without arguments instead: setup copies it
-  to `C:\Program Files\Predator` and protects the folder.
-- **Icons.** The icon files `assets\predator.ico` and `assets\predator-off.ico` are created with
-  `cargo run --example icongen`.
+- **Installing a development build.** `vigil.exe install` refuses to register the service from a
+  folder that other accounts can change, such as `target\`, because a LocalSystem service must not
+  run from there. Start the built exe without arguments instead: setup copies it to
+  `C:\Program Files\Vigil\Vigil.exe` and protects the folder.
+- **Icons.** `assets\vigil.ico` (16 to 256 px) and `assets\vigil-off.ico` (16 to 48 px, used by the
+  tray while the service is stopped), and the previews `assets\vigil-256.png` and
+  `assets\vigil-off-48.png`, are drawn from code by `cargo run --example icongen`: a blue shield
+  with an amber eye, and a grey shield with a closed eye for the stopped state. `build.rs` embeds
+  both icons into the executable.
 
 ## Console mode
 
@@ -151,7 +140,7 @@ The `console` command runs the complete service in the foreground, in a terminal
 and its settings are never touched:
 
 ```powershell
-cargo run --bin predator-service -- console --data-dir .\data
+cargo run --bin vigil -- console --data-dir .\data
 ```
 
 How it behaves:
@@ -171,8 +160,8 @@ get `409 Conflict` from Telegram, so never reuse the token of an installed copy 
 ```powershell
 New-Item -ItemType Directory -Force .\data | Out-Null
 Set-Content .\data\token.txt '123456789:AAH...'        # token of your test bot
-cargo run --bin predator-service -- set-owner --telegram-id 123456789 --data-dir .\data
-cargo run --bin predator-service -- console --data-dir .\data --token-file .\data\token.txt --stdin-commands
+cargo run --bin vigil -- set-owner --telegram-id 123456789 --data-dir .\data
+cargo run --bin vigil -- console --data-dir .\data --token-file .\data\token.txt --stdin-commands
 ```
 
 - `--token-file` reads a plain-text token. Instead, you can store an encrypted token in the folder
@@ -192,7 +181,7 @@ cargo run --bin predator-service -- console --data-dir .\data --token-file .\dat
 cargo test --all-targets
 ```
 
-This runs the unit and integration tests of the library, both binaries and the `icongen` example.
+This runs the unit and integration tests of the library, the binary and the `icongen` example.
 The tests use mocks and temporary folders. They **never** shut down, restart, sleep, hibernate,
 lock or log off the PC, never change Tailscale, and never touch an installed copy of the service.
 
@@ -206,8 +195,8 @@ cargo test --all-targets -- --include-ignored
 
 They do not change the PC's state, but two of them write test entries:
 
-- one writes a test event (source `PredatorSpinTest`) to the Application event log;
-- one makes failed SSH logins for the non-existent user `predator-spin-test` against the local
+- one writes a test event (source `VigilSpinTest`) to the Application event log;
+- one makes failed SSH logins for the non-existent user `vigil-spin-test` against the local
   `sshd`. If the service is installed, it reports these as failed SSH logins.
 
 ### `scripts\test.ps1`
@@ -218,16 +207,16 @@ They do not change the PC's state, but two of them write test entries:
 .\scripts\test.ps1 -NoSelftest   # skip the selftest
 ```
 
-After the tests, when the Vigil service is installed, the script runs its
-`predator-service.exe selftest`, which changes nothing. Run the script from an elevated PowerShell
+After the tests, when the Vigil service is installed, the script runs the installed
+`Vigil.exe selftest`, which changes nothing. Run the script from an elevated PowerShell
 so the selftest can read the protected data folder. It prints a summary table and exits with 0
 when everything passed and 1 otherwise.
 
 ## Measuring the footprint
 
 `scripts\measure.ps1` samples the **installed** service, found through the Service Control
-Manager, and every running `predator-tray.exe`. It only reads process counters and never changes
-anything:
+Manager, and every running tray icon (the same `Vigil.exe`, in the user sessions). It only reads
+process counters and never changes anything:
 
 ```powershell
 .\scripts\measure.ps1                                    # 300 s, one sample every 5 s
@@ -240,7 +229,8 @@ anything:
 | `-IntervalSeconds` | `5` | Sampling interval (1 … 3600) |
 | `-OutFile` | — | Also write the Markdown result to this file |
 
-The result is a Markdown table with these values for each process:
+The result is a Markdown table with these values for each process (`Vigil.exe (service)` and
+`Vigil.exe tray (session N)`):
 
 - the average CPU % over the run and the highest CPU % of any single interval;
 - private bytes and working set (minimum, average and maximum);
@@ -253,8 +243,8 @@ footprint. The exit code is 1 if the service is not running.
 ## Continuous integration
 
 `.github/workflows/ci.yml` runs `scripts\build.ps1` on `windows-latest` for every push to `main`,
-for every pull request and on manual start. It uploads `Vigil.exe` and
-`SHA256SUMS.txt` as a build artifact named `PredatorRemoteController-<commit>`.
+for every pull request and on manual start. It uploads `Vigil_<version>.exe` and
+`SHA256SUMS.txt` as a build artifact named `Vigil-<commit>`.
 
 ## Making a release
 
@@ -270,12 +260,12 @@ Releases are built and published by `.github/workflows/release.yml`:
    ```
 
 3. The workflow then runs on `windows-latest`:
-   - it runs `scripts\build.ps1` (all checks, tests and both builds);
-   - it checks that `Vigil.exe version` matches the tag, and fails if, for
-     example, the tag is `v1.2.0` but `Cargo.toml` says `1.1.0`;
-   - it publishes the GitHub Release `Vigil vX.Y.Z` with the assets
-     `Vigil.exe` and `SHA256SUMS.txt`. The release text comes from
-     `.github/RELEASE_NOTES.md`.
+   - it runs `scripts\build.ps1` (all checks, tests and the release build);
+   - it checks that `Vigil_X.Y.Z.exe version` matches the tag, and fails if, for example, the tag
+     is `v2.1.0` but `Cargo.toml` says `2.0.0`;
+   - it publishes the GitHub Release `Vigil vX.Y.Z` with the assets `Vigil_X.Y.Z.exe` and
+     `SHA256SUMS.txt`. The release text comes from `.github/RELEASE_NOTES.md`; update it for the
+     new version before you tag.
 
 To rebuild and publish an existing tag again, start the **Release** workflow by hand and enter the
-tag, for example `v1.0.0`.
+tag, for example `v2.0.0`.
