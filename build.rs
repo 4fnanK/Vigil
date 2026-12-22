@@ -118,31 +118,59 @@ fn run() -> Result<(), String> {
     Ok(())
 }
 
-/// DLLs that the service imports but only needs on demand, so they are delay-loaded (mapped on
-/// the first call instead of at process start). Measured on the idle service: ~0.44 MB commit and
-/// ~1.9 MB working set, of which ole32/oleaut32 (they pull in user32, gdi32, gdi32full, imm32 and
-/// win32u) are the largest share.
+/// DLLs that are mapped only on the first call into them (delay-loaded) instead of at process
+/// start. `Vigil.exe` is one program file with several roles — the service, the tray icon, the
+/// `--lock`, `ssid-helper` and `perf-helper` children, setup and the command line — and a static
+/// import is mapped (and initialised) in every one of them, whether that role calls it or not.
+/// Measured: the on-demand libraries cost the idle service ~0.44 MB commit and ~1.9 MB working
+/// set (ole32/oleaut32, which pull in user32, gdi32, gdi32full, imm32 and win32u, are the largest
+/// share); the service-only libraries cost every other role ~0.2 MB private and ~0.9 MB working
+/// set (the long-lived tray about 11 % of its private bytes).
 ///
+/// Service only — the other roles never call them:
+/// * `crypt32`, `secur32`, `ws2_32` — the direct HTTPS transport (TCP + SChannel certificate
+///   validation) and DPAPI for the bot token; `iphlpapi` — the connectivity watcher, `/network`
+///   and the Wi-Fi helper; `wevtapi` — the event-log monitor; `bcrypt` — `BCryptGenRandom`
+///   (pairing codes, tokens). The service loads these on its idle path within seconds anyway, so
+///   for it nothing changes; the tray and the helpers no longer map them at all.
 /// * `winhttp` — only the proxy fallback of the HTTPS client uses it (`net::http`); the normal
 ///   path is the direct TcpStream + SChannel transport, so on most PCs it is never loaded (and
 ///   with it neither its thread pool nor WPAD machinery).
-/// * `ole32`, `oleaut32`, `combase`, `api-ms-win-core-winrt-l1-1-0`, `wlanapi` — Wi-Fi SSID lookup
-///   (WinRT / NLM / WLAN API); since it runs in the `ssid-helper` child process, the service itself
-///   never loads them.
 /// * `powrprof` — power capabilities / sleep / hibernate; `version` — Tailscale CLI version;
 ///   `userenv` — environment block for processes started in a user session; `wtsapi32` — session
 ///   queries (status screens, lock/logout, session-change events), not used at startup.
-/// * `shell32` — only the interactive setup's elevation prompt (`ShellExecuteExW` "runas"); the
-///   service never calls it, so shell32 (and what it pulls in) is never mapped into the service.
+///
+/// Helper / tray / setup only — the service code never calls them:
+/// * `ole32`, `oleaut32`, `combase`, `api-ms-win-core-winrt-l1-1-0`, `wlanapi` — Wi-Fi SSID lookup
+///   (WinRT / NLM / WLAN API), which runs in the `ssid-helper` child process. Note that `combase`
+///   still ends up in the service: `wtsapi32` statically imports `api-ms-win-core-com` (and the
+///   WinRT API sets), so the first session query — at the latest the tray start at boot when an
+///   owner is configured — maps combase (plus winsta and shcore). Delay-loading it still keeps it
+///   out of the processes that make no session query.
+/// * `windowscodecs` — WIC image encoding for the screenshot helper. It is used through COM
+///   (`CoCreateInstance`, which loads the DLL on demand); listing it here guarantees that a free
+///   WIC function linked directly can never turn into a static import of the service.
+/// * `shell32` — only the interactive setup's elevation prompt and the tray (`Shell_NotifyIconW`,
+///   `ShellExecuteW`); the service never calls it, so shell32 (and what it pulls in) is never
+///   mapped into the service.
 /// * `gdi32` (D3DKMT GPU statistics) — only the short-lived `perf-helper` child process of
 ///   `/performance` calls it; the service never maps it (nor what it pulls in).
 /// * `user32`, `imm32` — the tray icon, the `--lock` helper and the setup window live in the same
 ///   program file; the service never calls them, so it stays without a connection to the window
 ///   manager (and the memory that costs).
 ///
-/// All of them are System32 DLLs present on every supported Windows 10/11 installation. A DLL
-/// that is not imported at all only produces a linker warning (LNK4199), never an error.
-const DELAY_LOAD_DLLS: [&str; 14] = [
+/// Deliberately static (every role needs them before or right after `main`): `kernel32`, `ntdll`,
+/// `advapi32` (registry, SCM, tokens, event source), `bcryptprimitives` (`ProcessPrng`, the
+/// standard library's random seed) and the `api-ms-win-core-synch` API set (the standard
+/// library's `WaitOnAddress` locks). `psapi` is not imported at all: the process-memory and
+/// performance queries use the kernel32 exports `K32GetProcessMemoryInfo` / `K32GetPerformanceInfo`.
+///
+/// All of them are System32 DLLs present on every supported Windows 10/11 installation, and none
+/// exports data that Vigil imports (that would fail the link with LNK1194, never at run time). A
+/// DLL that is not imported at all only produces a linker warning (LNK4199), never an error. The
+/// first call into each happens after `restrict_dll_search` (the first statement of `app_main`),
+/// so on-demand loads also search System32 only.
+const DELAY_LOAD_DLLS: [&str; 21] = [
     "winhttp.dll",
     "ole32.dll",
     "oleaut32.dll",
@@ -157,13 +185,20 @@ const DELAY_LOAD_DLLS: [&str; 14] = [
     "gdi32.dll",
     "user32.dll",
     "imm32.dll",
+    "crypt32.dll",
+    "secur32.dll",
+    "ws2_32.dll",
+    "iphlpapi.dll",
+    "wevtapi.dll",
+    "bcrypt.dll",
+    "windowscodecs.dll",
 ];
 
-/// The loader resolves the service's static imports (secur32, crypt32, iphlpapi, wevtapi, bcrypt,
-/// ... — not all of them are KnownDLLs) from System32 only (`LOAD_LIBRARY_SEARCH_SYSTEM32`),
-/// never from the folder of the executable. The release file is started — and elevated — from
-/// wherever it was downloaded, so a DLL planted next to it must not be loaded (Windows 10 1607+).
-/// On-demand loads get the same rule at run time (`SetDefaultDllDirectories` in `main_entry`).
+/// The loader resolves the remaining static imports (advapi32, bcryptprimitives, the API sets —
+/// not all of them are KnownDLLs) from System32 only (`LOAD_LIBRARY_SEARCH_SYSTEM32`), never from
+/// the folder of the executable. The release file is started — and elevated — from wherever it
+/// was downloaded, so a DLL planted next to it must not be loaded (Windows 10 1607+). On-demand
+/// (delay) loads get the same rule at run time (`SetDefaultDllDirectories` in `app_main`).
 const DEPENDENT_LOAD_FLAG: &str = "/DEPENDENTLOADFLAG:0x800";
 
 /// `/DELAYLOAD:<dll>` for every on-demand DLL plus the delay-load helper library, and the
@@ -194,30 +229,48 @@ mod delay_load_tests {
             "winhttp.dll",
             "ole32.dll",
             "oleaut32.dll",
+            "combase.dll",
             "wlanapi.dll",
             "powrprof.dll",
             "version.dll",
             "userenv.dll",
+            "wtsapi32.dll",
             "shell32.dll",
             "gdi32.dll",
+            "user32.dll",
+            "imm32.dll",
+            // service-only: the tray and the helper processes must not map them
+            "crypt32.dll",
+            "secur32.dll",
+            "ws2_32.dll",
+            "iphlpapi.dll",
+            "wevtapi.dll",
+            "bcrypt.dll",
+            // guard: the screenshot helper's WIC must never become a static import of the service
+            "windowscodecs.dll",
         ] {
             assert!(args.contains(&format!("/DELAYLOAD:{dll}")), "{dll} must be delay-loaded");
         }
-        // DLLs needed on the idle path (incl. the direct HTTPS transport: ws2_32, secur32/sspicli,
-        // crypt32) must stay static imports.
-        for dll in [
-            "kernel32.dll",
-            "advapi32.dll",
-            "wevtapi.dll",
-            "iphlpapi.dll",
-            "ntdll.dll",
-            "ws2_32.dll",
-            "secur32.dll",
-            "crypt32.dll",
-        ] {
+        // DLLs every role needs at (or right after) start must stay static imports: the standard
+        // library's runtime uses kernel32/ntdll, ProcessPrng (bcryptprimitives) and WaitOnAddress
+        // (the synch API set); advapi32 serves the registry, SCM and token calls of every role.
+        for dll in
+            ["kernel32.dll", "ntdll.dll", "advapi32.dll", "bcryptprimitives.dll", "api-ms-win-core-synch-l1-2-0.dll"]
+        {
             assert!(!args.iter().any(|a| a.eq_ignore_ascii_case(&format!("/DELAYLOAD:{dll}"))), "{dll}");
         }
         assert!(args.iter().all(|a| !a.contains(' ')));
+    }
+
+    #[test]
+    fn delay_load_list_is_well_formed() {
+        for (i, dll) in DELAY_LOAD_DLLS.iter().enumerate() {
+            // The import table names are matched as given: lowercase, with the extension.
+            assert!(dll.ends_with(".dll") && *dll == dll.to_ascii_lowercase(), "{dll}");
+            assert!(!DELAY_LOAD_DLLS[..i].contains(dll), "{dll} listed twice");
+        }
+        // psapi is not imported at all (kernel32's K32* exports are used instead).
+        assert!(!DELAY_LOAD_DLLS.contains(&"psapi.dll"));
     }
 }
 

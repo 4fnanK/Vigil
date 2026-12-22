@@ -44,7 +44,7 @@ use crate::config::{AddUserOutcome, AuthorizedUser, MAX_AUTHORIZED_USERS};
 use crate::context::AppContext;
 use crate::features::Feature;
 use crate::notify::NotificationKind;
-use crate::sys::{LockState, PowerAction, SystemActions};
+use crate::sys::{LockState, PerfView, PowerAction, SystemActions};
 use crate::util::time::now_unix;
 use crate::util::truncate_chars;
 
@@ -1009,9 +1009,9 @@ impl Bot {
             Nav::Tailscale => {
                 self.gate(Feature::TailscaleManagement).unwrap_or_else(|| ui::tailscale_screen(&sys.tailscale_status()))
             }
-            Nav::Performance => self
-                .gate(Feature::PerformanceInfo)
-                .unwrap_or_else(|| ui::performance_screen(&sys.performance(), &ctx.computer_name)),
+            Nav::Performance => self.gate(Feature::PerformanceInfo).unwrap_or_else(|| {
+                ui::performance_screen(&sys.performance_for(PerfView::Performance), &ctx.computer_name)
+            }),
             Nav::Help => {
                 let s = ctx.settings.get();
                 ui::help_screen_with(s.confirm_timeout_secs, s.stale_command_secs, ctx.auto_clean_after())
@@ -1049,7 +1049,10 @@ impl Bot {
             dry_run: self.inner.sys.is_dry_run(),
             now_unix: now_unix(),
             version: crate::VERSION.to_string(),
-            performance: ctx.settings.feature(Feature::PerformanceInfo).then(|| self.inner.sys.performance()),
+            performance: ctx
+                .settings
+                .feature(Feature::PerformanceInfo)
+                .then(|| self.inner.sys.performance_for(PerfView::Status)),
         })
     }
 

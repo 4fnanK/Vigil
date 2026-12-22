@@ -11,8 +11,8 @@
 //! * The SSID lookup never runs inside the service: the WinRT/COM/WLAN stack it loads keeps
 //!   ~1 MB private memory and several threads alive for the life of the process (measured). It
 //!   runs in a short-lived child, `<exe dir>\Vigil.exe ssid-helper` (fixed argument,
-//!   no input), started through [`process::run_with_timeout`] (hidden, kill-on-close job, 8 s
-//!   timeout). The helper ([`ssid_helper_main`]) re-resolves the Wi-Fi interface itself and
+//!   no input), started through [`process::run_with_timeout`] (hidden, kill-on-close job,
+//!   [`SSID_HELPER_TIMEOUT`]). The helper ([`ssid_helper_main`]) re-resolves the Wi-Fi interface itself and
 //!   prints one JSON line `{"ssid":string|null,"note":string|null}`.
 
 use std::net::{Ipv4Addr, Ipv6Addr};
@@ -51,9 +51,11 @@ const IF_FLAG_HARDWARE: u8 = 0x01;
 
 /// Hidden subcommand of Vigil.exe that runs [`ssid_helper_main`].
 pub const SSID_HELPER_ARG: &str = "ssid-helper";
-/// Upper bound for the helper (normally 50–300 ms including process start; a one-off 33 s stall
-/// of the first WLAN/WinRT call was observed on this machine, so never wait unbounded).
-const SSID_HELPER_TIMEOUT: Duration = Duration::from_secs(8);
+/// Upper bound for the helper. Warm runs take 50–300 ms including process start, but the first
+/// run after boot loads the whole WLAN/WinRT stack from disk: 7.99 s was measured on a cold
+/// start, right at the former 8 s limit, so the first `/network` could lose its SSID. A one-off
+/// 33 s stall of the first WLAN/WinRT call was also observed, so never wait unbounded.
+const SSID_HELPER_TIMEOUT: Duration = Duration::from_secs(15);
 /// Longest SSID / note accepted from the helper (SSIDs are ≤ 32 bytes; NLM names can be longer).
 const MAX_SSID_CHARS: usize = 64;
 const MAX_NOTE_CHARS: usize = 200;
@@ -784,6 +786,14 @@ mod tests {
 
     const NO_FLAGS: u8 = 0;
     const HW: u8 = 0x05; // HardwareInterface | ConnectorPresent (measured on real Wi-Fi and Ethernet adapters)
+
+    #[test]
+    fn ssid_helper_timeout_covers_a_cold_start() {
+        // The first helper run after boot took 7.99 s (measured): keep a wide margin above it,
+        // but stay bounded (the bot waits for the helper).
+        let secs = SSID_HELPER_TIMEOUT.as_secs();
+        assert!((15..=30).contains(&secs), "{secs} s");
+    }
 
     #[test]
     fn classification() {

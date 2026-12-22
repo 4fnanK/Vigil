@@ -290,6 +290,73 @@ pub struct SystemStatus {
     pub sessions: Vec<SessionInfo>,
 }
 
+/// Which screen asks for a performance report ([`SystemActions::performance_for`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PerfView {
+    /// The performance block of the `/status` screen.
+    Status,
+    /// The `/performance` screen.
+    Performance,
+}
+
+/// How long a performance report sampled for one screen may still be shown by the other one.
+pub const PERF_REUSE: Duration = Duration::from_secs(10);
+
+/// The last performance report and the screen that showed it last (see [`PerfCache`]).
+struct CachedPerf {
+    sampled: Instant,
+    shown_by: PerfView,
+    report: perf::PerfReport,
+}
+
+/// Reuse of one `perf-helper` run across the two screens that show it. Every sample starts a
+/// child process (~1 s, ~2 MB private and ~8 MB working set at its peak), and opening `/status`
+/// and then `/performance` (or the other way round) would otherwise run it twice within seconds.
+///
+/// A report is handed to a screen only when the OTHER screen showed it less than
+/// [`PERF_REUSE`] ago. The Refresh button of a screen sends the same request as opening it, so
+/// "the same screen again" is how a Refresh (or a repeated command) is recognised: it always
+/// samples anew. A stale entry is dropped on the next request; a failed sample is not cached.
+#[derive(Default)]
+struct PerfCache(Mutex<Option<CachedPerf>>);
+
+impl PerfCache {
+    fn get_or_sample(
+        &self,
+        view: PerfView,
+        sample: impl FnOnce() -> Result<perf::PerfReport, String>,
+    ) -> Result<perf::PerfReport, String> {
+        self.get_or_sample_with(view, &Instant::now, sample)
+    }
+
+    /// [`PerfCache::get_or_sample`] with an explicit clock (unit tests).
+    fn get_or_sample_with(
+        &self,
+        view: PerfView,
+        now: &dyn Fn() -> Instant,
+        sample: impl FnOnce() -> Result<perf::PerfReport, String>,
+    ) -> Result<perf::PerfReport, String> {
+        {
+            let mut cache = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            match cache.as_mut() {
+                Some(c) if c.shown_by != view && now().saturating_duration_since(c.sampled) < PERF_REUSE => {
+                    // shown by this screen now: its own Refresh must sample anew
+                    c.shown_by = view;
+                    return Ok(c.report.clone());
+                }
+                _ => *cache = None,
+            }
+        }
+        // sampled without holding the lock (~1 s)
+        let result = sample();
+        if let Ok(report) = &result {
+            let entry = CachedPerf { sampled: now(), shown_by: view, report: report.clone() };
+            *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(entry);
+        }
+        result
+    }
+}
+
 /// Every system operation the bot can perform. Implemented by [`RealSystem`] and by mocks.
 pub trait SystemActions: Send + Sync {
     /// Is this power action supported right now (capabilities, hibernation enabled ...)?
@@ -323,6 +390,14 @@ pub trait SystemActions: Send + Sync {
     fn tailscale_up(&self) -> TailscaleOpResult;
     fn tailscale_down(&self) -> TailscaleOpResult;
     fn system_status(&self) -> SystemStatus;
+    /// [`SystemActions::performance`] for one screen. An implementation may give this screen a
+    /// report that the OTHER screen showed moments ago (moving between `/status` and
+    /// `/performance` then runs the sampler once, not twice), but the same screen asking again —
+    /// its Refresh button, or the command repeated — always gets a fresh sample.
+    fn performance_for(&self, view: PerfView) -> Result<perf::PerfReport, String> {
+        let _ = view;
+        self.performance()
+    }
     /// Real-time performance snapshot (CPU, GPUs, memory, temperatures, storage, network),
     /// measured on demand by the short-lived `perf-helper` child process (~1 s).
     fn performance(&self) -> Result<perf::PerfReport, String> {
@@ -353,11 +428,13 @@ pub struct RealSystem {
     /// Cache of the last Tailscale status (time, value) — status is relatively expensive
     /// (spawns tailscale.exe) so the tray/menus reuse a recent value.
     ts_cache: Mutex<Option<(i64, TailscaleStatus)>>,
+    /// The last performance report, for moving between `/status` and `/performance`.
+    perf_cache: PerfCache,
 }
 
 impl RealSystem {
     pub fn new(dry_run: bool, service_start_unix: i64) -> Arc<Self> {
-        Arc::new(Self { dry_run, service_start_unix, ts_cache: Mutex::new(None) })
+        Arc::new(Self { dry_run, service_start_unix, ts_cache: Mutex::new(None), perf_cache: PerfCache::default() })
     }
 
     /// Cached Tailscale status if younger than `max_age_secs`, otherwise refreshed.
@@ -417,6 +494,10 @@ impl SystemActions for RealSystem {
 
     fn battery(&self) -> Result<BatteryInfo, String> {
         battery::battery_info()
+    }
+
+    fn performance_for(&self, view: PerfView) -> Result<perf::PerfReport, String> {
+        self.perf_cache.get_or_sample(view, perf::performance)
     }
 
     fn performance(&self) -> Result<perf::PerfReport, String> {
@@ -547,6 +628,47 @@ mod tests {
             wait_until_locked(|| LockState::Locked, Duration::ZERO, Duration::from_millis(5)),
             LockState::Locked
         );
+    }
+
+    /// One sampler run serves both screens when the user moves between them; a Refresh (the same
+    /// screen again), an old report or a failed sample always samples anew.
+    #[test]
+    fn performance_reports_are_reused_only_across_screens() {
+        use std::cell::Cell;
+        let cache = PerfCache::default();
+        let t0 = Instant::now();
+        let clock = Cell::new(t0);
+        let now = || clock.get();
+        let runs = AtomicUsize::new(0);
+        let sample = |ms: u64| {
+            let runs = &runs;
+            move || {
+                runs.fetch_add(1, Ordering::SeqCst);
+                Ok(perf::PerfReport { sample_ms: ms, ..Default::default() })
+            }
+        };
+        let at = |secs: u64| clock.set(t0 + Duration::from_secs(secs));
+        let get = |view, ms| cache.get_or_sample_with(view, &now, sample(ms)).unwrap().sample_ms;
+
+        assert_eq!(get(PerfView::Status, 1), 1, "first request samples");
+        at(3);
+        assert_eq!(get(PerfView::Performance, 2), 1, "Status -> Performance: reused");
+        at(5);
+        assert_eq!(get(PerfView::Status, 3), 1, "and back: reused (still younger than 10 s)");
+        at(6);
+        assert_eq!(get(PerfView::Status, 4), 4, "Refresh on Status: sampled anew");
+        at(7);
+        assert_eq!(get(PerfView::Performance, 5), 4, "-> Performance: the fresh sample");
+        assert_eq!(get(PerfView::Performance, 6), 6, "Refresh on Performance: sampled anew");
+        at(7 + PERF_REUSE.as_secs());
+        assert_eq!(get(PerfView::Status, 7), 7, "too old for the other screen");
+        assert_eq!(runs.load(Ordering::SeqCst), 4);
+        // a failed sample is not cached: the next screen samples again
+        at(30);
+        let failed = cache.get_or_sample_with(PerfView::Performance, &now, || Err("sampler failed".to_string()));
+        assert_eq!(failed.unwrap_err(), "sampler failed");
+        assert!(cache.0.lock().unwrap().is_none(), "the stale entry was dropped too");
+        assert_eq!(get(PerfView::Status, 8), 8);
     }
 
     /// The default `lock_verified` locks once, then reads the state until it is locked.

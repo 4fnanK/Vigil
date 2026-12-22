@@ -1,7 +1,9 @@
 //! Notification sender (`notify-sender` thread): delivers `ctx.queue` in order to every
 //! authorized Telegram user.
 //!
-//! * Idle: blocked on `ctx.sender_wake` (queue push, network change, resume, stop).
+//! * Idle: blocked on `ctx.sender_wake` (queue push, network change, resume, stop) with no
+//!   timeout — every producer notifies it, so an empty queue costs no periodic wake-up. Only when
+//!   the pending acks could not be written does the wait end after [`ACK_RETRY_WAIT`] to retry.
 //! * No user paired / no token: items stay queued (durably) and the thread waits.
 //! * Each notification goes to every authorized user not yet in its `delivered_to`
 //!   ([`deliver_pass`]). Every success is recorded at once (`NotificationQueue::mark_delivered`,
@@ -42,8 +44,10 @@ use crate::util::Backoff;
 use crate::util::time::now_unix;
 use crate::{log_debug, log_info, log_warn};
 
-/// Idle re-check when the queue is empty (any push wakes the thread immediately).
-const IDLE_WAIT: Duration = Duration::from_secs(3600);
+/// With an empty queue whose pending acks could not be written: retry the write after this long
+/// (any push, network change, resume or stop wakes the thread earlier). With the acks on disk the
+/// idle wait has no timeout.
+const ACK_RETRY_WAIT: Duration = Duration::from_secs(3600);
 /// Re-check interval while no Telegram user is paired.
 const NO_USER_WAIT: Duration = Duration::from_secs(30 * 60);
 /// Retry interval while Telegram refuses to deliver to every user (blocked bot, chat not found).
@@ -191,10 +195,26 @@ pub(crate) fn deliver_pass(ctx: &AppContext, tg: &dyn Telegram, item: &Notificat
     Pass::Done { sent, skipped: refused }
 }
 
-/// Write acks the queue is still holding back (called before the sender waits).
-fn flush_acks(ctx: &AppContext) {
-    if let Err(e) = ctx.queue.flush() {
-        log_warn!("cannot update queue.json after delivery: {e}");
+/// Write acks the queue is still holding back (called before the sender waits). Returns whether
+/// everything is on disk now.
+fn flush_acks(ctx: &AppContext) -> bool {
+    match ctx.queue.flush() {
+        Ok(()) => true,
+        Err(e) => {
+            log_warn!("cannot update queue.json after delivery: {e}");
+            false
+        }
+    }
+}
+
+/// The idle wait with an empty queue: until the next push, network change, resume or stop — with
+/// no timeout when the acks are on disk, or at most [`ACK_RETRY_WAIT`] when their write failed (it
+/// is retried on the next pass; until then a crash would only re-deliver those items).
+fn wait_idle(ctx: &AppContext, seen: u64) {
+    if flush_acks(ctx) {
+        ctx.sender_wake.wait_changed_forever(seen);
+    } else {
+        ctx.sender_wake.wait_changed(seen, ACK_RETRY_WAIT);
     }
 }
 
@@ -273,8 +293,7 @@ pub(crate) fn run(sh: &Arc<Shared>) {
         }
         let seen = ctx.sender_wake.generation();
         let Some(item) = ctx.queue.front() else {
-            flush_acks(ctx);
-            ctx.sender_wake.wait_changed(seen, IDLE_WAIT);
+            wait_idle(ctx, seen);
             continue;
         };
         if ctx.settings.primary_user_id().is_none() {

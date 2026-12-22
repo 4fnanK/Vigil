@@ -270,10 +270,12 @@ impl NotificationQueue {
         if let Some(n) = st.file.items.remove(pos)
             && let Some(k) = n.dedupe_key
         {
-            st.file.recent_keys.push_back(k);
-            while st.file.recent_keys.len() > MAX_RECENT_KEYS {
+            // Make room BEFORE the push: pushing into a full deque (len == capacity) would first
+            // double its buffer, so a saturated deque would hold 2 * MAX_RECENT_KEYS slots.
+            while st.file.recent_keys.len() >= MAX_RECENT_KEYS {
                 st.file.recent_keys.pop_front();
             }
+            st.file.recent_keys.push_back(k);
         }
         st.dirty = true;
         if let Some(cap) = shrunk_capacity(st.file.items.len(), st.file.items.capacity()) {
@@ -316,6 +318,13 @@ impl NotificationQueue {
     #[cfg(test)]
     fn capacity(&self) -> usize {
         self.lock().file.items.capacity()
+    }
+
+    /// (length, allocated slots) of the remembered dedupe keys (tests).
+    #[cfg(test)]
+    fn recent_keys_usage(&self) -> (usize, usize) {
+        let st = self.lock();
+        (st.file.recent_keys.len(), st.file.recent_keys.capacity())
     }
 }
 
@@ -603,6 +612,28 @@ mod tests {
         let d = q.get(id).unwrap().delivered_to;
         assert_eq!(d.len(), MAX_DELIVERED_TO);
         assert_eq!(d.last(), Some(&1099), "the newest recipients are kept");
+    }
+
+    /// The remembered keys stop at MAX_RECENT_KEYS (oldest forgotten first) and the deque never
+    /// reallocates past that: room is made before each push, so a saturated deque keeps its
+    /// buffer instead of doubling it.
+    #[test]
+    fn recent_keys_are_bounded_without_growing_the_buffer() {
+        let q = NotificationQueue::in_memory();
+        for i in 0..(MAX_RECENT_KEYS * 3) {
+            let id = q.push(NotificationKind::Login, i as i64, String::new(), Some(format!("k{i}"))).unwrap().unwrap();
+            q.ack(id).unwrap();
+            let (len, cap) = q.recent_keys_usage();
+            assert!(len <= MAX_RECENT_KEYS, "{len} keys after {i} acks");
+            assert!(cap < 2 * MAX_RECENT_KEYS, "buffer grew to {cap} slots after {i} acks");
+        }
+        assert_eq!(q.recent_keys_usage().0, MAX_RECENT_KEYS);
+        // the newest MAX_RECENT_KEYS keys are remembered, older ones forgotten
+        let last = MAX_RECENT_KEYS * 3 - 1;
+        assert!(q.contains_key(&format!("k{last}")));
+        assert!(q.contains_key(&format!("k{}", last + 1 - MAX_RECENT_KEYS)));
+        assert!(!q.contains_key(&format!("k{}", last - MAX_RECENT_KEYS)));
+        assert!(!q.contains_key("k0"));
     }
 
     #[test]

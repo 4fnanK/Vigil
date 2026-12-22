@@ -308,9 +308,10 @@ impl AppContext {
     /// must then NOT advance its event-log bookmark).
     pub fn emit_event(&self, d: EventDetails, dedupe_key: Option<String>) -> std::io::Result<bool> {
         let (monitor, notif) = Self::gates(d.kind);
-        let s = self.settings.get();
+        // Two flag reads instead of a clone of the whole Settings (users, names, SID) per event —
+        // this runs for every classified event, rate-limited failures of a spray included.
         if let Some(m) = monitor
-            && !s.features.is_enabled(m)
+            && !self.settings.feature(m)
         {
             return Ok(false); // monitoring disabled: completely ignored
         }
@@ -323,7 +324,7 @@ impl AppContext {
             self.history.record_keyed(d.clone(), dedupe_key.as_deref());
         }
         if let Some(n) = notif
-            && !s.features.is_enabled(n)
+            && !self.settings.feature(n)
         {
             return Ok(false);
         }
@@ -653,5 +654,29 @@ mod tests {
         ctx.emit_event(failed("x", "1.1.1.1", T0), Some("security:6:1".into())).unwrap();
         ctx.emit_event(failed("x", "1.1.1.1", T0), Some("security:6:1".into())).unwrap();
         assert_eq!(ctx.history.len(), 3);
+    }
+
+    /// The monitoring switch drops an event completely; the notification switch only stops the
+    /// alert (the event still reaches the history). Both are read live for every event.
+    #[test]
+    fn feature_switches_are_read_per_event() {
+        let ctx = AppContext::for_tests();
+        let login = |t| EventDetails {
+            kind: NotificationKind::Login,
+            user: "alice".into(),
+            method: "Interactive".into(),
+            event_unix: t,
+            ..EventDetails::default()
+        };
+        ctx.settings.set_feature(Feature::LoginMonitoring, false).unwrap();
+        assert!(!ctx.emit_event(login(T0), None).unwrap());
+        assert_eq!((ctx.history.len(), ctx.queue.len()), (0, 0), "monitoring off: ignored");
+        ctx.settings.set_feature(Feature::LoginMonitoring, true).unwrap();
+        ctx.settings.set_feature(Feature::LoginNotifications, false).unwrap();
+        assert!(!ctx.emit_event(login(T0 + 1), None).unwrap());
+        assert_eq!((ctx.history.len(), ctx.queue.len()), (1, 0), "alerts off: recorded only");
+        ctx.settings.set_feature(Feature::LoginNotifications, true).unwrap();
+        assert!(ctx.emit_event(login(T0 + 2), None).unwrap());
+        assert_eq!((ctx.history.len(), ctx.queue.len()), (2, 1));
     }
 }

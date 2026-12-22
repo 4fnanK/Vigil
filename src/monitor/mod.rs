@@ -25,7 +25,10 @@
 //! the failure history is forgotten only after the channel worked for 5 minutes (one clean read
 //! proves nothing). When every enabled channel fails with the same error 3 times in a row, all
 //! subscriptions are closed and reopened together after a shared backoff (fresh wevtapi state);
-//! meanwhile the monitors report an error so the session-change fallback reports logons.
+//! meanwhile the monitors report an error so the session-change fallback reports logons. A
+//! channel whose event log does not exist at all (OpenSSH Server not installed — the default on
+//! most PCs, with SSH monitoring on by default) is not retried by that backoff: only with the
+//! hourly tick and when the settings change.
 
 pub mod audit;
 pub mod eventlog;
@@ -471,6 +474,9 @@ struct Recovery {
     retry_at: Option<Instant>,
     /// The last attempt to open failed (the channel is not part of a global reset).
     open_failing: bool,
+    /// The last attempt to open failed because the event log does not exist (ChannelNotFound):
+    /// retried hourly and on settings changes, not by the backoff.
+    missing: bool,
 }
 
 impl Recovery {
@@ -484,6 +490,7 @@ impl Recovery {
             open_since: None,
             retry_at: None,
             open_failing: false,
+            missing: false,
         }
     }
 
@@ -548,6 +555,7 @@ impl Supervisor {
         r.open_since = Some(now);
         r.retry_at = None;
         r.open_failing = false;
+        r.missing = false;
     }
 
     /// Opening failed: retry after the backoff. Returns the retry instant.
@@ -556,9 +564,23 @@ impl Supervisor {
         r.open_since = None;
         r.failures = r.failures.saturating_add(1);
         r.open_failing = true;
+        r.missing = false;
         let at = now + backoff_step(&mut r.backoff);
         r.retry_at = Some(at);
         at
+    }
+
+    /// Opening failed because the event log does not exist (OpenSSH Server not installed): that
+    /// does not change within seconds, so instead of the 5 s … 10 min backoff (six wake-ups an
+    /// hour, forever, on every PC without OpenSSH) retry at `at` — the engine's hourly tick — or
+    /// earlier when the settings change. The backoff itself is left as it was.
+    fn channel_missing(&mut self, w: Which, at: Instant) {
+        let r = &mut self.rec[w.idx()];
+        r.open_since = None;
+        r.failures = r.failures.saturating_add(1);
+        r.open_failing = true;
+        r.missing = true;
+        r.retry_at = Some(at);
     }
 
     /// Reading failed with `code`. `enabled[i]`: channel `i` is switched on.
@@ -945,6 +967,43 @@ impl Engine {
         self.ctx.stop.is_stopped() || self.shared.stopping.load(Ordering::SeqCst)
     }
 
+    /// Wall-clock time counts for held alerts: the Security log is not subscribed, or its last
+    /// drain read everything that was available.
+    fn sec_caught_up(&self) -> bool {
+        self.sec.sub.is_none() || self.sec.drained
+    }
+
+    /// The next hourly tick after `now`. While no channel is open the hourly tick does not run,
+    /// and a tick that is due now moves `last_hourly` to now: one hour from now in both cases.
+    fn next_hourly(&self, now: Instant) -> Instant {
+        let at = self.last_hourly + HOURLY;
+        if self.any_open() && at > now + DUE_SLACK { at } else { now + HOURLY }
+    }
+
+    /// Switched on, closed, and missing (its event log does not exist).
+    fn missing_channels(&self) -> Vec<Which> {
+        ALL.into_iter()
+            .filter(|w| {
+                let ch = self.chans()[w.idx()];
+                ch.enabled && ch.sub.is_none() && self.sup.rec(*w).missing
+            })
+            .collect()
+    }
+
+    /// The settings changed: apply the switches, then try the channels that were missing again
+    /// (e.g. OpenSSH Server was installed meanwhile) instead of waiting for the hourly retry. A
+    /// channel switched on just now was already tried by `reconcile`.
+    fn on_settings_changed(&mut self) {
+        let missing = self.missing_channels();
+        self.reconcile(false);
+        for which in missing {
+            let ch = self.chan(which);
+            if ch.enabled && ch.sub.is_none() {
+                self.open_channel(which);
+            }
+        }
+    }
+
     fn run(&mut self) {
         self.reconcile(true);
         loop {
@@ -966,7 +1025,7 @@ impl Engine {
                 0 | 1 => break,
                 2 => {
                     self.shared.settings.reset();
-                    self.reconcile(false);
+                    self.on_settings_changed();
                 }
                 3..=5 => {
                     // drain every signalled channel (a constantly signalled one must not starve
@@ -1026,7 +1085,13 @@ impl Engine {
         if self.chans().iter().any(|c| c.pending_gap.is_some()) {
             deferred = Some(now);
         }
-        if let Some(due) = self.logon.next_release() {
+        // Held alerts are released by wall-clock time only once the Security log was read to
+        // the end (release_held); before that a past release time would only wake the thread
+        // every second for nothing. The drain that catches up has its own wake (the signal or
+        // drain_retry_at) and runs the release in the same loop iteration.
+        if self.sec_caught_up()
+            && let Some(due) = self.logon.next_release()
+        {
             deferred = earliest(deferred, Some(instant_at(now, now_unix, due)));
         }
         if let Some(due) = self.ctx.suppressed_flush_due() {
@@ -1123,10 +1188,17 @@ impl Engine {
         }
     }
 
-    /// Opening failed: close the channel and retry with exponential backoff (5 s … 10 min).
+    /// Opening failed: close the channel and retry with exponential backoff (5 s … 10 min) — or,
+    /// when its event log does not exist, with the hourly tick and on settings changes.
     fn fail(&mut self, which: Which, msg: String, err: &WinError) {
         let now = Instant::now();
-        let at = self.sup.open_failed(which, now);
+        let at = if eventlog::classify_error(err.code) == ErrorClass::ChannelNotFound {
+            let at = self.next_hourly(now);
+            self.sup.channel_missing(which, at);
+            at
+        } else {
+            self.sup.open_failed(which, now)
+        };
         self.retry_later(which, msg, err, at.saturating_duration_since(now));
     }
 
@@ -1464,7 +1536,7 @@ impl Engine {
     /// Returns false when a report could not be queued (they stay held).
     fn release_held(&mut self, force: bool) -> bool {
         let latest = self.logon.latest_event_time();
-        let caught_up = self.sec.sub.is_none() || self.sec.drained;
+        let caught_up = self.sec_caught_up();
         let now = if force || caught_up { latest.max(crate::util::time::now_unix()) } else { latest };
         let due = if force { self.logon.take_all() } else { self.logon.take_expired(now) };
         let mut due: VecDeque<logon::HeldEvent> = due.into();
@@ -2659,6 +2731,89 @@ mod tests {
         assert_eq!(ctx.queue.len(), 1, "console disconnect reported after its window");
         assert!(ctx.queue.front().unwrap().html.contains("Console session"));
         assert!(ctx.queue.contains_key(&format!("security:77:{}", rec.time_filetime.unwrap())));
+    }
+
+    /// A held alert whose window passed does not wake the engine every second while the Security
+    /// log is behind (wall-clock time does not count then); once it is caught up — or not
+    /// subscribed — the release is due at once again.
+    #[test]
+    fn held_alerts_wait_for_the_drain_instead_of_waking_every_second() {
+        let (ctx, dir) = private_ctx("held");
+        ctx.settings.set_feature(Feature::LogoutNotifications, true).unwrap();
+        let mut e = test_engine(ctx.clone());
+        let xml = "<Event><System><Provider Name='Microsoft-Windows-Security-Auditing'/><EventID>4779</EventID><TimeCreated SystemTime='2025-06-01T10:00:00.1234567Z'/><EventRecordID>78</EventRecordID><Channel>Security</Channel><Computer>TESTPC</Computer></System><EventData><Data Name='AccountName'>alex</Data><Data Name='AccountDomain'>TESTPC</Data><Data Name='SessionName'>Console</Data><Data Name='ClientName'>Unknown</Data><Data Name='ClientAddress'>LOCAL</Data></EventData></Event>";
+        let rec = xml::parse_event(xml).unwrap();
+        assert!(matches!(e.logon.classify(&rec), Outcome::Ignore(_)));
+        assert!(e.logon.next_release().is_some(), "held");
+        let sub =
+            Subscription::open_at_oldest("System", IDLE_SYSTEM_QUERY, e.sec.signal.raw(), &dir.join("x.xml")).unwrap();
+        e.sec.enabled = true;
+        e.sec.sub = Some(sub);
+        e.sup.opened(Which::Security, Instant::now());
+        let now = Instant::now();
+        (e.last_watchdog, e.last_audit, e.last_hourly) = (now, now, now);
+        e.sec.drained = false; // e.g. an EvtNext timeout: the log is not read to the end
+        let ms = e.next_timeout_ms();
+        assert!(ms > 60_000, "the held alert must not wake the engine while the log is behind: {ms} ms");
+        e.sec.drained = true;
+        assert!(e.next_timeout_ms() <= 1_000, "caught up: the overdue release is due at once");
+        e.sec.close(false);
+        assert!(!e.sec.drained);
+        assert!(e.next_timeout_ms() <= 1_000, "not subscribed: wall-clock time counts");
+        e.sec.enabled = false; // no reopen of the real Security log in a unit test
+        e.tick();
+        assert_eq!(e.logon.next_release(), None);
+        assert_eq!(ctx.queue.len(), 1, "released");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A channel whose event log does not exist (OpenSSH not installed) is retried with the
+    /// hourly tick, not by the 5 s … 10 min backoff; any other open failure still backs off. A
+    /// settings change selects the missing channels for an early retry.
+    #[test]
+    fn missing_channels_are_retried_hourly_and_on_settings_changes() {
+        let ctx = AppContext::for_tests();
+        let mut e = test_engine(ctx.clone());
+        e.ssh.enabled = true;
+        e.ssh_admin.enabled = true;
+        let not_found = WinError::new(15007, "EvtSubscribe"); // ERROR_EVT_CHANNEL_NOT_FOUND
+        let before = Instant::now();
+        e.fail(Which::Ssh, "OpenSSH Server not installed".into(), &not_found);
+        e.fail(Which::SshAdmin, "OpenSSH admin log not found".into(), &not_found);
+        for w in [Which::Ssh, Which::SshAdmin] {
+            let r = e.sup.rec(w);
+            assert!(r.missing && r.open_failing, "{w:?}");
+            let at = r.retry_at.expect("scheduled");
+            assert!(at >= before + HOURLY && at <= Instant::now() + HOURLY, "{w:?}: hourly, not 5 s");
+            assert_eq!(r.backoff.current(), RETRY_MIN, "{w:?}: the backoff series is not used");
+        }
+        assert_eq!(e.missing_channels(), vec![Which::Ssh, Which::SshAdmin]);
+        // nothing else is due: the engine sleeps until the hourly retry (the sshd_config check
+        // and the audit re-check are the other timers)
+        (e.last_watchdog, e.last_audit) = (Instant::now(), Instant::now());
+        let ms = e.next_timeout_ms();
+        assert!(ms >= 299_000, "{ms}");
+        // a different failure backs off as before and is no longer "missing"
+        e.fail(Which::SshAdmin, "x".into(), &WinError::new(1722, "EvtSubscribe"));
+        let r = e.sup.rec(Which::SshAdmin);
+        assert!(!r.missing);
+        assert!(r.retry_at.unwrap() <= Instant::now() + RETRY_MIN + secs(1));
+        assert_eq!(e.missing_channels(), vec![Which::Ssh]);
+        // switched off: not retried at all
+        e.ssh.enabled = false;
+        assert!(e.missing_channels().is_empty());
+        // the retry instant: with nothing open the hourly tick does not run (an hour from now);
+        // with a channel open it coincides with that channel's hourly tick (one wake)
+        let t = Instant::now();
+        e.last_hourly = t;
+        assert_eq!(e.next_hourly(t + secs(600)), t + secs(600) + HOURLY, "nothing open");
+        let dir = temp_dir("missing");
+        let sub = Subscription::open_at_oldest("System", IDLE_SYSTEM_QUERY, e.sec.signal.raw(), &dir.join("x.xml"));
+        e.sec.sub = Some(sub.unwrap());
+        assert_eq!(e.next_hourly(t + secs(600)), t + HOURLY, "aligned with the open channel's tick");
+        assert_eq!(e.next_hourly(t + HOURLY), t + HOURLY + HOURLY, "a tick due now moves to now");
+        e.sec.close(false);
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     fn temp_dir(tag: &str) -> std::path::PathBuf {

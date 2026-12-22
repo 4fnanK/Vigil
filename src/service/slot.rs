@@ -308,6 +308,9 @@ impl SystemActions for ObservedSystem {
     fn battery(&self) -> Result<BatteryInfo, String> {
         self.inner.battery()
     }
+    fn performance_for(&self, view: crate::sys::PerfView) -> Result<crate::sys::perf::PerfReport, String> {
+        self.inner.performance_for(view)
+    }
     fn performance(&self) -> Result<crate::sys::perf::PerfReport, String> {
         self.inner.performance()
     }
