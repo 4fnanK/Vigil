@@ -644,7 +644,7 @@ mod tests {
     }
 
     fn temp_file(tag: &str) -> (PathBuf, PathBuf) {
-        let dir = std::env::temp_dir().join(format!("predator-janitor-{tag}-{}", crate::util::rand::hex(4)));
+        let dir = std::env::temp_dir().join(format!("vigil-janitor-{tag}-{}", crate::util::rand::hex(4)));
         let p = dir.join("chat-cleanup.json");
         (dir, p)
     }

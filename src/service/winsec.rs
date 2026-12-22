@@ -2,7 +2,7 @@
 //! security descriptors (SDDL), the data-directory ACL and its trust check, token facts, the
 //! HKLM Run value and a hidden console prompt.
 //!
-//! Trust model of the data directory (`%ProgramData%\Predator`): every standard user may create
+//! Trust model of the data directory (`%ProgramData%\Vigil`): every standard user may create
 //! folders in `%ProgramData%`, so a pre-existing `Vigil` folder may have been planted with a
 //! forged `token.dat` (any account can create a machine-scope DPAPI blob), an attacker's owner id
 //! or a poisoned `audit-backup.json`. A folder is trusted only when its owner is SYSTEM or
@@ -30,11 +30,9 @@ use windows_sys::Win32::Security::{
     WinBuiltinAdministratorsSid,
 };
 use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
-use windows_sys::Win32::System::Console::{
-    ENABLE_ECHO_INPUT, ENABLE_LINE_INPUT, GetConsoleMode, GetStdHandle, STD_INPUT_HANDLE, SetConsoleMode,
-};
 use windows_sys::Win32::System::Registry::{
-    HKEY_LOCAL_MACHINE, REG_SZ, RRF_RT_REG_SZ, RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW,
+    HKEY, HKEY_LOCAL_MACHINE, KEY_SET_VALUE, KEY_WOW64_64KEY, REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ,
+    RRF_RT_REG_SZ, RegCloseKey, RegCreateKeyExW, RegDeleteKeyExW, RegDeleteKeyValueW, RegGetValueW, RegSetValueExW,
 };
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
@@ -57,8 +55,10 @@ const SERVICE_SID_PREFIX: &str = "S-1-5-80-";
 const MAX_TREE_ENTRIES: usize = 10_000;
 const MAX_TREE_DEPTH: u32 = 8;
 
-/// HKLM Run key used for the tray autostart.
+/// HKLM Run key (version 1 started its tray from there; only that value is ever removed).
 pub(crate) const RUN_KEY: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run";
+/// Parent of the "Installed apps" entries.
+pub(crate) const UNINSTALL_ROOT: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall";
 
 // ---------------------------------------------------------------------------------------------
 // Secrets in memory
@@ -768,7 +768,7 @@ fn inspect_children(dir: &Path, extra_owner: Option<&str>, depth: u32, budget: &
 
 /// `<root>.untrusted-YYYYMMDD-HHMMSS` (plus `-N` for `attempt > 0`) next to `root`.
 pub(crate) fn untrusted_sibling(root: &Path, t: LocalTime, attempt: u32) -> PathBuf {
-    let name = root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "Predator".into());
+    let name = root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "Vigil".into());
     let mut s =
         format!("{name}.untrusted-{:04}{:02}{:02}-{:02}{:02}{:02}", t.year, t.month, t.day, t.hour, t.minute, t.second);
     if attempt > 0 {
@@ -1018,29 +1018,8 @@ impl Drop for PrivilegeGuard {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Registry: HKLM Run value for the tray
+// Registry: the HKLM Run value of earlier versions (read and removed when upgrading)
 // ---------------------------------------------------------------------------------------------
-
-pub(crate) fn set_run_value(name: &str, command: &str) -> Result<(), String> {
-    let key = wide(RUN_KEY);
-    let value = wide(name);
-    let data = wide(command);
-    // SAFETY: NUL-terminated strings; `data` length in bytes includes the terminator.
-    let rc = unsafe {
-        RegSetKeyValueW(
-            HKEY_LOCAL_MACHINE,
-            key.as_ptr(),
-            value.as_ptr(),
-            REG_SZ,
-            data.as_ptr().cast(),
-            (data.len() * 2) as u32,
-        )
-    };
-    if rc != 0 {
-        return Err(format!("Cannot write HKLM\\{RUN_KEY}\\{name}: {}", WinError::new(rc, "RegSetKeyValueW")));
-    }
-    Ok(())
-}
 
 /// Returns `Ok(false)` when the value did not exist.
 pub(crate) fn delete_run_value(name: &str) -> Result<bool, String> {
@@ -1076,41 +1055,90 @@ pub(crate) fn get_run_value(name: &str) -> Option<String> {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Console: hidden input
+// Registry: the "Installed apps" entry
 // ---------------------------------------------------------------------------------------------
 
-/// Restores the console input mode on drop.
-struct ConsoleModeGuard(HANDLE, u32);
+/// One value of the "Installed apps" entry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum RegValue {
+    Text(String),
+    Number(u32),
+}
 
-impl Drop for ConsoleModeGuard {
-    fn drop(&mut self) {
-        // SAFETY: restoring the mode captured from the same console handle.
-        unsafe { SetConsoleMode(self.0, self.1) };
+/// Write `HKLM\<UNINSTALL_ROOT>\<key>` with exactly `values` (64-bit view; existing values of the
+/// same names are replaced).
+pub(crate) fn write_uninstall_entry(key: &str, values: &[(&str, RegValue)]) -> Result<(), String> {
+    let path = format!("{UNINSTALL_ROOT}\\{key}");
+    let wpath = wide(&path);
+    let mut hkey: HKEY = null_mut();
+    // SAFETY: NUL-terminated path; `hkey` receives a key handle closed below.
+    let rc = unsafe {
+        RegCreateKeyExW(
+            HKEY_LOCAL_MACHINE,
+            wpath.as_ptr(),
+            0,
+            null(),
+            REG_OPTION_NON_VOLATILE,
+            KEY_SET_VALUE | KEY_WOW64_64KEY,
+            null(),
+            &mut hkey,
+            null_mut(),
+        )
+    };
+    if rc != 0 {
+        return Err(format!("Cannot create HKLM\\{path}: {}", WinError::new(rc, "RegCreateKeyExW")));
+    }
+    let mut result = Ok(());
+    for (name, value) in values {
+        let wname = wide(name);
+        let rc = match value {
+            RegValue::Text(t) => {
+                let data = wide(t);
+                // SAFETY: open key; `data` length in bytes includes the terminator.
+                unsafe {
+                    RegSetValueExW(hkey, wname.as_ptr(), 0, REG_SZ, data.as_ptr().cast(), (data.len() * 2) as u32)
+                }
+            }
+            RegValue::Number(n) => {
+                let bytes = n.to_le_bytes();
+                // SAFETY: open key; 4 bytes of REG_DWORD data.
+                unsafe { RegSetValueExW(hkey, wname.as_ptr(), 0, REG_DWORD, bytes.as_ptr(), 4) }
+            }
+        };
+        if rc != 0 {
+            result = Err(format!("Cannot write HKLM\\{path}\\{name}: {}", WinError::new(rc, "RegSetValueExW")));
+            break;
+        }
+    }
+    // SAFETY: key opened above, closed once.
+    unsafe { RegCloseKey(hkey) };
+    result
+}
+
+/// Delete `HKLM\<UNINSTALL_ROOT>\<key>` (it holds values only). `Ok(false)` = it did not exist.
+pub(crate) fn delete_uninstall_entry(key: &str) -> Result<bool, String> {
+    let path = format!("{UNINSTALL_ROOT}\\{key}");
+    let wpath = wide(&path);
+    // SAFETY: NUL-terminated path below HKLM.
+    let rc = unsafe { RegDeleteKeyExW(HKEY_LOCAL_MACHINE, wpath.as_ptr(), KEY_WOW64_64KEY, 0) };
+    match rc {
+        0 => Ok(true),
+        ERROR_FILE_NOT_FOUND => Ok(false),
+        _ => Err(format!("Cannot delete HKLM\\{path}: {}", WinError::new(rc, "RegDeleteKeyExW"))),
     }
 }
 
-/// Prompt on stderr and read one line from the console with echo disabled.
-pub(crate) fn read_hidden_line(prompt: &str) -> Result<Secret, String> {
+// ---------------------------------------------------------------------------------------------
+// Console: typed input
+// ---------------------------------------------------------------------------------------------
+
+/// Show `prompt` and read one line from standard input (visible while typing).
+pub(crate) fn read_line(prompt: &str) -> Result<Secret, String> {
     use std::io::Write;
-    // SAFETY: standard handle query / console mode calls on our own console.
-    let (h, mode) = unsafe {
-        let h = GetStdHandle(STD_INPUT_HANDLE);
-        let mut mode = 0u32;
-        if h.is_null() || GetConsoleMode(h, &mut mode) == 0 {
-            return Err("Standard input is not a console, so the token cannot be typed in hidden. \
-                        Use 'set-token --file PATH' or pipe it with 'set-token --stdin'."
-                .into());
-        }
-        (h, mode)
-    };
-    let _restore = ConsoleModeGuard(h, mode);
-    // SAFETY: same console handle.
-    unsafe { SetConsoleMode(h, (mode & !ENABLE_ECHO_INPUT) | ENABLE_LINE_INPUT) };
-    eprint!("{prompt}");
-    let _ = std::io::stderr().flush();
+    print!("{prompt}");
+    let _ = std::io::stdout().flush();
     let mut line = String::new();
     let res = std::io::stdin().read_line(&mut line);
-    eprintln!();
     let secret = Secret::trimmed(line);
     res.map_err(|e| format!("Cannot read from the console: {e}"))?;
     Ok(secret)
@@ -1241,16 +1269,13 @@ mod tests {
     #[test]
     fn untrusted_names() {
         let t = LocalTime { year: 2026, month: 11, day: 5, hour: 7, minute: 8, second: 9 };
-        let root = Path::new(r"C:\ProgramData\Predator");
-        assert_eq!(untrusted_sibling(root, t, 0), PathBuf::from(r"C:\ProgramData\Predator.untrusted-20261105-070809"));
-        assert_eq!(
-            untrusted_sibling(root, t, 1),
-            PathBuf::from(r"C:\ProgramData\Predator.untrusted-20261105-070809-2")
-        );
+        let root = Path::new(r"C:\ProgramData\Vigil");
+        assert_eq!(untrusted_sibling(root, t, 0), PathBuf::from(r"C:\ProgramData\Vigil.untrusted-20261105-070809"));
+        assert_eq!(untrusted_sibling(root, t, 1), PathBuf::from(r"C:\ProgramData\Vigil.untrusted-20261105-070809-2"));
     }
 
     fn temp_dir(tag: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("predator-winsec-{tag}-{}", crate::util::rand::hex(6)));
+        let d = std::env::temp_dir().join(format!("vigil-winsec-{tag}-{}", crate::util::rand::hex(6)));
         std::fs::create_dir_all(&d).unwrap();
         d
     }
@@ -1258,7 +1283,7 @@ mod tests {
     #[test]
     fn assess_and_move_aside() {
         let base = temp_dir("assess");
-        let root = base.join("Predator");
+        let root = base.join("Vigil");
         assert_eq!(assess_data_dir(&root, true), DirTrust::Missing);
         // A folder created the ordinary way inherits the parent's ACL: never trusted.
         std::fs::create_dir_all(&root).unwrap();
@@ -1269,7 +1294,7 @@ mod tests {
         }
         let moved = move_aside(&root).unwrap();
         assert!(!root.exists());
-        assert!(moved.file_name().unwrap().to_string_lossy().starts_with("Predator.untrusted-"));
+        assert!(moved.file_name().unwrap().to_string_lossy().starts_with("Vigil.untrusted-"));
         assert!(moved.join("token.dat").exists(), "contents are moved, not read or deleted");
         // A file where the folder should be.
         std::fs::write(&root, b"x").unwrap();
@@ -1302,7 +1327,7 @@ mod tests {
         let base = temp_dir("reset");
         std::fs::create_dir_all(base.join("logs")).unwrap();
         std::fs::write(base.join("settings.json"), b"{}").unwrap();
-        std::fs::write(base.join("logs").join("predator.log"), b"x").unwrap();
+        std::fs::write(base.join("logs").join("vigil.log"), b"x").unwrap();
         let sd = SecurityDescriptor::from_sddl(DATA_DIR_SDDL).unwrap();
         let empty = SecurityDescriptor::from_sddl("D:").unwrap();
         let mut reset = TreeReset::new(sd.owner().unwrap(), empty.dacl().unwrap());
@@ -1313,7 +1338,7 @@ mod tests {
             // A standard user cannot make Administrators the owner: each entry is reported.
             assert_eq!(reset.failures.len(), 3, "{:?}", reset.failures);
             let all = summarize_failures(&base, &reset.failures);
-            assert!(all.contains("settings.json") && all.contains("predator.log"), "{all}");
+            assert!(all.contains("settings.json") && all.contains("vigil.log"), "{all}");
         }
         std::fs::remove_dir_all(&base).ok();
     }

@@ -836,7 +836,7 @@ impl LogonTracker {
     fn log_cleared(&self, ev: &EventRecord, unix: i64) -> Outcome {
         let by = self.display_user(ev.field("SubjectUserName"), ev.field("SubjectDomainName"), &ev.computer);
         Outcome::Security {
-            title: "SECURITY LOG CLEARED".to_string(),
+            title: "Security Log Cleared".to_string(),
             lines: vec![
                 ("Computer".to_string(), self.computer.clone()),
                 ("Cleared by".to_string(), by),
@@ -1281,7 +1281,7 @@ mod tests {
     #[test]
     fn automatic_restart_sign_on_is_one_alert() {
         const MSA: &str = "S-1-5-21-2308635894-36903897-3791280708-1003";
-        let mut t = LogonTracker::new("PREDATOR").hold_sign_ins(AUTO_SIGN_IN_HOLD_SECS);
+        let mut t = LogonTracker::new("DESKTOP-01").hold_sign_ins(AUTO_SIGN_IN_HOLD_SECS);
         let logon = |rec, time, lt, id, linked, elevated, process| L4624 {
             rec,
             time,
@@ -1291,7 +1291,7 @@ mod tests {
             domain: "MicrosoftAccount",
             id,
             linked,
-            ws: "PREDATOR",
+            ws: "DESKTOP-01",
             process,
             elevated,
             ..Default::default()
@@ -1617,7 +1617,7 @@ mod tests {
         let xml = "<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'><System><Provider Name='Microsoft-Windows-Eventlog' Guid='{fc65ddd8-d6ef-4962-83d5-6e5cfe9ce148}'/><EventID>1102</EventID><Version>0</Version><Level>4</Level><Task>104</Task><Opcode>0</Opcode><Keywords>0x4020000000000000</Keywords><TimeCreated SystemTime='2026-11-25T10:00:00.000000000Z'/><EventRecordID>1</EventRecordID><Correlation/><Execution ProcessID='1428' ThreadID='9036'/><Channel>Security</Channel><Computer>DESKTOP-01</Computer><Security/></System><UserData><LogFileCleared xmlns='http://manifests.microsoft.com/win/2004/08/windows/eventlog'><SubjectUserSid>S-1-5-21-1-2-3-1001</SubjectUserSid><SubjectUserName>mallory</SubjectUserName><SubjectDomainName>EVILCORP</SubjectDomainName><SubjectLogonId>0x5e5d7</SubjectLogonId></LogFileCleared></UserData></Event>";
         match classify(&mut t, xml) {
             Outcome::Security { title, lines } => {
-                assert_eq!(title, "SECURITY LOG CLEARED");
+                assert_eq!(title, "Security Log Cleared");
                 assert!(lines.iter().any(|(k, v)| k == "Cleared by" && v == r"EVILCORP\mallory"));
             }
             other => panic!("unexpected {other:?}"),

@@ -2,13 +2,15 @@
 //! is started without arguments outside the Service Control Manager (double-click), or with
 //! `setup`.
 //!
-//! * Not elevated → relaunch elevated (UAC, `runas`) with `setup --invoking-sid <SID>`, wait,
-//!   pass the exit code on.
-//! * Elevated, service not installed → the wizard (`wizard.rs`): bot token (hidden prompt,
-//!   getMe), protected data folder, pairing of the first Telegram account as Admin, program files
-//!   (own image + embedded tray, SHA-256 verified), service registration, start, tray, Tailscale.
+//! * Not elevated → relaunch elevated (UAC, `runas`) with `setup --invoking-sid <SID>`. A window
+//!   of its own (double-click) is hidden first and closes as soon as the elevated window is up;
+//!   started from a terminal, it waits and passes the exit code on.
+//! * Elevated, service not installed → the wizard (`wizard.rs`): Tailscale check, takeover of an
+//!   earlier version, bot token (getMe), pairing of the first Telegram account as Admin, program
+//!   file (SHA-256 verified), service registration, start (the service starts the tray icon).
 //! * Elevated, installed → the management menu (`menu.rs`).
 //! * `--yes` (+ `--token-file`, `--telegram-id`) → the same without any question.
+//! * `uninstall-app` (Installed apps, tray menu) → elevate the same way, confirm, remove all.
 //!
 //! The dialogs only talk to [`io::Io`] and the `WizardEnv` / `MenuEnv` traits; `actions.rs`
 //! implements those against the real machine.
@@ -16,18 +18,18 @@
 mod actions;
 mod desktop;
 mod elevate;
-mod embedded;
-mod files;
+pub(crate) mod files;
 mod io;
 mod menu;
-/// SHA-256 (also compiled into build.rs, so it stays self-contained).
+/// SHA-256 of the program file (verifies the installed copy).
 mod sha256;
+mod style;
 mod tailscale;
 mod wizard;
 
+pub(crate) use super::cli::{SetupOptions, UninstallAppOptions};
 use std::path::Path;
 
-pub(crate) use super::cli::SetupOptions;
 use super::commands::{self, DataCtx, reject_custom_data_dir, service_state};
 use super::winsec;
 use crate::sys::ServiceState;
@@ -40,17 +42,28 @@ pub(crate) const PAIR_TTL_SECS: u64 = 600;
 /// process exit code. The window waits for Enter at the end when it belongs to this process
 /// only (it would close at once otherwise) — never with `--yes`.
 pub(crate) fn run(data: &DataCtx, opts: &SetupOptions) -> i32 {
+    run_console("Vigil Setup", opts.yes, |con| run_inner(con, data, opts))
+}
+
+/// Entry point for `uninstall-app`. Returns the process exit code.
+pub(crate) fn run_uninstall_app(data: &DataCtx, opts: &UninstallAppOptions) -> i32 {
+    run_console("Uninstall Vigil", opts.yes, |con| uninstall_inner(con, data, opts))
+}
+
+/// Run a console dialog: styled console, panics reported, "Press Enter" at the end when the
+/// window belongs to this process only (it would close at once otherwise) — never with `--yes`.
+fn run_console(title: &str, yes: bool, f: impl FnOnce(&mut dyn Io) -> (i32, bool)) -> i32 {
+    style::init_console(title);
     let mut con = io::ConsoleIo;
     let console_ours = elevate::console_is_ours();
-    let (code, wants_pause) =
-        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_inner(&mut con, data, opts))) {
-            Ok(r) => r,
-            Err(_) => {
-                con.say("ERROR: setup stopped because of an internal error.");
-                (1, true)
-            }
-        };
-    if wants_pause && console_ours && !opts.yes {
+    let (code, wants_pause) = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&mut con))) {
+        Ok(r) => r,
+        Err(_) => {
+            con.say(&style::fail("Stopped because of an internal error."));
+            (1, true)
+        }
+    };
+    if wants_pause && console_ours && !yes {
         io::pause(&mut con);
     }
     code
@@ -59,17 +72,19 @@ pub(crate) fn run(data: &DataCtx, opts: &SetupOptions) -> i32 {
 /// `(exit code, whether the last screen should wait for Enter)`.
 fn run_inner(io: &mut dyn Io, data: &DataCtx, opts: &SetupOptions) -> (i32, bool) {
     if let Err(e) = reject_custom_data_dir(data, "setup") {
-        io.say(&format!("ERROR: {e}"));
+        io.say(&style::fail(&e));
         return (2, true);
     }
     if !commands::is_elevated() {
-        return relaunch(io, opts);
+        let sid = winsec::current_process_facts().map(|f| f.sid);
+        let cwd = std::env::current_dir().unwrap_or_default();
+        return relaunch(io, &elevate::elevated_args(opts, sid.as_deref(), &cwd), opts.yes);
     }
     let my_sid = winsec::current_process_facts().map(|f| f.sid);
     let invoking_sid = match resolve_invoking_sid(opts.invoking_sid.as_deref(), my_sid.as_deref()) {
         Ok(s) => s,
         Err(e) => {
-            io.say(&format!("ERROR: {e}"));
+            io.say(&style::fail(&e));
             return (2, true);
         }
     };
@@ -77,7 +92,7 @@ fn run_inner(io: &mut dyn Io, data: &DataCtx, opts: &SetupOptions) -> (i32, bool
         Some(f) => match super::runtime::read_plain_token(f) {
             Ok(t) => Some(t),
             Err(e) => {
-                io.say(&format!("ERROR: {e}"));
+                io.say(&style::fail(&e));
                 return (1, true);
             }
         },
@@ -92,13 +107,13 @@ fn run_inner(io: &mut dyn Io, data: &DataCtx, opts: &SetupOptions) -> (i32, bool
             return match menu::run_unattended(io, &mut machine, token, opts.telegram_id) {
                 Ok(()) => (0, false),
                 Err(e) => {
-                    io.say(&format!("ERROR: {e}"));
+                    io.say(&style::fail(&e));
                     (1, false)
                 }
             };
         }
         if token.is_some() || opts.telegram_id.is_some() {
-            io.say("Note: --token-file and --telegram-id are applied only with --yes; use the menu below.");
+            io.say(&style::note("--token-file and --telegram-id are applied only with --yes; use the menu below."));
         }
         return match menu::run_menu(io, &mut machine) {
             menu::MenuExit::Exit => (0, false),
@@ -111,12 +126,61 @@ fn run_inner(io: &mut dyn Io, data: &DataCtx, opts: &SetupOptions) -> (i32, bool
     match wizard::run_wizard(io, &mut machine, wopts) {
         Ok(wizard::WizardEnd::Done { ok }) => (if ok { 0 } else { 1 }, true),
         Ok(wizard::WizardEnd::Cancelled) => {
-            io.say("\nSetup was cancelled. Run this program again to continue.");
+            io.say("");
+            io.say(&style::note("Setup was cancelled. Start Vigil.exe again to continue."));
             (1, true)
         }
         Err(e) => {
-            io.say(&format!("\nERROR: {e}"));
-            io.say("Nothing was rolled back: fix the problem and run this program again to continue.");
+            io.say("");
+            io.say(&style::fail(&e));
+            io.say(&style::note("Nothing was rolled back: fix the problem and start Vigil.exe again to continue."));
+            (1, true)
+        }
+    }
+}
+
+/// `uninstall-app`: elevate, confirm, remove everything (also a half-removed installation and
+/// what an earlier version left behind).
+fn uninstall_inner(io: &mut dyn Io, data: &DataCtx, opts: &UninstallAppOptions) -> (i32, bool) {
+    if let Err(e) = reject_custom_data_dir(data, "uninstall-app") {
+        io.say(&style::fail(&e));
+        return (2, true);
+    }
+    if !commands::is_elevated() {
+        return relaunch(io, &elevate::uninstall_args(opts), opts.yes);
+    }
+    io.say(&style::banner("Uninstall", "Removes Vigil from this PC"));
+    let dir = files::installed_dir()
+        .or_else(|| std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf)))
+        .filter(|d| d.join(crate::paths::SERVICE_EXE).is_file())
+        .unwrap_or_else(files::default_install_dir);
+    let installed =
+        !matches!(service_state().0, ServiceState::NotInstalled) || dir.join(crate::paths::SERVICE_EXE).is_file();
+    let earlier = super::legacy::detect(&dir, &data.paths.root);
+    if !installed && earlier.is_empty() {
+        io.say("");
+        io.say(&style::done("Vigil is not installed on this PC."));
+        let _ = winsec::delete_uninstall_entry(crate::paths::UNINSTALL_KEY);
+        return (0, true);
+    }
+    let purge = if opts.yes { Some(true) } else { menu::confirm_uninstall(io) };
+    let Some(purge) = purge else {
+        io.say(&style::note("Nothing was removed."));
+        return (1, true);
+    };
+    if !earlier.is_empty() {
+        // Its service, startup entry and program folder go; its data joins the current folder.
+        let mut say = |line: &str| io.say(&style::note(line));
+        if let Err(e) = super::legacy::migrate(&earlier, &data.paths, &mut say) {
+            io.say(&style::warn(&e));
+        }
+    }
+    let my_sid = winsec::current_process_facts().map(|f| f.sid);
+    let mut machine = actions::Machine::new(data, dir, None, my_sid);
+    match menu::finish_uninstall(io, &mut machine, purge) {
+        Ok(_) => (0, true),
+        Err(e) => {
+            io.say(&style::fail(&e));
             (1, true)
         }
     }
@@ -134,39 +198,43 @@ fn resolve_invoking_sid(given: Option<&str>, mine: Option<&str>) -> Result<Optio
     }
 }
 
-/// Not elevated: ask Windows for administrator rights by starting the elevated copy.
-fn relaunch(io: &mut dyn Io, opts: &SetupOptions) -> (i32, bool) {
-    io.say(&format!("{} {} - setup", crate::PRODUCT_NAME, crate::VERSION));
-    io.say("Setup needs administrator rights. Please confirm the Windows prompt (User Account Control);");
-    io.say("setup then continues in a new window.");
-    let sid = winsec::current_process_facts().map(|f| f.sid);
-    let cwd = std::env::current_dir().unwrap_or_default();
-    let args = elevate::elevated_args(opts, sid.as_deref(), &cwd);
-    match elevate::relaunch_elevated(&args) {
+/// Not elevated: ask Windows for administrator rights by starting the elevated copy with `args`.
+/// A console window of our own is hidden first (the elevated copy opens its own window) and we
+/// leave as soon as it runs; it only comes back when the prompt is declined. From a terminal or
+/// with `--yes` (scripts) the elevated copy is waited for and its exit code passed on.
+fn relaunch(io: &mut dyn Io, args: &[String], yes: bool) -> (i32, bool) {
+    let detach = elevate::console_is_ours() && !yes;
+    if detach {
+        elevate::show_console(false);
+    } else {
+        io.say(&style::note(
+            "Administrator rights are needed: confirm the Windows prompt. It continues in a new window.",
+        ));
+    }
+    let result = elevate::relaunch_elevated(args, !detach);
+    if detach && !matches!(result, Ok(elevate::Relaunch::Started)) {
+        elevate::show_console(true);
+        io.say(&style::banner("Setup", "Sign-in alerts and remote control of this PC through Telegram"));
+    }
+    match result {
+        Ok(elevate::Relaunch::Started) => (0, false),
         Ok(elevate::Relaunch::Exited(code)) => {
             if code != 0 {
-                io.say(&format!("Setup ended with exit code {code}."));
+                io.say(&style::note(&format!("The administrator window ended with exit code {code}.")));
             }
             (code as i32, false)
         }
         Ok(elevate::Relaunch::Declined) => {
-            io.say("Administrator rights were not granted, so nothing was changed.");
-            io.say("Run the program again and choose Yes in the Windows prompt.");
+            io.say("");
+            io.say(&style::warn("Administrator rights were not granted, so nothing was changed."));
+            io.say(&style::note("Start Vigil.exe again and choose Yes in the Windows prompt."));
             (1, true)
         }
         Err(e) => {
-            io.say(&format!("ERROR: {e}"));
+            io.say(&style::fail(&e));
             (1, true)
         }
     }
-}
-
-/// Hidden diagnostic `extract-tray <path>`: write the embedded tray to a new file, verify it and
-/// print its size and SHA-256 (used by scripts/build.ps1 to check the release file).
-pub(crate) fn extract_tray(path: &Path) -> Result<(), String> {
-    let (hash, size) = files::extract_tray(path)?;
-    println!("Extracted the embedded tray to {} ({size} bytes, SHA-256 {hash}).", path.display());
-    Ok(())
 }
 
 #[cfg(test)]
@@ -191,7 +259,7 @@ mod tests {
 
     #[test]
     fn setup_refuses_a_custom_data_dir() {
-        let dir = std::env::temp_dir().join(format!("predator-setup-{}", crate::util::rand::hex(4)));
+        let dir = std::env::temp_dir().join(format!("vigil-setup-{}", crate::util::rand::hex(4)));
         let data = DataCtx::new(Some(&dir));
         let mut con = io::ScriptedIo::new(&[]);
         let (code, pause) = run_inner(&mut con, &data, &SetupOptions::default());

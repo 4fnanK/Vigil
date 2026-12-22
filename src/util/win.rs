@@ -257,10 +257,10 @@ mod tests {
 
     #[test]
     fn wide_roundtrip() {
-        let w = wide("Predator ✓");
+        let w = wide("Vigil ✓");
         assert_eq!(*w.last().unwrap(), 0);
-        assert_eq!(from_wide(&w), "Predator ✓");
-        assert_eq!(unsafe { from_wide_ptr(w.as_ptr()) }, "Predator ✓");
+        assert_eq!(from_wide(&w), "Vigil ✓");
+        assert_eq!(unsafe { from_wide_ptr(w.as_ptr()) }, "Vigil ✓");
         assert_eq!(unsafe { from_wide_ptr(std::ptr::null()) }, "");
     }
 

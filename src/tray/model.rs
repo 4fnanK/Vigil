@@ -432,7 +432,7 @@ pub fn users_report(users: &[crate::ipc::UserInfo], date: &dyn Fn(i64) -> String
     lines.push("Access is decided by the numeric Telegram id only; names are for display.".to_string());
     lines.push(
         "To remove an account, send /users to the bot from an Admin account, or use the setup menu \
-         (run predator-service.exe as administrator)."
+         (run Vigil.exe as administrator)."
             .to_string(),
     );
     lines.join("\n")
@@ -530,6 +530,7 @@ pub const ID_START_SERVICE: u32 = 4;
 pub const ID_EXIT: u32 = 5;
 pub const ID_PAIR_USER: u32 = 6;
 pub const ID_TELEGRAM_USERS: u32 = 7;
+pub const ID_UNINSTALL: u32 = 8;
 /// Quick toggles: base + `Feature::index()`.
 pub const ID_QUICK_TOGGLE_BASE: u32 = 100;
 /// "Feature Settings" submenu: base + `Feature::index()`.
@@ -543,6 +544,8 @@ pub const LABEL_FEATURE_SETTINGS: &str = "Feature Settings";
 pub const LABEL_RESTART_SERVICE: &str = "Restart Service";
 pub const LABEL_START_SERVICE: &str = "Start Service (admin)…";
 pub const LABEL_EXIT: &str = "Exit Tray Application";
+/// Removes Vigil completely (`Vigil.exe uninstall-app`, asks for administrator rights).
+pub const LABEL_UNINSTALL: &str = "Uninstall Vigil…";
 /// Multi-user items (enabled while the service answers).
 pub const LABEL_PAIR_USER: &str = "Pair Telegram User…";
 pub const LABEL_TELEGRAM_USERS: &str = "Telegram Users…";
@@ -567,6 +570,7 @@ pub enum MenuAction {
     ToggleFeature(Feature),
     RestartService,
     StartService,
+    Uninstall,
     Exit,
 }
 
@@ -580,6 +584,7 @@ impl MenuAction {
             ID_TELEGRAM_USERS => Some(MenuAction::TelegramUsers),
             ID_RESTART_SERVICE => Some(MenuAction::RestartService),
             ID_START_SERVICE => Some(MenuAction::StartService),
+            ID_UNINSTALL => Some(MenuAction::Uninstall),
             ID_EXIT => Some(MenuAction::Exit),
             _ => [ID_QUICK_TOGGLE_BASE, ID_FEATURE_SETTINGS_BASE]
                 .iter()
@@ -659,6 +664,8 @@ pub fn build_menu(s: &Snapshot, bot_username: Option<&str>) -> Vec<MenuEntry> {
         menu.push(start);
     }
     menu.push(item(ID_RESTART_SERVICE, LABEL_RESTART_SERVICE, s.running(), false));
+    menu.push(MenuEntry::Separator);
+    menu.push(item(ID_UNINSTALL, LABEL_UNINSTALL, true, false));
     menu.push(item(ID_EXIT, LABEL_EXIT, true, false));
     menu
 }
@@ -1052,9 +1059,9 @@ fn duration_ms(d: Duration) -> u32 {
 /// or the network is down), is polled every minute until it is fully up, so the tooltip shows
 /// the recovery as quickly as before instead of up to [`SAFETY_REFRESH`] late. Lasting states
 /// ("invalid token", "not configured") keep the slow refresh.
-pub fn refresh_period(predator_watched: bool, s: &Snapshot) -> RefreshPeriod {
+pub fn refresh_period(service_watched: bool, s: &Snapshot) -> RefreshPeriod {
     let settling = s.running() && (!s.online() || s.telegram_offline());
-    if !predator_watched || settling { RefreshPeriod::Poll } else { RefreshPeriod::Safety }
+    if !service_watched || settling { RefreshPeriod::Poll } else { RefreshPeriod::Safety }
 }
 
 /// Re-set the refresh timer after a refresh (the next periodic refresh then comes one full period
@@ -1383,9 +1390,10 @@ mod tests {
         assert_eq!(MenuAction::from_id(ID_RESTART_SERVICE), Some(MenuAction::RestartService));
         assert_eq!(MenuAction::from_id(ID_START_SERVICE), Some(MenuAction::StartService));
         assert_eq!(MenuAction::from_id(ID_EXIT), Some(MenuAction::Exit));
+        assert_eq!(MenuAction::from_id(ID_UNINSTALL), Some(MenuAction::Uninstall));
         assert_eq!(MenuAction::from_id(ID_PAIR_USER), Some(MenuAction::PairUser));
         assert_eq!(MenuAction::from_id(ID_TELEGRAM_USERS), Some(MenuAction::TelegramUsers));
-        for bad in [0, 8, 99, 110, 150, 199, 210, 300, u32::MAX] {
+        for bad in [0, 9, 99, 110, 150, 199, 210, 300, u32::MAX] {
             assert_eq!(MenuAction::from_id(bad), None, "id {bad}");
         }
     }
@@ -1450,6 +1458,8 @@ mod tests {
                 "Feature Settings",
                 "-",
                 "Restart Service",
+                "-",
+                "Uninstall Vigil…",
                 "Exit Tray Application"
             ]
         );
@@ -1532,6 +1542,8 @@ mod tests {
                 "-",
                 "Start Service (admin)…",
                 "Restart Service",
+                "-",
+                "Uninstall Vigil…",
                 "Exit Tray Application"
             ]
         );

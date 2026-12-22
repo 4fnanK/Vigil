@@ -1,6 +1,6 @@
 [package]
-name = "predator"
-version = "1.1.0"
+name = "vigil"
+version = "2.0.0"
 edition = "2024"
 rust-version = "1.88"
 description = "Vigil - lightweight Windows remote control and login monitor via Telegram"
@@ -13,23 +13,15 @@ publish = false
 build = "build.rs"
 
 [lib]
-name = "predator"
+name = "vigil"
 path = "src/lib.rs"
 
+# One program file: the Windows service, the setup / management console, the command-line tool
+# and the notification-area (tray) icon (`Vigil.exe tray`, started by the service in the
+# owner's session). Released as Vigil_<version>.exe, installed as Vigil.exe.
 [[bin]]
-name = "predator-service"
-path = "src/bin/predator-service.rs"
-
-[[bin]]
-name = "predator-tray"
-path = "src/bin/predator-tray.rs"
-
-[features]
-default = []
-# Single-file release: embeds predator-tray.exe (path in the PREDATOR_EMBED_TRAY environment
-# variable, set by scripts/build.ps1) into predator-service.exe, which then installs both itself.
-# Only for `--bin predator-service`; build the tray first without it.
-embed-tray = []
+name = "vigil"
+path = "src/bin/vigil.rs"
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }

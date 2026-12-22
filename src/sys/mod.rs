@@ -3,8 +3,8 @@
 //! Nothing in this crate ever executes a command string received from Telegram: every action is
 //! a fixed Rust function, and the only programs ever started from here are the Tailscale CLI
 //! (`tailscale.exe status --json --peers=false | up | down`, discovered from the registry/service
-//! config), our own `predator-tray.exe --lock` session helper and our own
-//! `predator-service.exe ssid-helper` (Wi-Fi SSID lookup kept out of the service process) — all
+//! config), our own `Vigil.exe --lock` session helper and our own
+//! `Vigil.exe ssid-helper` (Wi-Fi SSID lookup kept out of the service process) — all
 //! with fixed argument lists, created under `process::SPAWN_LOCK`.
 
 pub mod battery;
@@ -54,15 +54,6 @@ impl PowerAction {
             PowerAction::Restart => "Restart",
             PowerAction::Sleep => "Sleep",
             PowerAction::Hibernate => "Hibernate",
-        }
-    }
-
-    pub fn emoji(self) -> &'static str {
-        match self {
-            PowerAction::Shutdown => "⏻",
-            PowerAction::Restart => "🔄",
-            PowerAction::Sleep => "💤",
-            PowerAction::Hibernate => "🌙",
         }
     }
 }

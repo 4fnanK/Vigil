@@ -650,7 +650,7 @@ mod tests {
 
     #[test]
     fn persist_and_notify() {
-        let dir = std::env::temp_dir().join(format!("predator-cfg-{}", crate::util::rand::hex(4)));
+        let dir = std::env::temp_dir().join(format!("vigil-cfg-{}", crate::util::rand::hex(4)));
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join("settings.json");
         let store = SettingsStore::load(&p).unwrap();
@@ -677,7 +677,7 @@ mod tests {
     }
 
     fn temp_settings(tag: &str) -> (PathBuf, PathBuf) {
-        let dir = std::env::temp_dir().join(format!("predator-cfg-{tag}-{}", crate::util::rand::hex(4)));
+        let dir = std::env::temp_dir().join(format!("vigil-cfg-{tag}-{}", crate::util::rand::hex(4)));
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join("settings.json");
         (dir, p)

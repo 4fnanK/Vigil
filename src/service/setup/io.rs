@@ -1,9 +1,9 @@
 //! Console input/output of the setup wizard and the management menu, behind a small trait so the
-//! dialogs can be tested with scripted input.
+//! dialogs can be tested with scripted input. Everything typed is visible (also the bot token).
 
 use std::io::{BufRead, Write};
 
-use super::super::winsec::{self, Secret};
+use super::style;
 
 /// Text in, text out. `None` from [`Io::ask`] means end of input (closed console or pipe).
 pub(crate) trait Io {
@@ -11,8 +11,6 @@ pub(crate) trait Io {
     fn say(&mut self, text: &str);
     /// Show `prompt` (no newline) and read one line, without the line break.
     fn ask(&mut self, prompt: &str) -> Option<String>;
-    /// Like [`Io::ask`], but the input is not echoed (bot token).
-    fn ask_secret(&mut self, prompt: &str) -> Result<Secret, String>;
 }
 
 /// The process console (stdout / stdin).
@@ -32,11 +30,6 @@ impl Io for ConsoleIo {
             Ok(_) => Some(line.trim_end_matches(['\r', '\n']).to_string()),
         }
     }
-
-    fn ask_secret(&mut self, prompt: &str) -> Result<Secret, String> {
-        let _ = std::io::stdout().flush();
-        winsec::read_hidden_line(prompt)
-    }
 }
 
 /// `y`/`yes`/`n`/`no` (any case, surrounding spaces ignored); an empty answer is `default`.
@@ -55,18 +48,18 @@ pub(crate) fn parse_yes_no(answer: &str, default: bool) -> Option<bool> {
 pub(crate) fn ask_yes_no(io: &mut dyn Io, question: &str, default: bool) -> Option<bool> {
     let hint = if default { "[Y/n]" } else { "[y/N]" };
     for _ in 0..5 {
-        let answer = io.ask(&format!("{question} {hint} "))?;
+        let answer = io.ask(&style::prompt(&format!("{question} {}", style::dim(hint))))?;
         if let Some(v) = parse_yes_no(&answer, default) {
             return Some(v);
         }
-        io.say("  Please answer y (yes) or n (no).");
+        io.say(&style::note("Please answer y (yes) or n (no)."));
     }
     None
 }
 
 /// "Press Enter to close" (end of input is fine too).
 pub(crate) fn pause(io: &mut dyn Io) {
-    let _ = io.ask("\nPress Enter to close this window.");
+    let _ = io.ask(&format!("\n  {} ", style::dim("Press Enter to close this window.")));
 }
 
 /// Scripted console for tests: answers come from a list, everything printed is recorded.
@@ -98,12 +91,6 @@ impl Io for ScriptedIo {
         self.out.push(prompt.to_string());
         self.answers.pop_front()
     }
-
-    fn ask_secret(&mut self, prompt: &str) -> Result<Secret, String> {
-        self.out.push(prompt.to_string());
-        // A secret is never echoed into the transcript.
-        Ok(Secret::new(self.answers.pop_front().unwrap_or_default()))
-    }
 }
 
 #[cfg(test)]
@@ -134,13 +121,5 @@ mod tests {
         assert_eq!(ask_yes_no(&mut io, "Q?", true), None, "end of input cancels");
         let mut io = ScriptedIo::new(&["a", "b", "c", "d", "e", "y"]);
         assert_eq!(ask_yes_no(&mut io, "Q?", true), None, "gives up after 5 unusable answers");
-    }
-
-    #[test]
-    fn secrets_are_not_recorded() {
-        let mut io = ScriptedIo::new(&["123:secret"]);
-        let s = io.ask_secret("Token: ").unwrap();
-        assert_eq!(s.expose(), "123:secret");
-        assert!(!io.text().contains("secret"));
     }
 }

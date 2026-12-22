@@ -16,7 +16,7 @@ use super::commands::{DataCtx, is_elevated};
 use super::runtime::catch;
 use super::winsec;
 use crate::features::Feature;
-use crate::paths::{SERVICE_NAME, TRAY_RUN_VALUE};
+use crate::paths::SERVICE_NAME;
 use crate::sys::{AcStatus, ConnectionType, ServiceState};
 use crate::util::win::{WinError, last_error, wide, wide_path};
 
@@ -234,7 +234,7 @@ pub(crate) fn run(data: &DataCtx, tailscale: bool) -> i32 {
     let root = &data.paths.root;
     if !root.exists() {
         if data.is_default {
-            r.fail(&format!("Data directory {} does not exist — run 'predator-service install'", root.display()));
+            r.fail(&format!("Data directory {} does not exist — run 'Vigil.exe install'", root.display()));
         } else {
             r.warn(&format!("Data directory {} does not exist", root.display()));
         }
@@ -244,7 +244,7 @@ pub(crate) fn run(data: &DataCtx, tailscale: bool) -> i32 {
                 r.ok(&format!("Data directory {} (SYSTEM + Administrators only)", root.display()))
             }
             Ok(sddl) if data.is_default => r.warn(&format!(
-                "Data directory {} has an unexpected ACL: {sddl}\nRun 'predator-service install' to fix it",
+                "Data directory {} has an unexpected ACL: {sddl}\nRun 'Vigil.exe install' to fix it",
                 root.display()
             )),
             Ok(_) => r.info(&format!("Data directory {} (custom location, ACL not enforced)", root.display())),
@@ -267,7 +267,7 @@ pub(crate) fn run(data: &DataCtx, tailscale: bool) -> i32 {
     if let Some(s) = &settings {
         match telegram_users_line(&s.authorized_users) {
             Some(line) => r.ok(&line),
-            None => r.warn("No Telegram user paired — run 'predator-service pair'"),
+            None => r.warn("No Telegram user paired — run 'Vigil.exe pair'"),
         }
         if !s.authorized_users.is_empty() && s.admin_count() == 0 {
             r.warn("No Telegram user is an admin: nobody can remove users from Telegram");
@@ -300,7 +300,7 @@ pub(crate) fn run(data: &DataCtx, tailscale: bool) -> i32 {
     let scope = check(&mut r, "token", || crate::secrets::stored_scope(&token_path));
     if let Some(res) = scope {
         match res {
-            Ok(None) => r.fail("No bot token stored — run 'predator-service set-token'"),
+            Ok(None) => r.fail("No bot token stored — run 'Vigil.exe set-token'"),
             Err(e) if !elevated => r.warn(&format!("Bot token not checked: {e}")),
             Err(e) => r.fail(&e),
             Ok(Some(scope)) => match crate::secrets::load_token(&token_path) {
@@ -346,7 +346,7 @@ pub(crate) fn run(data: &DataCtx, tailscale: bool) -> i32 {
         match res {
             Ok((text, true)) => r.ok(&format!("Logon audit policy: {text}")),
             Ok((text, false)) => {
-                r.warn(&format!("Logon audit policy incomplete: {text}\nRun 'predator-service audit enable'"))
+                r.warn(&format!("Logon audit policy incomplete: {text}\nRun 'Vigil.exe audit enable'"))
             }
             Err(e) => r.warn(&format!("Audit policy not readable: {e}")),
         }
@@ -472,11 +472,6 @@ pub(crate) fn run(data: &DataCtx, tailscale: bool) -> i32 {
         ServiceState::NotInstalled => r.warn(&format!("Service {SERVICE_NAME} not installed")),
         ServiceState::Running => r.ok(&format!("Service {SERVICE_NAME}: Running (PID {pid})")),
         other => r.warn(&format!("Service {SERVICE_NAME}: {}", other.label())),
-    }
-    match winsec::get_run_value(TRAY_RUN_VALUE) {
-        Some(v) => r.ok(&format!("Tray autostart: {v}")),
-        None if state == ServiceState::NotInstalled => {}
-        None => r.warn("Tray autostart (HKLM Run\\PredatorTray) missing"),
     }
 
     println!("\nSummary: {} OK, {} warning(s), {} failure(s)", r.ok, r.warn, r.fail);

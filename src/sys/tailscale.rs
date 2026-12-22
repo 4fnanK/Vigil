@@ -337,6 +337,52 @@ fn parse_status_json(stdout: &str) -> Result<Backend, String> {
     })
 }
 
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct AccountJson {
+    #[serde(rename = "Self", deserialize_with = "lenient")]
+    self_node: Option<SelfUserJson>,
+    #[serde(rename = "User", deserialize_with = "lenient")]
+    users: Option<std::collections::HashMap<String, UserJson>>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct SelfUserJson {
+    #[serde(rename = "UserID", deserialize_with = "lenient")]
+    user_id: Option<i64>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct UserJson {
+    #[serde(rename = "LoginName", deserialize_with = "lenient")]
+    login_name: Option<String>,
+}
+
+/// The login name (e-mail / identity) of the account this node is signed in with, from the full
+/// `status --json` output (`User[Self.UserID].LoginName`; the map is empty with `--peers=false`).
+fn parse_account(stdout: &str) -> Option<String> {
+    json_candidates(stdout).into_iter().find_map(|start| {
+        let j: AccountJson =
+            serde_json::Deserializer::from_str(stdout.get(start..)?).into_iter::<AccountJson>().next()?.ok()?;
+        let id = j.self_node?.user_id.filter(|id| *id != 0)?;
+        j.users?.remove(&id.to_string())?.login_name.and_then(non_empty)
+    })
+}
+
+/// The Tailscale account this PC is signed in with (`None`: not installed, not signed in, the
+/// daemon is not running, or the CLI could not tell). Runs the full status once (all peers), so
+/// it is meant for setup, not for the bot.
+pub fn account_login(cli: &Path) -> Option<String> {
+    let out =
+        process::run_with_timeout_capped(cli, &STATUS_ARGS_LEGACY, STATUS_TIMEOUT, LEGACY_STATUS_CAPTURE_BYTES).ok()?;
+    if out.timed_out {
+        return None;
+    }
+    parse_account(&out.stdout)
+}
+
 fn apply_backend(st: &mut TailscaleStatus, b: &Backend) {
     st.backend_state = (!b.state.is_empty()).then(|| b.state.clone());
     st.connected = b.is_running();
@@ -1294,6 +1340,21 @@ mod tests {
       "Self":null,"Health":null,"CurrentTailnet":null}"#;
 
     #[test]
+    fn account_of_this_node() {
+        // The sample's Self has no UserID: nothing is guessed.
+        assert_eq!(parse_account(RUNNING), None);
+        let with_id = RUNNING.replace(r#""OS": "windows","#, r#""OS": "windows", "UserID": 1234,"#);
+        assert_eq!(parse_account(&with_id).as_deref(), Some("user@example.com"));
+        let noisy = format!("Warning: client version differs\n{with_id}\ntrailing");
+        assert_eq!(parse_account(&noisy).as_deref(), Some("user@example.com"));
+        let other = with_id.replace(r#""UserID": 1234"#, r#""UserID": 99"#);
+        assert_eq!(parse_account(&other), None, "no profile for that user id");
+        assert_eq!(parse_account(NEEDS_LOGIN), None);
+        assert_eq!(parse_account(STOPPED), None);
+        assert_eq!(parse_account("garbage"), None);
+    }
+
+    #[test]
     fn parse_running() {
         let b = parse_status_json(RUNNING).unwrap();
         assert_eq!(b.state, "Running");
@@ -1742,7 +1803,7 @@ mod tests {
     fn installed_app_check_compares_final_paths() {
         use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
 
-        let root = std::env::temp_dir().join(format!("predator-ts-canonical-test-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("vigil-ts-canonical-test-{}", std::process::id()));
         let install = root.join("Tailscale Install Folder");
         let other = root.join("Other Folder");
         std::fs::create_dir_all(install.join("sub")).unwrap();
@@ -1882,7 +1943,7 @@ mod tests {
 
         let sysroot = std::env::var_os("SystemRoot").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
         let ping = sysroot.join("System32").join("PING.EXE");
-        let dir = std::env::temp_dir().join(format!("predator-ts-app-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("vigil-ts-app-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let stand_in = dir.join(APP_EXE);
         std::fs::copy(&ping, &stand_in).unwrap();

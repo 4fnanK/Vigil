@@ -173,7 +173,7 @@ mod tests {
     use crate::notify::NotificationKind;
 
     fn temp_path(tag: &str) -> (PathBuf, PathBuf) {
-        let dir = std::env::temp_dir().join(format!("predator-hist-{tag}-{}", crate::util::rand::hex(4)));
+        let dir = std::env::temp_dir().join(format!("vigil-hist-{tag}-{}", crate::util::rand::hex(4)));
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join("history.json");
         (dir, p)

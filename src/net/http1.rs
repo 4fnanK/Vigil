@@ -624,7 +624,7 @@ mod tests {
         for bad in ["", "bot/x", "/a b", "/a\r\nHost: x", "/\u{7f}", "/ü"] {
             assert!(!valid_path(bad), "{bad:?}");
         }
-        assert_eq!(sanitize_header_value("Predator/1.0 (x)"), "Predator/1.0 (x)");
+        assert_eq!(sanitize_header_value("Vigil/1.0 (x)"), "Vigil/1.0 (x)");
         assert_eq!(sanitize_header_value("a\r\nb\tü"), "a__b__");
         assert_eq!(sanitize_header_value(&"x".repeat(300)).len(), 256);
     }

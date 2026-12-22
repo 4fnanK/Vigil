@@ -7,6 +7,7 @@ mod commands;
 mod console;
 mod install;
 mod ipc_server;
+mod legacy;
 mod pairing;
 pub(crate) mod pipe;
 mod poller;
@@ -17,17 +18,17 @@ mod sender;
 mod setup;
 mod slot;
 mod text;
+mod tray_start;
 mod winsec;
 
 use cli::Command;
 use commands::DataCtx;
 
-/// Entry point of `predator-service.exe` (released as `Vigil.exe`). With no
-/// arguments it runs under the SCM, or — when started outside it (double-click) — the
-/// interactive setup; `service` runs under the SCM only; anything else is a CLI subcommand.
-/// Returns the process exit code.
+/// Entry point of `Vigil.exe` for everything except the tray icon and the lock helper (see
+/// [`crate::app_main`]). With no arguments it runs under the SCM, or — when started outside it
+/// (double-click) — the interactive setup; `service` runs under the SCM only; anything else is
+/// a CLI subcommand. Returns the process exit code.
 pub fn main_entry() -> i32 {
-    restrict_dll_search();
     // args_os: never panic on non-UTF-16-clean arguments.
     let argv: Vec<String> = std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
     let inv = match cli::parse(&argv) {
@@ -107,7 +108,7 @@ pub fn main_entry() -> i32 {
         Command::SsidHelper => return crate::sys::network::ssid_helper_main(),
         Command::PerfHelper => return crate::sys::perf::perf_helper_main(),
         Command::Performance => commands::performance(),
-        Command::ExtractTray(path) => setup::extract_tray(path),
+        Command::UninstallApp(opts) => return setup::run_uninstall_app(&data, opts),
     };
     match result {
         Ok(()) => 0,
@@ -124,7 +125,7 @@ pub fn main_entry() -> i32 {
 /// folder, where a planted `version.dll` would otherwise run as administrator. The static
 /// imports get the same rule from the image (`/DEPENDENTLOADFLAG:0x800`, see build.rs). Vigil
 /// ships no DLLs of its own.
-fn restrict_dll_search() {
+pub fn restrict_dll_search() {
     use windows_sys::Win32::System::LibraryLoader::{LOAD_LIBRARY_SEARCH_SYSTEM32, SetDefaultDllDirectories};
     // SAFETY: plain process-wide setting, called before anything is loaded on demand. A failure
     // (not expected on Windows 10/11) only keeps the default search order.

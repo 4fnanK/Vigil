@@ -1,10 +1,12 @@
 //! The management menu (service installed), written against [`Io`] and [`MenuEnv`] like the
-//! wizard so every choice is tested with scripted input.
+//! wizard so every choice is tested with scripted input. The options are numbered without gaps;
+//! "Update" is listed only while the running program differs from the installed one.
 
 use std::path::PathBuf;
 
 use super::super::winsec::Secret;
 use super::io::{Io, ask_yes_no};
+use super::style::{self, Tone};
 use super::wizard::{BotInfo, ask_token, clean_token};
 use crate::telegram::api::is_valid_token_format;
 
@@ -13,11 +15,12 @@ use crate::telegram::api::is_valid_token_format;
 pub(crate) struct MenuState {
     /// `Running`, `Stopped`, ...
     pub service: String,
+    pub running: bool,
     pub bot: Option<String>,
     pub users: usize,
     pub install_dir: PathBuf,
     pub installed_version: Option<String>,
-    /// The running program differs from the installed one (option 5 is offered).
+    /// The running program differs from the installed one ("Update" is offered).
     pub update_available: bool,
 }
 
@@ -27,45 +30,72 @@ pub(crate) enum MenuChoice {
     Pair,
     Users,
     Token,
-    Update,
     OpenBot,
+    Update,
     Uninstall,
     Exit,
 }
 
-/// Parse the typed choice. `5` exists only while an update is available.
-pub(crate) fn parse_choice(input: &str, update_available: bool) -> Option<MenuChoice> {
-    Some(match input.trim() {
-        "1" => MenuChoice::Status,
-        "2" => MenuChoice::Pair,
-        "3" => MenuChoice::Users,
-        "4" => MenuChoice::Token,
-        "5" if update_available => MenuChoice::Update,
-        "6" => MenuChoice::OpenBot,
-        "7" => MenuChoice::Uninstall,
-        "0" | "q" | "Q" | "exit" => MenuChoice::Exit,
-        _ => return None,
-    })
+/// The numbered options, in order (option `n` is `items[n - 1]`; 0 is Exit).
+pub(crate) fn menu_items(update_available: bool) -> Vec<MenuChoice> {
+    let mut v = vec![MenuChoice::Status, MenuChoice::Pair, MenuChoice::Users, MenuChoice::Token, MenuChoice::OpenBot];
+    if update_available {
+        v.push(MenuChoice::Update);
+    }
+    v.push(MenuChoice::Uninstall);
+    v
+}
+
+/// Parse the typed choice against the options shown.
+pub(crate) fn parse_choice(input: &str, items: &[MenuChoice]) -> Option<MenuChoice> {
+    let a = input.trim();
+    if matches!(a, "0" | "q" | "Q" | "exit") {
+        return Some(MenuChoice::Exit);
+    }
+    let n = a.parse::<usize>().ok().filter(|n| *n >= 1)?;
+    items.get(n - 1).copied()
+}
+
+fn label(choice: MenuChoice) -> String {
+    match choice {
+        MenuChoice::Status => "Status".into(),
+        MenuChoice::Pair => "Pair a Telegram account".into(),
+        MenuChoice::Users => "Telegram users (list / remove)".into(),
+        MenuChoice::Token => "Change the bot token".into(),
+        MenuChoice::OpenBot => "Open the bot in Telegram".into(),
+        MenuChoice::Update => format!("Update the installed program to {}", crate::VERSION),
+        MenuChoice::Uninstall => "Uninstall Vigil".into(),
+        MenuChoice::Exit => "Exit".into(),
+    }
 }
 
 /// Header and options.
 pub(crate) fn menu_text(st: &MenuState) -> String {
-    let mut s = format!("\n{} {} - installed\n", crate::PRODUCT_NAME, crate::VERSION);
-    let bot = st.bot.as_deref().map(|b| format!("@{b}")).unwrap_or_else(|| "unknown".into());
-    s.push_str(&format!("  Service: {} | Bot: {bot} | Telegram users: {}\n", st.service, st.users));
-    let version = st.installed_version.as_deref().map(|v| format!(" (version {v})")).unwrap_or_default();
-    s.push_str(&format!("  Installed in {}{version}\n\n", st.install_dir.display()));
-    s.push_str("  1  Status\n");
-    s.push_str("  2  Pair a Telegram user\n");
-    s.push_str("  3  Telegram users (list / remove)\n");
-    s.push_str("  4  Change bot token\n");
+    let version = st.installed_version.as_deref().map(|v| format!("  ·  version {v}")).unwrap_or_default();
+    let mut lines = vec![
+        style::banner("Manage", &format!("Installed in {}{version}", st.install_dir.display())),
+        String::new(),
+        style::row("Service", &style::dot(if st.running { Tone::Good } else { Tone::Bad }, &st.service)),
+        style::row("Bot", &st.bot.as_deref().map(|b| format!("@{b}")).unwrap_or_else(|| "unknown".into())),
+        style::row(
+            "Telegram users",
+            &match st.users {
+                0 => "none paired yet".to_string(),
+                1 => "1 paired".to_string(),
+                n => format!("{n} paired"),
+            },
+        ),
+    ];
     if st.update_available {
-        s.push_str(&format!("  5  Update installed program to this version ({})\n", crate::VERSION));
+        lines.push(String::new());
+        lines.push(style::warn(&format!("This file is version {}; choose Update to install it.", crate::VERSION)));
     }
-    s.push_str("  6  Open the bot in Telegram\n");
-    s.push_str("  7  Uninstall\n");
-    s.push_str("  0  Exit");
-    s
+    lines.push(String::new());
+    for (i, item) in menu_items(st.update_available).into_iter().enumerate() {
+        lines.push(style::choice(&(i + 1).to_string(), &label(item)));
+    }
+    lines.push(style::choice("0", &label(MenuChoice::Exit)));
+    lines.join("\n")
 }
 
 /// A numeric Telegram user id (positive).
@@ -88,6 +118,8 @@ pub(crate) trait MenuEnv {
     fn update(&mut self) -> Result<(), String>;
     /// Open the bot chat in the user's browser; returns the link.
     fn open_bot(&mut self) -> Result<String, String>;
+    /// Remove everything (service, tray, program folder, Installed apps entry; the data folder
+    /// with `purge_data`).
     /// `Ok(None)` = removed; `Ok(Some(problem))` = the service is gone but a later step failed
     /// (e.g. the audit policy was not restored); `Err` = the service is still installed.
     fn uninstall(&mut self, purge_data: bool) -> Result<Option<String>, String>;
@@ -107,9 +139,9 @@ pub(crate) fn run_menu(io: &mut dyn Io, env: &mut dyn MenuEnv) -> MenuExit {
     loop {
         let st = env.state();
         io.say(&menu_text(&st));
-        let Some(answer) = io.ask("\nChoose an option: ") else { return MenuExit::Exit };
-        let Some(choice) = parse_choice(&answer, st.update_available) else {
-            io.say("  Please type one of the numbers shown.");
+        let Some(answer) = io.ask(&style::prompt("Choose an option:")) else { return MenuExit::Exit };
+        let Some(choice) = parse_choice(&answer, &menu_items(st.update_available)) else {
+            io.say(&style::note("Please type one of the numbers shown."));
             continue;
         };
         let result = match choice {
@@ -119,7 +151,7 @@ pub(crate) fn run_menu(io: &mut dyn Io, env: &mut dyn MenuEnv) -> MenuExit {
             MenuChoice::Users => users(io, env),
             MenuChoice::Token => change_token(io, env),
             MenuChoice::Update => update(io, env),
-            MenuChoice::OpenBot => env.open_bot().map(|link| io.say(&format!("  Opened {link}"))),
+            MenuChoice::OpenBot => env.open_bot().map(|link| io.say(&style::done(&format!("Opened {link}")))),
             MenuChoice::Uninstall => match uninstall(io, env) {
                 Ok(true) => return MenuExit::Uninstalled,
                 Ok(false) => Ok(()),
@@ -127,84 +159,104 @@ pub(crate) fn run_menu(io: &mut dyn Io, env: &mut dyn MenuEnv) -> MenuExit {
             },
         };
         if let Err(e) = result {
-            io.say(&format!("  ERROR: {e}"));
+            io.say(&style::fail(&e));
         }
     }
 }
 
 fn pair(io: &mut dyn Io, env: &mut dyn MenuEnv) -> Result<(), String> {
-    io.say("  A one-time code is shown. The person sends /pair CODE to the bot in a private chat (or opens");
-    io.say("  the link), and gets access. The code expires after 10 minutes and works only once.");
-    let Some(admin) = ask_yes_no(io, "  Make this account an Admin (can also remove users)?", false) else {
+    io.say(&style::section("Pair a Telegram account"));
+    io.say(&style::note(
+        "A one-time code is shown. The person sends /pair CODE to the bot in a private chat (or\n\
+         opens the link) and gets access. The code expires after 10 minutes and works only once.",
+    ));
+    let Some(admin) = ask_yes_no(io, "Make this account an Admin (can also remove users)?", false) else {
         return Ok(());
     };
     env.pair(admin)
 }
 
 fn users(io: &mut dyn Io, env: &mut dyn MenuEnv) -> Result<(), String> {
+    io.say(&style::section("Telegram users"));
     env.list_users()?;
-    let Some(answer) = io.ask("\n  Type a user id to remove that account, or press Enter to go back: ") else {
+    let Some(answer) = io.ask(&style::prompt("User id to remove (Enter goes back):")) else {
         return Ok(());
     };
     if answer.trim().is_empty() {
         return Ok(());
     }
     let id = parse_user_id(&answer).ok_or_else(|| format!("'{}' is not a numeric Telegram user id", answer.trim()))?;
-    if ask_yes_no(io, &format!("  Remove Telegram user {id}? It loses access immediately."), false) != Some(true) {
+    if ask_yes_no(io, &format!("Remove Telegram user {id}? It loses access immediately."), false) != Some(true) {
         return Ok(());
     }
     env.remove_user(id)
 }
 
 fn change_token(io: &mut dyn Io, env: &mut dyn MenuEnv) -> Result<(), String> {
-    io.say("  Paired users stay authorized. With a token of a DIFFERENT bot, everyone must open the new");
-    io.say("  bot and press Start once, otherwise Telegram cannot deliver its messages.");
+    io.say(&style::section("Change the bot token"));
+    io.say(&style::note(
+        "Paired users stay authorized. With the token of a DIFFERENT bot, everyone must open the\n\
+         new bot and press Start once, otherwise Telegram cannot deliver its messages.",
+    ));
     let mut verify = |t: &str| env.verify_token(t);
     let Some((token, bot)) = ask_token(io, &mut verify)? else { return Ok(()) };
     env.store_token(&token, &bot)?;
     drop(token);
-    io.say(&format!("  Token stored for {}.", bot.label()));
+    io.say(&style::done(&format!("Token saved for {}.", bot.label())));
     if env.service_running() {
-        if ask_yes_no(io, "  Restart the service now so it uses the new token?", true) == Some(true) {
+        if ask_yes_no(io, "Restart the service now so it uses the new token?", true) == Some(true) {
             env.restart_service()?;
-            io.say("  Service restarted.");
+            io.say(&style::done("Service restarted."));
         } else {
-            io.say("  The service keeps the previous token until it restarts.");
+            io.say(&style::note("The service keeps the previous token until it restarts."));
         }
     }
     Ok(())
 }
 
 fn update(io: &mut dyn Io, env: &mut dyn MenuEnv) -> Result<(), String> {
-    io.say(&format!("  The service and the tray icon stop for a few seconds, then version {} starts.", crate::VERSION));
-    if ask_yes_no(io, "  Update now?", true) != Some(true) {
+    io.say(&style::section("Update"));
+    io.say(&style::note(&format!(
+        "The service and the tray icon stop for a few seconds, then version {} starts.",
+        crate::VERSION
+    )));
+    if ask_yes_no(io, "Update now?", true) != Some(true) {
         return Ok(());
     }
     env.update()?;
-    io.say("  Update complete.");
+    io.say(&style::done("Update complete."));
     Ok(())
 }
 
-/// `Ok(true)` = uninstalled (the menu ends).
+/// Confirm and remove Vigil. `Ok(true)` = uninstalled.
 fn uninstall(io: &mut dyn Io, env: &mut dyn MenuEnv) -> Result<bool, String> {
-    io.say("  This removes the service, the tray icon and its autostart and the program files, and");
-    io.say("  restores the original logon audit policy.");
-    if ask_yes_no(io, "  Uninstall Vigil?", false) != Some(true) {
-        return Ok(false);
+    match confirm_uninstall(io) {
+        Some(purge) => finish_uninstall(io, env, purge),
+        None => Ok(false),
     }
-    let Some(purge) = ask_yes_no(
-        io,
-        "  Also delete the data folder (bot token, Telegram users, settings, logs)? Keep it to reinstall later.",
-        false,
-    ) else {
-        return Ok(false);
-    };
+}
+
+/// Explain and ask. `Some(delete the data folder too)`; `None` = do not uninstall.
+pub(crate) fn confirm_uninstall(io: &mut dyn Io) -> Option<bool> {
+    io.say(&style::section("Uninstall Vigil"));
+    io.say(&style::note(
+        "This stops and removes the service and the tray icon, deletes the program folder and the\n\
+         entry in Installed apps, and restores the original logon audit policy.",
+    ));
+    if ask_yes_no(io, "Uninstall Vigil?", false) != Some(true) {
+        return None;
+    }
+    ask_yes_no(io, "Also delete the bot token, Telegram users, settings and logs? (No keeps them)", true)
+}
+
+/// Remove (already confirmed) and report.
+pub(crate) fn finish_uninstall(io: &mut dyn Io, env: &mut dyn MenuEnv, purge: bool) -> Result<bool, String> {
     match env.uninstall(purge)? {
-        None => io.say("  Vigil was removed."),
+        None => io.say(&style::done("Vigil was removed from this PC.")),
         // The service is gone, so the menu (which manages it) ends either way.
         Some(problem) => {
-            io.say(&format!("  WARNING: {problem}"));
-            io.say("  Vigil was removed, but see the warning above.");
+            io.say(&style::warn(&problem));
+            io.say(&style::done("Vigil was removed, but see the warning above."));
         }
     }
     Ok(true)
@@ -220,7 +272,7 @@ pub(crate) fn run_unattended(
 ) -> Result<(), String> {
     let st = env.state();
     if st.update_available {
-        io.say(&format!("Updating the installed program to version {}...", crate::VERSION));
+        io.say(&style::note(&format!("Updating the installed program to version {}...", crate::VERSION)));
         env.update()?;
     }
     if let Some(token) = token {
@@ -263,9 +315,10 @@ mod tests {
         fn state(&mut self) -> MenuState {
             MenuState {
                 service: "Running".into(),
+                running: true,
                 bot: Some("ExampleBot".into()),
                 users: 1,
-                install_dir: PathBuf::from(r"C:\Program Files\Predator"),
+                install_dir: PathBuf::from(r"C:\Program Files\Vigil"),
                 installed_version: Some("1.0.0".into()),
                 update_available: self.update_available,
             }
@@ -326,24 +379,37 @@ mod tests {
 
     #[test]
     fn choices() {
-        assert_eq!(parse_choice(" 1 ", false), Some(MenuChoice::Status));
-        assert_eq!(parse_choice("5", false), None, "no update offered");
-        assert_eq!(parse_choice("5", true), Some(MenuChoice::Update));
-        assert_eq!(parse_choice("0", false), Some(MenuChoice::Exit));
-        assert_eq!(parse_choice("9", true), None);
-        assert_eq!(parse_choice("", true), None);
+        let plain = menu_items(false);
+        let with_update = menu_items(true);
+        assert_eq!(parse_choice(" 1 ", &plain), Some(MenuChoice::Status));
+        assert_eq!(parse_choice("5", &plain), Some(MenuChoice::OpenBot));
+        assert_eq!(parse_choice("6", &plain), Some(MenuChoice::Uninstall), "no gap without an update");
+        assert_eq!(parse_choice("7", &plain), None);
+        assert_eq!(parse_choice("6", &with_update), Some(MenuChoice::Update));
+        assert_eq!(parse_choice("7", &with_update), Some(MenuChoice::Uninstall));
+        assert_eq!(parse_choice("0", &plain), Some(MenuChoice::Exit));
+        assert_eq!(parse_choice("", &plain), None);
+        assert_eq!(parse_choice("-1", &plain), None);
         assert_eq!(parse_user_id(" 123456789 "), Some(123456789));
         assert_eq!(parse_user_id("-5"), None);
         assert_eq!(parse_user_id("abc"), None);
-        let st = MenuState { update_available: false, ..Default::default() };
-        assert!(!menu_text(&st).contains("  5  "));
-        let st = MenuState { update_available: true, ..Default::default() };
+        let st = MenuState { running: true, service: "Running".into(), ..Default::default() };
         let t = menu_text(&st);
-        for item in ["1  Status", "2  Pair", "3  Telegram users", "4  Change bot token", "5  Update", "6  Open the bot"]
-        {
-            assert!(t.contains(item), "{item}");
+        for item in [
+            "[1]  Status",
+            "[2]  Pair a Telegram account",
+            "[3]  Telegram users",
+            "[4]  Change the bot token",
+            "[5]  Open the bot",
+            "[6]  Uninstall Vigil",
+            "[0]  Exit",
+        ] {
+            assert!(t.contains(item), "{item}\n{t}");
         }
-        assert!(t.contains("7  Uninstall") && t.contains("0  Exit"));
+        assert!(t.contains("● Running") && t.contains("none paired yet") && !t.contains("Update"));
+        let t = menu_text(&MenuState { update_available: true, users: 2, ..Default::default() });
+        assert!(t.contains("[6]  Update the installed program") && t.contains("[7]  Uninstall Vigil"), "{t}");
+        assert!(t.contains("2 paired"));
     }
 
     #[test]
@@ -361,15 +427,15 @@ mod tests {
             "4",
             TOKEN,
             "",  // token + restart
-            "6", // open bot
-            "5", // not offered -> retry message
+            "5", // open bot
+            "7", // not offered -> retry message
             "x",
             "0",
         ]);
         assert_eq!(run_menu(&mut io, &mut env), MenuExit::Exit);
         assert_eq!(env.calls.join(","), "status,pair:true,list,remove:123456789,list,verify,store,restart,open");
         assert!(io.text().contains("Please type one of the numbers shown."));
-        assert!(!io.text().contains("AAHYebz"));
+        assert!(!io.text().contains(TOKEN));
     }
 
     #[test]
@@ -378,14 +444,14 @@ mod tests {
         let mut io = ScriptedIo::new(&["3", "123456789", "y", "3", "abc", "0"]);
         assert_eq!(run_menu(&mut io, &mut env), MenuExit::Exit);
         let t = io.text();
-        assert!(t.contains("ERROR: The last admin cannot be removed"), "{t}");
+        assert!(t.contains("The last admin cannot be removed"), "{t}");
         assert!(t.contains("is not a numeric Telegram user id"));
     }
 
     #[test]
     fn update_and_uninstall() {
         let mut env = FakeMenu { update_available: true, ..Default::default() };
-        let mut io = ScriptedIo::new(&["5", "", "7", "n", "7", "y", "y"]);
+        let mut io = ScriptedIo::new(&["6", "", "7", "n", "7", "y", "y"]);
         assert_eq!(run_menu(&mut io, &mut env), MenuExit::Uninstalled);
         assert_eq!(env.calls.join(","), "update,uninstall:true");
         assert!(io.text().contains("was removed"));
@@ -398,20 +464,22 @@ mod tests {
     fn uninstall_with_problems_or_failure() {
         // Removed, but the audit policy was not restored: the menu ends and says so.
         let mut env = FakeMenu { uninstall_result: Some(Ok("audit policy NOT restored".into())), ..Default::default() };
-        let mut io = ScriptedIo::new(&["7", "y", "n"]);
+        let mut io = ScriptedIo::new(&["6", "y", "n"]);
         assert_eq!(run_menu(&mut io, &mut env), MenuExit::Uninstalled);
+        assert_eq!(env.calls.join(","), "uninstall:false");
         let t = io.text();
-        assert!(t.contains("WARNING: audit policy NOT restored") && t.contains("see the warning above"), "{t}");
+        assert!(t.contains("audit policy NOT restored") && t.contains("see the warning above"), "{t}");
         // The service could not be removed: an error, and the menu stays.
         let mut env =
             FakeMenu { uninstall_result: Some(Err("Cannot delete the service".into())), ..Default::default() };
-        let mut io = ScriptedIo::new(&["7", "y", "n", "0"]);
+        let mut io = ScriptedIo::new(&["6", "y", "", "0"]);
         assert_eq!(run_menu(&mut io, &mut env), MenuExit::Exit);
         let t = io.text();
-        assert!(t.contains("ERROR: Cannot delete the service") && !t.contains("was removed"), "{t}");
+        assert!(t.contains("Cannot delete the service") && !t.contains("was removed"), "{t}");
+        assert_eq!(env.calls.join(","), "uninstall:true", "the data folder goes by default");
         // Declined, or no answer to the data question: nothing happens.
         let mut env = FakeMenu::default();
-        let mut io = ScriptedIo::new(&["7", "n", "7", "y"]);
+        let mut io = ScriptedIo::new(&["6", "n", "6", "y"]);
         assert_eq!(run_menu(&mut io, &mut env), MenuExit::Exit);
         assert!(env.calls.is_empty(), "{:?}", env.calls);
     }

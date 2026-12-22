@@ -57,7 +57,7 @@ pub const ALREADY_PAIRED: &str = "This Telegram account is already paired.";
 pub const ONLY_ADMINS: &str = "Only admins can remove users.";
 /// Callback alert for an admin pressing remove on their own entry.
 pub const CANNOT_REMOVE_SELF: &str = "You cannot remove your own account here. Ask another admin, or remove it on the PC \
-     (Vigil.exe → Telegram users, or 'predator-service users remove ID').";
+     (Vigil.exe → Telegram users, or 'Vigil.exe users remove ID').";
 /// How a new account is added (help, user list, `/pair` from a paired account).
 pub const HOW_TO_PAIR: &str = "To add a Telegram account, start pairing on the PC (tray menu <b>Pair Telegram \
                                User…</b> or the setup menu), then send <code>/pair CODE</code> from the new account \

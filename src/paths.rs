@@ -1,6 +1,6 @@
 //! Well-known names and on-disk locations.
 //!
-//! All persistent state lives under `%ProgramData%\Predator` (ACL: SYSTEM + Administrators only,
+//! All persistent state lives under `%ProgramData%\Vigil` (ACL: SYSTEM + Administrators only,
 //! set by the installer). The console/test mode can point the data root anywhere with
 //! `--data-dir`.
 //!
@@ -25,23 +25,27 @@ use windows_sys::Win32::Storage::FileSystem::{CreateDirectoryW, FILE_ATTRIBUTE_R
 pub const DATA_DIR_SDDL: &str = "O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
 
 /// Windows service (SCM) name.
-pub const SERVICE_NAME: &str = "PredatorRemoteController";
+pub const SERVICE_NAME: &str = "Vigil";
 /// Service display name.
 pub const SERVICE_DISPLAY_NAME: &str = "Vigil";
 /// Service description shown in services.msc.
 pub const SERVICE_DESCRIPTION: &str =
     "Monitors Windows/SSH logins and provides secure remote control of this PC through a private Telegram bot.";
-/// Local IPC named pipe used by the tray application.
-pub const PIPE_NAME: &str = r"\\.\pipe\PredatorRemoteController";
-/// File names of the two executables (installed side by side).
-pub const SERVICE_EXE: &str = "predator-service.exe";
-pub const TRAY_EXE: &str = "predator-tray.exe";
-/// HKLM Run value name for the tray autostart.
-pub const TRAY_RUN_VALUE: &str = "PredatorTray";
+/// Local IPC named pipe used by the tray icon.
+pub const PIPE_NAME: &str = r"\\.\pipe\Vigil";
+/// File name of the installed program (service, setup, command line and tray icon in one file).
+pub const SERVICE_EXE: &str = "Vigil.exe";
+/// Image name of the tray icon process (the same program, started as `Vigil.exe tray`).
+pub const TRAY_EXE: &str = SERVICE_EXE;
 /// Named mutex ensuring one tray instance per session.
-pub const TRAY_MUTEX: &str = r"Local\PredatorRemoteControllerTray";
+pub const TRAY_MUTEX: &str = r"Local\VigilTray";
+/// Folder name below Program Files and ProgramData.
+pub const PRODUCT_DIR: &str = "Vigil";
 /// Default install directory.
-pub const DEFAULT_INSTALL_DIR: &str = r"C:\Program Files\Predator";
+pub const DEFAULT_INSTALL_DIR: &str = r"C:\Program Files\Vigil";
+/// Key below `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall` that lists Vigil in
+/// Settings → Apps → Installed apps (and Programs and Features).
+pub const UNINSTALL_KEY: &str = "Vigil";
 
 /// Paths of every persistent file, relative to a data root.
 #[derive(Debug, Clone)]
@@ -50,13 +54,13 @@ pub struct DataPaths {
 }
 
 impl DataPaths {
-    /// `%ProgramData%\Predator` (falls back to `C:\ProgramData\Predator`).
+    /// `%ProgramData%\Vigil` (falls back to `C:\ProgramData\Vigil`).
     pub fn default_root() -> PathBuf {
         let base = std::env::var_os("ProgramData")
             .map(PathBuf::from)
             .filter(|p| p.is_absolute())
             .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
-        base.join("Predator")
+        base.join(PRODUCT_DIR)
     }
 
     pub fn new(root: impl Into<PathBuf>) -> Self {
@@ -106,7 +110,7 @@ impl DataPaths {
         self.root.join("logs")
     }
     pub fn log_file(&self) -> PathBuf {
-        self.logs_dir().join("predator.log")
+        self.logs_dir().join("vigil.log")
     }
     /// Unauthorized-access / security audit log.
     pub fn security_log(&self) -> PathBuf {
@@ -208,12 +212,13 @@ pub fn exe_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(DEFAULT_INSTALL_DIR))
 }
 
-/// Full path of the tray executable next to the running executable.
+/// Full path of the running program, which is also the tray icon and the `--lock` session helper
+/// (one program file).
 pub fn tray_exe_path() -> PathBuf {
-    exe_dir().join(TRAY_EXE)
+    std::env::current_exe().unwrap_or_else(|_| exe_dir().join(SERVICE_EXE))
 }
 
-/// Full path of the service executable next to the running executable.
+/// Full path of the program next to the running executable.
 pub fn service_exe_path() -> PathBuf {
     exe_dir().join(SERVICE_EXE)
 }
@@ -244,12 +249,12 @@ mod tests {
         assert_eq!(p.settings(), PathBuf::from(r"C:\x\settings.json"));
         assert_eq!(p.bookmark("security"), PathBuf::from(r"C:\x\bookmarks\security.xml"));
         assert_eq!(p.chat_cleanup(), PathBuf::from(r"C:\x\chat-cleanup.json"));
-        assert!(DataPaths::default_root().ends_with("Predator"));
+        assert!(DataPaths::default_root().ends_with("Vigil"));
     }
 
     #[test]
     fn secure_dirs() {
-        let base = std::env::temp_dir().join(format!("predator-paths-{}", crate::util::rand::hex(4)));
+        let base = std::env::temp_dir().join(format!("vigil-paths-{}", crate::util::rand::hex(4)));
         std::fs::create_dir_all(&base).unwrap();
         // Grant the current user access as well so the test can clean up without elevation.
         let me = crate::sys::sysinfo::current_user_sid().unwrap();
@@ -267,7 +272,7 @@ mod tests {
 
         // The real descriptor makes Administrators the owner: only an elevated admin (or
         // LocalSystem) may do that; a standard user gets ERROR_INVALID_OWNER and nothing is created.
-        let root = base.join("Predator");
+        let root = base.join("Vigil");
         let p = DataPaths::new(&root);
         match p.ensure_dirs_secure() {
             Ok(created) => {
@@ -285,7 +290,7 @@ mod tests {
 
     #[test]
     fn atomic_write_works() {
-        let dir = std::env::temp_dir().join(format!("predator-test-{}", crate::util::rand::hex(4)));
+        let dir = std::env::temp_dir().join(format!("vigil-test-{}", crate::util::rand::hex(4)));
         let f = dir.join("a.json");
         atomic_write(&f, b"one").unwrap();
         atomic_write(&f, b"two").unwrap();

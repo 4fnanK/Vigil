@@ -419,7 +419,7 @@ mod tests {
     fn live_registry_helpers() {
         assert!(reg_get_string(RegRoot::LocalMachine, CURRENT_VERSION_KEY, Some("ProductName")).is_some());
         assert!(reg_get_dword(RegRoot::LocalMachine, CURRENT_VERSION_KEY, Some("UBR")).is_some());
-        assert_eq!(reg_get_string(RegRoot::LocalMachine, r"SOFTWARE\NoSuchKeyPredator123", None), None);
+        assert_eq!(reg_get_string(RegRoot::LocalMachine, r"SOFTWARE\NoSuchKeyVigil123", None), None);
         // Wrong type → None (UBR is a DWORD).
         assert_eq!(reg_get_string(RegRoot::LocalMachine, CURRENT_VERSION_KEY, Some("UBR")), None);
     }

@@ -1,10 +1,14 @@
-//! Vigil — shared library used by both binaries.
+//! Vigil — one program file (`Vigil.exe`) with several roles:
 //!
-//! * `predator-service.exe` — the LocalSystem Windows service (login monitor + Telegram bot)
-//!   and its command-line management interface (install / uninstall / set-token / pair / ...).
-//! * `predator-tray.exe` — the per-user notification-area (system tray) companion. It never
-//!   monitors anything or talks to Telegram itself; it only talks to the service over a
-//!   secured local named pipe.
+//! * the LocalSystem Windows service (login monitor + Telegram bot), started by the SCM;
+//! * the interactive setup / management console (double-click) and the command-line management
+//!   interface (install / uninstall / set-token / pair / ...);
+//! * the per-user notification-area (tray) icon, `Vigil.exe tray`. The service starts it in the
+//!   owner's session (at sign-in and when the service starts), so it needs no startup entry and
+//!   never shows a console window. It never monitors anything or talks to Telegram itself; it
+//!   only talks to the service over a secured local named pipe;
+//! * the `--lock` session helper (`LockWorkStation` in a user's session, started by the
+//!   service), and the short-lived `ssid-helper` / `perf-helper` child processes.
 //!
 //! Design goals: near-zero idle CPU, a few MB of RAM, event-driven everything, no async runtime,
 //! native Win32 APIs (WinHTTP, wevtapi, WTS, SCM) instead of large frameworks.
@@ -32,3 +36,16 @@ pub mod util;
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Human readable product name.
 pub const PRODUCT_NAME: &str = "Vigil";
+
+/// Entry point of `Vigil.exe`: picks the role from the arguments. Returns the process exit code.
+pub fn app_main() -> i32 {
+    service::restrict_dll_search();
+    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    if tray::model::is_lock_invocation(&args) {
+        return tray::lock_main();
+    }
+    if tray::is_tray_invocation(&args) {
+        return tray::main_entry();
+    }
+    service::main_entry()
+}

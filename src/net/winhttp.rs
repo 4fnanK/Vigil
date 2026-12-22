@@ -379,16 +379,16 @@ mod tests {
     #[test]
     fn client_is_send_sync_and_opens_without_network() {
         assert_send_sync::<WinHttpClient>();
-        let c = WinHttpClient::new("PredatorTest/1.0").expect("WinHttpOpen");
+        let c = WinHttpClient::new("VigilTest/1.0").expect("WinHttpOpen");
         assert_eq!(format!("{c:?}"), "WinHttpClient { .. }");
-        let d = WinHttpClient::with_mode("PredatorTest/1.0", ProxyMode::Default).expect("WinHttpOpen");
+        let d = WinHttpClient::with_mode("VigilTest/1.0", ProxyMode::Default).expect("WinHttpOpen");
         assert_eq!(format!("{d:?}"), "WinHttpClient { .. }");
     }
 
     #[test]
     fn session_options_accepted_by_this_os() {
         // Windows 11 is the target platform: every session option must really apply there.
-        let agent = wide("PredatorTest/1.0");
+        let agent = wide("VigilTest/1.0");
         let s = open_session(&agent, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY).expect("WinHttpOpen");
         let tls = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3;
         assert_eq!(set_u32_option(&s, WINHTTP_OPTION_SECURE_PROTOCOLS, tls), Ok(()));
@@ -405,7 +405,7 @@ mod tests {
 
     #[test]
     fn winhttp_errors_have_text_from_winhttp_dll() {
-        let _session = WinHttpClient::new("PredatorTest/1.0").expect("WinHttpOpen"); // winhttp.dll loaded
+        let _session = WinHttpClient::new("VigilTest/1.0").expect("WinHttpOpen"); // winhttp.dll loaded
         // 12007 = ERROR_WINHTTP_NAME_NOT_RESOLVED, 12029 = ERROR_WINHTTP_CANNOT_CONNECT
         for code in [12007u32, 12029] {
             match map_error(code) {
@@ -477,7 +477,7 @@ mod tests {
     #[ignore = "needs internet access to api.telegram.org"]
     fn live_both_proxy_modes_reach_telegram() {
         for mode in [ProxyMode::Default, ProxyMode::Automatic] {
-            let c = WinHttpClient::with_mode("PredatorTest/1.0", mode).expect("WinHttpOpen");
+            let c = WinHttpClient::with_mode("VigilTest/1.0", mode).expect("WinHttpOpen");
             let r = c
                 .post_json("api.telegram.org", "/botINVALID/getMe", b"{}", Duration::from_secs(30))
                 .unwrap_or_else(|e| panic!("{mode:?}: transport failed: {e}"));

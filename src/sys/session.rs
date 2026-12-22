@@ -3,7 +3,7 @@
 //!
 //! Notes:
 //! * `LockWorkStation` only works on the interactive desktop, so the service starts our own
-//!   `predator-tray.exe --lock` in the target session with the user's token
+//!   `Vigil.exe --lock` in the target session with the user's token
 //!   (`WTSQueryUserToken` + `CreateEnvironmentBlock` + `CreateProcessAsUserW` on
 //!   `winsta0\default`). That requires LocalSystem (SeTcbPrivilege); in console/test mode the
 //!   helper is started directly when the target is our own session.
@@ -1387,14 +1387,14 @@ mod tests {
 
     #[test]
     fn missing_helper_message() {
-        let e = check_helper(Path::new(r"C:\definitely\not\here\predator-tray.exe")).unwrap_err();
-        assert_eq!(e, "Session helper unavailable: predator-tray.exe not found next to the service");
+        let e = check_helper(Path::new(r"C:\definitely\not\here\Vigil.exe")).unwrap_err();
+        assert_eq!(e, "Session helper unavailable: Vigil.exe not found next to the service");
         assert!(check_helper(&system32("hostname.exe")).is_ok());
     }
 
     #[test]
     fn command_line_quoting_roundtrip() {
-        let exe = Path::new(r"C:\Program Files\Predator\predator-tray.exe");
+        let exe = Path::new(r"C:\Program Files\Vigil\Vigil.exe");
         let cases: &[&[&str]] = &[
             &[],
             &["--lock"],

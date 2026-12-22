@@ -1,11 +1,12 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-    Measures the CPU and memory use of the installed Vigil service and tray app.
+    Measures the CPU and memory use of the installed Vigil service and its tray icons.
 
 .DESCRIPTION
-    Samples the running predator-service.exe (found through the SCM) and every running
-    predator-tray.exe every -IntervalSeconds for -Seconds, then prints a Markdown table with:
+    Samples the running service (found through the SCM) and every running tray icon (the same
+    Vigil.exe, in the user sessions) every -IntervalSeconds for -Seconds, then prints a Markdown
+    table with:
       * average CPU % over the whole run (CPU time delta / wall time / logical CPUs) and the
         highest CPU % of any single sampling interval;
       * private bytes and working set (min / avg / max, MB);
@@ -44,8 +45,8 @@ param(
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 
-$ServiceName = 'PredatorRemoteController'
-$TrayProcessName = 'predator-tray'
+$ServiceName = 'Vigil'
+$TrayProcessName = 'Vigil'
 $Inv = [System.Globalization.CultureInfo]::InvariantCulture
 
 function Format-Num([double]$Value, [int]$Decimals) {
@@ -196,12 +197,14 @@ if ($null -eq (Get-Process -Id ([int]$svc.ProcessId) -ErrorAction SilentlyContin
 }
 
 $targets = New-Object System.Collections.Generic.List[object]
-$targets.Add((New-Target 'predator-service.exe (service)' ([int]$svc.ProcessId)))
-foreach ($tp in @(Get-Process -Name $TrayProcessName -ErrorAction SilentlyContinue | Sort-Object Id)) {
-    $targets.Add((New-Target "predator-tray.exe (session $($tp.SessionId))" $tp.Id))
+$targets.Add((New-Target 'Vigil.exe (service)' ([int]$svc.ProcessId)))
+# The tray icon is the same program, started by the service in each user session (session 0 is
+# the service itself, and short-lived helpers run there too).
+foreach ($tp in @(Get-Process -Name $TrayProcessName -ErrorAction SilentlyContinue | Where-Object { $_.Id -ne [int]$svc.ProcessId -and $_.SessionId -ne 0 } | Sort-Object Id)) {
+    $targets.Add((New-Target "Vigil.exe tray (session $($tp.SessionId))" $tp.Id))
 }
 if ($targets.Count -eq 1) {
-    Write-Host 'Note: no predator-tray.exe is running; only the service is measured.' -ForegroundColor Yellow
+    Write-Host 'Note: no tray icon is running; only the service is measured.' -ForegroundColor Yellow
 }
 
 $logical = [Environment]::ProcessorCount

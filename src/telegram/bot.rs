@@ -610,8 +610,7 @@ impl Bot {
             ("Role".to_string(), user.role.label().to_string()),
             ("Computer".to_string(), ctx.computer_name.clone()),
         ];
-        if let Err(e) =
-            ctx.emit_notice(NotificationKind::Security, "👤", "NEW TELEGRAM USER PAIRED", &lines, &[user.id])
+        if let Err(e) = ctx.emit_notice(NotificationKind::Security, "", "New Telegram User Paired", &lines, &[user.id])
         {
             crate::log_error!("could not queue the new-user notification: {e}");
         }
@@ -865,8 +864,7 @@ impl Bot {
                     ("Role".to_string(), removed.role.label().to_string()),
                     ("Removed by".to_string(), format!("{} ({})", me.label(), me.id)),
                 ];
-                if let Err(e) = ctx.emit_notice(NotificationKind::Security, "🗑", "TELEGRAM USER REMOVED", &lines, &[])
-                {
+                if let Err(e) = ctx.emit_notice(NotificationKind::Security, "", "Telegram User Removed", &lines, &[]) {
                     crate::log_error!("could not queue the user-removed notification: {e}");
                 }
                 Ack::Toast(format!("Removed {}", removed.label()))
@@ -3284,7 +3282,7 @@ mod tests {
             assert_eq!(h.ctx.queue.len(), 1);
             let n = h.ctx.queue.front().unwrap();
             assert_eq!(n.kind, NotificationKind::Security);
-            assert!(n.html.contains("NEW TELEGRAM USER PAIRED"), "{}", n.html);
+            assert!(n.html.contains("New Telegram User Paired"), "{}", n.html);
             assert!(n.html.contains(&STRANGER.to_string()) && n.html.contains(role.label()), "{}", n.html);
             assert!(n.html.contains("@u"), "{}", n.html);
             assert_eq!(n.delivered_to, vec![STRANGER]);
@@ -3630,7 +3628,7 @@ mod tests {
         // every remaining user is told
         let n = h.ctx.queue.front().unwrap();
         assert_eq!(n.kind, NotificationKind::Security);
-        assert!(n.html.contains("TELEGRAM USER REMOVED") && n.html.contains("bob"), "{}", n.html);
+        assert!(n.html.contains("Telegram User Removed") && n.html.contains("bob"), "{}", n.html);
         assert!(n.delivered_to.is_empty());
         // the removed user's pending confirmation is gone and its dialog released
         assert!(h.bot.pending_nonce_for(SECOND).is_none());

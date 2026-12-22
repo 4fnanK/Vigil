@@ -9,15 +9,12 @@
       2. cargo check --all-targets
       3. cargo test --all-targets
       4. cargo clippy --all-targets -- -D warnings
-      5. cargo build --release --target x86_64-pc-windows-msvc --bin predator-tray
-      6. cargo build --release --target x86_64-pc-windows-msvc --bin predator-service --features embed-tray
-         (with PREDATOR_EMBED_TRAY = the tray from step 5, which is embedded into the service exe)
+      5. cargo build --release --target x86_64-pc-windows-msvc --bin vigil
     Then it writes the release folder (default .\dist):
-      Vigil.exe   the whole program in one file (service + setup + embedded tray)
-      SHA256SUMS.txt                 SHA-256 of every file in the folder
-      README.md, LICENSE             copied from the repository
-    and verifies the result: the exe runs 'version', and the tray it extracts with the hidden
-    'extract-tray' diagnostic is byte-identical to the tray built in step 5.
+      Vigil_<version>.exe   the whole program in one file (setup, service and tray icon)
+      SHA256SUMS.txt        SHA-256 of every file in the folder
+      README.md, LICENSE    copied from the repository
+    and verifies the result: the exe runs 'version' (matching Cargo.toml) and 'help'.
 
     Nothing is installed and no service is touched. To install, start the exe (double-click).
 
@@ -46,8 +43,6 @@ $PSNativeCommandUseErrorActionPreference = $false
 
 $Target = 'x86_64-pc-windows-msvc'
 $RepoRoot = Split-Path -Parent $PSScriptRoot
-$ReleaseExe = 'Vigil.exe'
-$EmbedVar = 'PREDATOR_EMBED_TRAY'
 
 function Write-Step([string]$Message) {
     Write-Host ''
@@ -87,7 +82,7 @@ function Join-CommandLine([string[]]$Arguments) {
 }
 
 # Runs a program attached to this console (live output) in $RepoRoot; returns its exit code.
-# The child inherits this process's environment (including PREDATOR_EMBED_TRAY when set).
+# The child inherits this process's environment.
 function Invoke-Exe {
     param(
         [Parameter(Mandatory = $true)][string]$FilePath,
@@ -157,7 +152,7 @@ function Get-CargoInfo([string]$Cargo) {
         try {
             $meta = $r.Output | ConvertFrom-Json
             if ($meta.target_directory) { $info.TargetDir = [string]$meta.target_directory }
-            $pkg = @($meta.packages | Where-Object { $_.name -eq 'predator' }) | Select-Object -First 1
+            $pkg = @($meta.packages | Where-Object { $_.name -eq 'vigil' }) | Select-Object -First 1
             if ($null -ne $pkg) { $info.Version = [string]$pkg.version }
         }
         catch {
@@ -211,8 +206,9 @@ function Invoke-Build {
     Write-Host "cargo: $cargo"
     $info = Get-CargoInfo $cargo
     $releaseDir = Join-Path $info.TargetDir "$Target\release"
-    $trayBuilt = Join-Path $releaseDir 'predator-tray.exe'
-    $serviceBuilt = Join-Path $releaseDir 'predator-service.exe'
+    $built = Join-Path $releaseDir 'vigil.exe'
+    if ($null -eq $info.Version) { throw 'The version could not be read from Cargo.toml (cargo metadata).' }
+    $ReleaseExe = "Vigil_$($info.Version).exe"
 
     $checks = @()
     if (-not $SkipChecks) {
@@ -221,9 +217,8 @@ function Invoke-Build {
         $checks += , @('Tests (cargo test --all-targets)', @('test', '--all-targets'), 'Fix the failing tests listed above.')
         $checks += , @('Lints (cargo clippy -D warnings)', @('clippy', '--all-targets', '--', '-D', 'warnings'), 'Fix the clippy warnings above. If clippy is missing: rustup component add clippy')
     }
-    $trayStep = @('Release build: tray', @('build', '--release', '--target', $Target, '--bin', 'predator-tray'), "If the target is missing: rustup target add $Target")
-    $serviceStep = @('Release build: service with the embedded tray', @('build', '--release', '--target', $Target, '--bin', 'predator-service', '--features', 'embed-tray'), "$EmbedVar must name the tray built in the previous step.")
-    $count = $checks.Count + 2
+    $releaseStep = @('Release build', @('build', '--release', '--target', $Target, '--bin', 'vigil'), "If the target is missing: rustup target add $Target")
+    $count = $checks.Count + 1
 
     $index = 0
     foreach ($step in $checks) {
@@ -232,21 +227,9 @@ function Invoke-Build {
         if ($code -ne 0) { return $code }
     }
     $index++
-    $code = Invoke-CargoStep $cargo $trayStep $index $count
+    $code = Invoke-CargoStep $cargo $releaseStep $index $count
     if ($code -ne 0) { return $code }
-    if (-not (Test-Path -LiteralPath $trayBuilt -PathType Leaf)) { throw "Build output '$trayBuilt' is missing." }
-
-    $index++
-    $previous = [Environment]::GetEnvironmentVariable($EmbedVar, 'Process')
-    try {
-        [Environment]::SetEnvironmentVariable($EmbedVar, $trayBuilt, 'Process')
-        $code = Invoke-CargoStep $cargo $serviceStep $index $count
-    }
-    finally {
-        [Environment]::SetEnvironmentVariable($EmbedVar, $previous, 'Process')
-    }
-    if ($code -ne 0) { return $code }
-    if (-not (Test-Path -LiteralPath $serviceBuilt -PathType Leaf)) { throw "Build output '$serviceBuilt' is missing." }
+    if (-not (Test-Path -LiteralPath $built -PathType Leaf)) { throw "Build output '$built' is missing." }
 
     Write-Step 'Assembling the release folder'
     $defaultOut = Join-Path $RepoRoot 'dist'
@@ -263,8 +246,8 @@ function Invoke-Build {
             throw "OutDir '$out' is a file, junction or symbolic link. Use a plain folder."
         }
         # Only a folder this script made (or an empty one) is emptied.
-        $known = @($ReleaseExe, 'SHA256SUMS.txt', 'README.md', 'LICENSE')
-        $foreign = @(Get-ChildItem -LiteralPath $out -Force | Where-Object { $known -notcontains $_.Name })
+        $known = @('SHA256SUMS.txt', 'README.md', 'LICENSE')
+        $foreign = @(Get-ChildItem -LiteralPath $out -Force | Where-Object { $known -notcontains $_.Name -and $_.Name -notlike 'Vigil_*.exe' })
         if ($out -ieq $defaultOut -or $foreign.Count -eq 0) {
             Get-ChildItem -LiteralPath $out -Force | Remove-Item -Recurse -Force
         }
@@ -275,7 +258,7 @@ function Invoke-Build {
     [void](New-Item -ItemType Directory -Path $out -Force)
 
     $files = New-Object System.Collections.Generic.List[string]
-    Copy-Item -LiteralPath $serviceBuilt -Destination (Join-Path $out $ReleaseExe) -Force
+    Copy-Item -LiteralPath $built -Destination (Join-Path $out $ReleaseExe) -Force
     $files.Add($ReleaseExe)
     foreach ($doc in @('README.md', 'LICENSE')) {
         $src = Join-Path $RepoRoot $doc
@@ -314,31 +297,14 @@ function Invoke-Build {
     $h = Invoke-ExeCapture -FilePath $exe -Arguments @('help')
     if ($h.ExitCode -ne 0 -or -not ([string]$h.Output).Contains('setup')) { throw "'$ReleaseExe help' failed (exit code $($h.ExitCode))." }
     Write-Host '    [OK] help'
-    $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ('predator-verify-' + [guid]::NewGuid().ToString('N'))
-    [void](New-Item -ItemType Directory -Path $tmp)
-    try {
-        $extracted = Join-Path $tmp 'predator-tray.exe'
-        $x = Invoke-ExeCapture -FilePath $exe -Arguments @('extract-tray', $extracted)
-        if ($x.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $extracted -PathType Leaf)) {
-            throw "'$ReleaseExe extract-tray' failed (exit code $($x.ExitCode)): the tray is not embedded."
-        }
-        $trayHash = Get-Sha256 $trayBuilt
-        if ((Get-Sha256 $extracted) -ne $trayHash) { throw 'The embedded tray differs from the tray that was built.' }
-        Write-Host "    [OK] embedded tray = built tray (SHA-256 $trayHash)" -ForegroundColor Green
-    }
-    finally {
-        Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
-    }
-
     Write-Host ''
     Write-Host "Release folder: $out" -ForegroundColor Green
     $rows | Format-Table -AutoSize -Property File, 'Size KB', Bytes, SHA256 | Out-String -Width 220 | Write-Host
-    $trayKb = (Get-Item -LiteralPath $trayBuilt).Length / 1KB
-    Write-Host ('{0}: {1:N1} KB (of which the embedded tray: {2:N1} KB)' -f $ReleaseExe, ((Get-Item -LiteralPath $exe).Length / 1KB), $trayKb)
+    Write-Host ('{0}: {1:N1} KB' -f $ReleaseExe, ((Get-Item -LiteralPath $exe).Length / 1KB))
     Write-Host 'Checksums written to SHA256SUMS.txt'
     Write-Host ''
     Write-Host "Install: start $ReleaseExe (double-click). It asks for administrator rights, then installs" -ForegroundColor White
-    Write-Host 'itself (bot token, pairing, service, tray). Start it again later for the management menu.'
+    Write-Host 'itself (Tailscale check, bot token, pairing, service, tray icon). Start it again later for the menu.'
     return 0
 }
 

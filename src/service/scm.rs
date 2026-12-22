@@ -54,7 +54,7 @@ pub(crate) enum ControlEvent {
 static CONTROL_TX: Mutex<Option<Sender<ControlEvent>>> = Mutex::new(None);
 static STATUS_HANDLE: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 static CHECKPOINT: AtomicU32 = AtomicU32::new(0);
-/// Data directory override (`predator-service.exe --data-dir D` as the service binary path).
+/// Data directory override (`Vigil.exe --data-dir D` as the service binary path).
 static DATA_ROOT: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
 
 const ACCEPTED: u32 =
@@ -146,7 +146,7 @@ pub(crate) fn failure_event_text(what: &str, detail: &str, code: u32) -> String 
     format!(
         "{} {what}: {detail}\r\n\r\nThe service stopped with service-specific error {code}. Windows restarts it \
          automatically according to its recovery settings; fix the cause above (details may also be in \
-         %ProgramData%\\Predator\\logs\\predator.log) or check 'predator-service.exe selftest' from an elevated prompt.",
+         %ProgramData%\\Vigil\\logs\\vigil.log) or check 'Vigil.exe selftest' from an elevated prompt.",
         crate::PRODUCT_NAME
     )
 }

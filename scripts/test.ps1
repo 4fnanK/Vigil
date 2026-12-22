@@ -7,11 +7,11 @@
     1. cargo test --all-targets            (unit + integration tests, no side effects)
        With -Ignored the #[ignore] tests run too ("-- --include-ignored"). Those are live probes of
        this PC (event log access, network/battery/Tailscale status, Telegram with an invalid token).
-       Two of them write test entries: one event (source PredatorSpinTest) to the Application log
-       and a few failed SSH logins for the fake user predator-spin-test against the local sshd,
+       Two of them write test entries: one event (source VigilSpinTest) to the Application log
+       and a few failed SSH logins for the fake user vigil-spin-test against the local sshd,
        which an installed service reports as alerts. They never shut down, lock, change settings
        or use a real token.
-    2. predator-service.exe selftest       (only when the Vigil service is installed; run this
+    2. Vigil.exe selftest       (only when the Vigil service is installed; run this
        script from an elevated PowerShell so the self-test can read the protected data folder)
 
 .PARAMETER Ignored
@@ -37,7 +37,7 @@ $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
 
 $RepoRoot = Split-Path -Parent $PSScriptRoot
-$ServiceName = 'PredatorRemoteController'
+$ServiceName = 'Vigil'
 
 function Write-Step([string]$Message) {
     Write-Host ''
@@ -149,12 +149,12 @@ try {
     if ($code -ne 0) { $failed = $true }
 
     if ($NoSelftest) {
-        $results.Add([pscustomobject]@{ Step = 'predator-service.exe selftest'; Result = 'skipped (-NoSelftest)' })
+        $results.Add([pscustomobject]@{ Step = 'Vigil.exe selftest'; Result = 'skipped (-NoSelftest)' })
     }
     else {
         $exe = Get-InstalledServiceExe
         if ($null -eq $exe) {
-            $results.Add([pscustomobject]@{ Step = 'predator-service.exe selftest'; Result = 'skipped (service not installed)' })
+            $results.Add([pscustomobject]@{ Step = 'Vigil.exe selftest'; Result = 'skipped (service not installed)' })
         }
         else {
             Write-Step "$exe selftest"
@@ -164,14 +164,14 @@ try {
             }
             $code = Invoke-Exe -FilePath $exe -Arguments @('selftest')
             if ($code -eq 0) {
-                $results.Add([pscustomobject]@{ Step = 'predator-service.exe selftest'; Result = 'PASSED' })
+                $results.Add([pscustomobject]@{ Step = 'Vigil.exe selftest'; Result = 'PASSED' })
             }
             elseif ($admin) {
-                $results.Add([pscustomobject]@{ Step = 'predator-service.exe selftest'; Result = "FAILED (exit code $code)" })
+                $results.Add([pscustomobject]@{ Step = 'Vigil.exe selftest'; Result = "FAILED (exit code $code)" })
                 $failed = $true
             }
             else {
-                $results.Add([pscustomobject]@{ Step = 'predator-service.exe selftest'; Result = "FAILED (exit code $code) - re-run elevated" })
+                $results.Add([pscustomobject]@{ Step = 'Vigil.exe selftest'; Result = "FAILED (exit code $code) - re-run elevated" })
             }
         }
     }

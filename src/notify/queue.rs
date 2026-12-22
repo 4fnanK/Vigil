@@ -325,7 +325,7 @@ mod tests {
 
     #[test]
     fn fifo_dedupe_persist() {
-        let dir = std::env::temp_dir().join(format!("predator-q-{}", crate::util::rand::hex(4)));
+        let dir = std::env::temp_dir().join(format!("vigil-q-{}", crate::util::rand::hex(4)));
         let p = dir.join("queue.json");
         std::fs::create_dir_all(&dir).unwrap();
         let q = NotificationQueue::open(&p).unwrap();
@@ -359,7 +359,7 @@ mod tests {
 
     #[test]
     fn failed_persist_is_rolled_back() {
-        let dir = std::env::temp_dir().join(format!("predator-q-rb-{}", crate::util::rand::hex(4)));
+        let dir = std::env::temp_dir().join(format!("vigil-q-rb-{}", crate::util::rand::hex(4)));
         let p = dir.join("queue.json");
         std::fs::create_dir_all(&dir).unwrap();
         let q = NotificationQueue::open(&p).unwrap();
@@ -385,7 +385,7 @@ mod tests {
             q.push(NotificationKind::System, i as i64, format!("{i}"), None).unwrap();
         }
         // from now on every write fails (a directory blocks atomic_write's temp file)
-        let dir = std::env::temp_dir().join(format!("predator-q-ev-{}", crate::util::rand::hex(4)));
+        let dir = std::env::temp_dir().join(format!("vigil-q-ev-{}", crate::util::rand::hex(4)));
         std::fs::create_dir_all(dir.join("queue.json.tmp")).unwrap();
         q.path = Some(dir.join("queue.json"));
         assert!(q.push(NotificationKind::System, 0, "new".into(), None).is_err());
@@ -397,7 +397,7 @@ mod tests {
 
     #[test]
     fn ack_of_unknown_id_writes_nothing() {
-        let dir = std::env::temp_dir().join(format!("predator-q-ack-{}", crate::util::rand::hex(4)));
+        let dir = std::env::temp_dir().join(format!("vigil-q-ack-{}", crate::util::rand::hex(4)));
         let p = dir.join("queue.json");
         std::fs::create_dir_all(&dir).unwrap();
         let q = NotificationQueue::open(&p).unwrap();
@@ -411,7 +411,7 @@ mod tests {
     }
 
     fn temp_queue(tag: &str) -> (PathBuf, PathBuf) {
-        let dir = std::env::temp_dir().join(format!("predator-q-{tag}-{}", crate::util::rand::hex(4)));
+        let dir = std::env::temp_dir().join(format!("vigil-q-{tag}-{}", crate::util::rand::hex(4)));
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join("queue.json");
         (dir, p)

@@ -23,7 +23,7 @@ pub(crate) use super::pairing::{pair_interactive, users_list, users_remove};
 /// Resolved data location for a command.
 pub(crate) struct DataCtx {
     pub paths: DataPaths,
-    /// True when `--data-dir` was not given (the protected `%ProgramData%\Predator`).
+    /// True when `--data-dir` was not given (the protected `%ProgramData%\Vigil`).
     pub is_default: bool,
 }
 
@@ -66,7 +66,7 @@ impl DataCtx {
 pub(crate) fn untrusted_data_dir_message(root: &Path, why: &str) -> String {
     format!(
         "{} was not created by the Vigil installer and cannot be trusted ({why}). Nothing in it is used. \
-         Run 'predator-service install' from an elevated prompt (stop the service first): it moves the folder aside \
+         Run 'Vigil.exe install' from an elevated prompt (stop the service first): it moves the folder aside \
          and creates a new protected one.",
         root.display()
     )
@@ -117,7 +117,7 @@ fn service_running() -> bool {
     matches!(service_state().0, ServiceState::Running | ServiceState::StartPending)
 }
 
-const RESTART_HINT: &str = "Restart the service to apply the change: predator-service stop && predator-service start";
+const RESTART_HINT: &str = "Restart the service to apply the change: Vigil.exe stop && Vigil.exe start";
 
 /// After settings.json was changed on disk while the service runs, ask it to re-read the file
 /// (IPC `ReloadSettings`) — otherwise it would keep, and later write back, its old copy.
@@ -156,7 +156,7 @@ fn read_token(input: &TokenInput) -> Result<Secret, String> {
             let text = Secret::new(text);
             Ok(Secret::new(text.expose().lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("").to_string()))
         }
-        TokenInput::Prompt => winsec::read_hidden_line("Paste the bot token from @BotFather (input is hidden): "),
+        TokenInput::Prompt => winsec::read_line("Paste the bot token from @BotFather: "),
     }
 }
 
@@ -225,7 +225,7 @@ pub(crate) fn set_token(data: &DataCtx, input: &TokenInput, verify: bool) -> Res
     }
     let paired = data.settings().ok().and_then(|s| s.primary_user_id());
     if paired.is_none() {
-        println!("Next: link your Telegram account with 'predator-service pair'.");
+        println!("Next: link your Telegram account with 'Vigil.exe pair'.");
     }
     if data.is_default && service_running() {
         if settings_changed {
@@ -250,7 +250,7 @@ pub(crate) fn set_owner(data: &DataCtx, telegram_id: i64) -> Result<(), String> 
     store.save().map_err(|e| io_error(&data.paths.settings(), &e))?;
     println!(
         "Telegram user id {telegram_id} is now the only authorized account (Admin); any other paired account was \
-         removed. Add more accounts with 'predator-service pair'."
+         removed. Add more accounts with 'Vigil.exe pair'."
     );
     println!("Make sure that account has pressed Start in the bot chat, otherwise Telegram cannot deliver alerts.");
     tell_service_settings_changed(data);
@@ -376,7 +376,7 @@ pub(crate) fn audit(data: &DataCtx, cmd: AuditCmd) -> Result<(), String> {
             if ok {
                 println!("Sufficient for login alerts.");
             } else {
-                println!("NOT sufficient for login alerts — run 'predator-service audit enable' as Administrator.");
+                println!("NOT sufficient for login alerts — run 'Vigil.exe audit enable' as Administrator.");
             }
             Ok(())
         }
@@ -404,7 +404,7 @@ pub(crate) fn start() -> Result<(), String> {
     require_admin("start")?;
     match service_state().0 {
         ServiceState::NotInstalled => {
-            return Err("The service is not installed. Run 'predator-service install'.".into());
+            return Err("The service is not installed. Run 'Vigil.exe install'.".into());
         }
         ServiceState::Running => {
             println!("The service is already running.");
@@ -513,7 +513,7 @@ mod tests {
 
     #[test]
     fn custom_data_dir_needs_no_admin_and_edits_settings() {
-        let dir = std::env::temp_dir().join(format!("predator-cmd-{}", crate::util::rand::hex(4)));
+        let dir = std::env::temp_dir().join(format!("vigil-cmd-{}", crate::util::rand::hex(4)));
         let data = DataCtx::new(Some(&dir));
         assert!(!data.is_default);
         data.require_admin("x").unwrap();
@@ -531,7 +531,7 @@ mod tests {
 
     #[test]
     fn service_commands_reject_a_custom_data_dir() {
-        let dir = std::env::temp_dir().join(format!("predator-cmd-{}", crate::util::rand::hex(4)));
+        let dir = std::env::temp_dir().join(format!("vigil-cmd-{}", crate::util::rand::hex(4)));
         let custom = DataCtx::new(Some(&dir));
         for what in ["install", "uninstall", "start", "stop"] {
             let e = reject_custom_data_dir(&custom, what).unwrap_err();
@@ -542,15 +542,15 @@ mod tests {
         assert!(super::super::install::install(&custom, false).unwrap_err().contains("--data-dir"));
         assert!(super::super::install::uninstall(&custom, false, true).unwrap_err().contains("--data-dir"));
         assert!(!dir.exists(), "nothing was created");
-        let m = untrusted_data_dir_message(Path::new(r"C:\ProgramData\Predator"), "it is owned by X");
+        let m = untrusted_data_dir_message(Path::new(r"C:\ProgramData\Vigil"), "it is owned by X");
         assert!(m.contains("owned by X") && m.contains("moves the folder aside"), "{m}");
     }
 
     #[test]
     fn set_token_stores_machine_scope() {
-        let dir = std::env::temp_dir().join(format!("predator-cmd-{}", crate::util::rand::hex(4)));
+        let dir = std::env::temp_dir().join(format!("vigil-cmd-{}", crate::util::rand::hex(4)));
         let data = DataCtx::new(Some(&dir));
-        let token_file = std::env::temp_dir().join(format!("predator-tok-{}.txt", crate::util::rand::hex(4)));
+        let token_file = std::env::temp_dir().join(format!("vigil-tok-{}.txt", crate::util::rand::hex(4)));
         std::fs::write(&token_file, "123456789:AAExampleExampleExampleExampleExam\n").unwrap();
         set_token(&data, &TokenInput::File(token_file.clone()), false).unwrap();
         assert_eq!(crate::secrets::stored_scope(&data.paths.token()).unwrap(), Some(crate::secrets::Scope::Machine));

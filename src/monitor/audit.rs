@@ -450,7 +450,7 @@ mod tests {
 
     #[test]
     fn restore_without_backup_is_noop() {
-        let p = std::env::temp_dir().join(format!("predator-audit-{}.json", crate::util::rand::hex(4)));
+        let p = std::env::temp_dir().join(format!("vigil-audit-{}.json", crate::util::rand::hex(4)));
         assert!(restore(&p).unwrap().contains("nothing to restore"));
         std::fs::write(&p, b"{not json").unwrap();
         assert!(restore(&p).unwrap_err().contains("corrupt"));

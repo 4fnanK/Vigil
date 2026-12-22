@@ -1,12 +1,11 @@
-//! Program files: the protected install folder, writing the two executables with SHA-256
-//! verification, replacing them atomically (update) and removing them (uninstall).
+//! Program files: the protected install folder, writing `Vigil.exe` with SHA-256 verification,
+//! replacing it atomically (update) and removing it (uninstall).
 //!
 //! Every write goes to a new, uniquely named `<name>.new-<hex>` file inside the protected folder
 //! (so it gets the folder's ACL), is read back and hashed, and only then renamed into place. The
 //! file it replaces is renamed to `<name>.old-<hex>` first (a running program can be renamed,
 //! not overwritten) and deleted after success — or at the next restart when it is still in use.
 
-use std::borrow::Cow;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
@@ -19,9 +18,10 @@ use windows_sys::Win32::Security::{
 };
 use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_REPARSE_POINT, MOVEFILE_DELAY_UNTIL_REBOOT, MoveFileExW};
 
+use super::super::legacy;
 use super::super::winsec::{self, SecurityDescriptor};
-use super::{desktop, embedded, sha256};
-use crate::paths::{DEFAULT_INSTALL_DIR, SERVICE_EXE, TRAY_EXE};
+use super::{desktop, sha256};
+use crate::paths::{DEFAULT_INSTALL_DIR, PRODUCT_DIR, SERVICE_EXE};
 use crate::util::win::{WinError, wide_path};
 
 /// Install folder ACL: owner Administrators, protected DACL; SYSTEM + Administrators full
@@ -36,14 +36,17 @@ const OLD_MANIFEST: &str = "install-manifest.txt";
 /// Files of the old PowerShell installer that no longer apply (the program uninstalls itself).
 const LEGACY_FILES: [&str; 2] = ["uninstall.ps1", OLD_MANIFEST];
 
-/// Top-level files the old installer put next to the executables (removed on uninstall from a
-/// dedicated program folder only).
+/// Top-level files the old PowerShell installer put next to the executables (removed on
+/// uninstall from a dedicated program folder only).
 const OLD_INSTALLER_TOP: [&str; 3] = ["README.md", "uninstall.ps1", OLD_MANIFEST];
 
-/// Sub-folders of the old installer (`assets\predator*.ico`, `docs\*.md`).
+/// Sub-folders of the old installer (`assets\*.ico`, `docs\*.md`).
 const OLD_INSTALLER_SUBDIRS: [&str; 2] = ["assets", "docs"];
 
-/// `<Program Files>\Predator`. The Program Files location comes from HKLM (only administrators can
+/// Program files this version removes: `Vigil.exe` and the two executables of version 1.
+const PROGRAM_FILES: [&str; 3] = [SERVICE_EXE, legacy::SERVICE_EXE, legacy::TRAY_EXE];
+
+/// `<Program Files>\Vigil`. The Program Files location comes from HKLM (only administrators can
 /// change it), not from environment variables.
 pub(crate) fn default_install_dir() -> PathBuf {
     crate::sys::sysinfo::reg_get_string(
@@ -53,12 +56,12 @@ pub(crate) fn default_install_dir() -> PathBuf {
     )
     .map(|p| PathBuf::from(p.trim()))
     .filter(|p| p.is_absolute())
-    .map(|p| p.join("Predator"))
+    .map(|p| p.join(PRODUCT_DIR))
     .unwrap_or_else(|| PathBuf::from(DEFAULT_INSTALL_DIR))
 }
 
 /// Folder of the registered service executable (`None` when not installed or the binary is not
-/// a `predator-service.exe`).
+/// a `Vigil.exe`).
 pub(crate) fn installed_dir() -> Option<PathBuf> {
     let bin = std::panic::catch_unwind(|| crate::sys::scm::binary_path(crate::paths::SERVICE_NAME)).ok().flatten()?;
     let is_ours = bin.file_name().is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(SERVICE_EXE));
@@ -211,11 +214,10 @@ pub(crate) fn sha256_file(path: &Path) -> std::io::Result<String> {
     Ok(sha256::to_hex(&h.finish()))
 }
 
-/// The two program images to install: this executable itself and the tray (embedded in the
-/// release build; a development build uses the `predator-tray.exe` next to it).
+/// The program image to install: this executable itself (service, setup and tray icon in one
+/// file).
 pub(crate) struct Images {
     pub service: Vec<u8>,
-    pub tray: Cow<'static, [u8]>,
 }
 
 impl Images {
@@ -225,22 +227,7 @@ impl Images {
         if service.len() < 2 || &service[..2] != b"MZ" {
             return Err(format!("{} is not a Windows executable", exe.display()));
         }
-        let tray = match embedded::tray() {
-            Some(e) => Cow::Borrowed(embedded::verify(&e)?),
-            None => {
-                let sibling = exe.with_file_name(TRAY_EXE);
-                if !sibling.is_file() {
-                    return Err(format!(
-                        "This build does not contain the tray program and {} was not found. Use the release file \
-                         Vigil.exe (or build it with scripts\\build.ps1).",
-                        sibling.display()
-                    ));
-                }
-                let bytes = std::fs::read(&sibling).map_err(|e| format!("Cannot read {}: {e}", sibling.display()))?;
-                Cow::Owned(bytes)
-            }
-        };
-        Ok(Self { service, tray })
+        Ok(Self { service })
     }
 }
 
@@ -265,11 +252,11 @@ fn sibling(target: &Path, kind: &str) -> PathBuf {
     target.with_file_name(format!("{name}.{kind}-{}", crate::util::rand::hex(4)))
 }
 
-/// A leftover of an interrupted update/install (`predator-*.exe.new-*` / `.old-*`).
+/// A leftover of an interrupted update/install (`Vigil.exe.new-*` / `.old-*`).
 pub(crate) fn is_leftover(name: &str) -> bool {
     let n = name.to_ascii_lowercase();
-    [SERVICE_EXE, TRAY_EXE].iter().any(|exe| {
-        n.strip_prefix(exe).is_some_and(|rest| {
+    PROGRAM_FILES.iter().any(|exe| {
+        n.strip_prefix(&exe.to_ascii_lowercase()).is_some_and(|rest| {
             rest.strip_prefix(".new-")
                 .or_else(|| rest.strip_prefix(".old-"))
                 .is_some_and(|hex| !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit()))
@@ -292,27 +279,32 @@ fn preview(names: &[String]) -> String {
 }
 
 /// A file that only Vigil puts into its program folder.
-fn is_predator_marker(name: &str) -> bool {
-    [SERVICE_EXE, TRAY_EXE, OLD_MANIFEST].iter().any(|m| m.eq_ignore_ascii_case(name)) || is_leftover(name)
+fn is_vigil_marker(name: &str) -> bool {
+    is_program_file(name) || OLD_MANIFEST.eq_ignore_ascii_case(name) || is_leftover(name)
+}
+
+/// `Vigil.exe` or an executable of version 1.
+fn is_program_file(name: &str) -> bool {
+    PROGRAM_FILES.iter().any(|f| f.eq_ignore_ascii_case(name))
 }
 
 /// The entries that keep an existing folder from being used as the program folder: none when it
 /// is empty or holds a Vigil executable / leftover / old-installer manifest, otherwise all of
 /// them (the folder belongs to something else).
 pub(crate) fn foreign_contents(names: &[String]) -> Vec<String> {
-    if names.iter().any(|n| is_predator_marker(n)) { Vec::new() } else { names.to_vec() }
+    if names.iter().any(|n| is_vigil_marker(n)) { Vec::new() } else { names.to_vec() }
 }
 
 /// Whether uninstall deletes the file `name` (in the sub-folder `sub` of the program folder):
-/// the two executables and leftovers of interrupted updates always; in a `dedicated` folder
-/// (named `Vigil`, or written by the old installer) also the old installer's README, scripts,
-/// manifest, icons and docs. Everything else is left alone.
+/// the program files and leftovers of interrupted updates always; in a `dedicated` folder
+/// (named `Vigil` or like the version-1 folder, or written by the old installer) also the old
+/// installer's README, scripts, manifest, icons and docs. Everything else is left alone.
 pub(crate) fn is_removable(sub: Option<&str>, name: &str, dedicated: bool) -> bool {
     let n = name.to_ascii_lowercase();
     match sub.map(str::to_ascii_lowercase).as_deref() {
-        None if n == SERVICE_EXE || n == TRAY_EXE || is_leftover(name) => true,
+        None if is_program_file(name) || is_leftover(name) => true,
         None => dedicated && OLD_INSTALLER_TOP.iter().any(|f| f.eq_ignore_ascii_case(name)),
-        Some("assets") => dedicated && (n == "predator.ico" || n == "predator-off.ico"),
+        Some("assets") => dedicated && legacy::OLD_ICONS.iter().any(|f| f.eq_ignore_ascii_case(&n)),
         Some("docs") => dedicated && n.ends_with(".md"),
         Some(_) => false,
     }
@@ -510,35 +502,12 @@ pub(crate) fn clean_dir(dir: &Path) -> Vec<String> {
     notes
 }
 
-/// Install (or repair) both executables in `dir`. Returns notes for the user.
+/// Install (or repair) `Vigil.exe` in `dir`. Returns notes for the user.
 pub(crate) fn install_program(dir: &Path, images: &Images) -> Result<Vec<String>, String> {
     prepare_install_dir(dir)?;
     let mut notes = clean_dir(dir);
-    let svc = stage(dir, SERVICE_EXE, &images.service)?;
-    let tray = match stage(dir, TRAY_EXE, &images.tray) {
-        Ok(t) => t,
-        Err(e) => {
-            discard(&svc);
-            return Err(e);
-        }
-    };
-    let svc = match commit(svc) {
-        Ok(c) => c,
-        Err(e) => {
-            discard(&tray);
-            return Err(e);
-        }
-    };
-    let tray = match commit(tray) {
-        Ok(c) => c,
-        Err(e) => {
-            if let Err(r) = rollback(&svc) {
-                notes.push(format!("WARNING: {r}"));
-            }
-            return Err(e);
-        }
-    };
-    notes.extend([finish(&svc), finish(&tray)].into_iter().flatten());
+    let svc = commit(stage(dir, SERVICE_EXE, &images.service)?)?;
+    notes.extend(finish(&svc));
     Ok(notes)
 }
 
@@ -613,9 +582,11 @@ pub(crate) fn remove_install_dir(dir: &Path) -> Result<Vec<String>, String> {
             dir.display()
         ));
     }
-    let dedicated = dir.file_name().is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case("Predator"))
-        || dir.join(OLD_MANIFEST).is_file();
-    if !dedicated && !dir.join(SERVICE_EXE).exists() {
+    let dedicated = dir.file_name().is_some_and(|n| {
+        let n = n.to_string_lossy();
+        n.eq_ignore_ascii_case(PRODUCT_DIR) || n.eq_ignore_ascii_case(legacy::DIR_NAME)
+    }) || dir.join(OLD_MANIFEST).is_file();
+    if !dedicated && !PROGRAM_FILES.iter().any(|f| dir.join(f).exists()) {
         return Err(format!("Refusing to delete {}: it does not look like a Vigil program folder.", dir.display()));
     }
     let mut s = Sweep::default();
@@ -648,13 +619,24 @@ pub(crate) fn remove_install_dir(dir: &Path) -> Result<Vec<String>, String> {
     Ok(notes)
 }
 
-/// Stop every `predator-tray.exe` started from exactly `tray` (any session). Other programs
-/// with the same name are never touched. Returns `(stopped, failures)`.
-pub(crate) fn stop_installed_trays(tray: &Path) -> (usize, Vec<String>) {
+/// Stop every tray icon running from the installed `Vigil.exe` (any session). The tray is the
+/// same program file, so this process and the processes that started it (a setup window waiting
+/// for this elevated copy) are spared. Returns `(stopped, failures)`.
+pub(crate) fn stop_installed_trays(exe: &Path) -> (usize, Vec<String>) {
+    stop_processes_of(exe, SERVICE_EXE)
+}
+
+/// Stop every process named `name` whose image is exactly `exe`, except this process. Other
+/// programs with the same name are never touched. Returns `(stopped, failures)`.
+///
+/// A parent is not spared on purpose: "Uninstall Vigil…" in the tray menu starts the elevated
+/// uninstall as a child of that tray icon, which must stop too (it keeps the program file open).
+pub(crate) fn stop_processes_of(exe: &Path, name: &str) -> (usize, Vec<String>) {
+    let me = std::process::id();
     let mut stopped = 0;
     let mut failures = Vec::new();
-    for pid in crate::sys::process::find_processes(TRAY_EXE) {
-        match desktop::stop_if_image(pid, tray) {
+    for pid in crate::sys::process::find_processes(name).into_iter().filter(|p| *p != me) {
+        match desktop::stop_if_image(pid, exe) {
             Ok(true) => stopped += 1,
             Ok(false) => {}
             Err(e) => failures.push(e),
@@ -663,26 +645,15 @@ pub(crate) fn stop_installed_trays(tray: &Path) -> (usize, Vec<String>) {
     (stopped, failures)
 }
 
-/// Diagnostic `extract-tray <path>`: write the embedded tray to a new file and verify it.
-/// Returns the SHA-256 and size.
-pub(crate) fn extract_tray(path: &Path) -> Result<(String, usize), String> {
-    let e = embedded::tray().ok_or(
-        "This build does not contain an embedded tray program (built without the \
-                                     embed-tray feature).",
-    )?;
-    let bytes = embedded::verify(&e)?;
-    let mut f = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-        .map_err(|err| format!("Cannot create {} (it must not exist yet): {err}", path.display()))?;
-    f.write_all(bytes).and_then(|()| f.sync_all()).map_err(|err| format!("Cannot write {}: {err}", path.display()))?;
-    drop(f);
-    let h = sha256_file(path).map_err(|err| format!("Cannot verify {}: {err}", path.display()))?;
-    if !h.eq_ignore_ascii_case(e.sha256) {
-        return Err(format!("The written file {} does not match (SHA-256 {h}).", path.display()));
-    }
-    Ok((h, bytes.len()))
+/// The files left in `dir` when they are all leftovers of a removal (a running program renamed
+/// to `.old-*`), so they can be deleted once that program has exited. `None` = other files remain
+/// or the folder is gone.
+pub(crate) fn only_leftovers(dir: &Path) -> Option<Vec<PathBuf>> {
+    let entries: Vec<std::fs::DirEntry> = std::fs::read_dir(dir).ok()?.flatten().collect();
+    let all_leftovers = entries
+        .iter()
+        .all(|e| e.file_type().is_ok_and(|t| t.is_file()) && is_leftover(&e.file_name().to_string_lossy()));
+    all_leftovers.then(|| entries.iter().map(|e| e.path()).collect())
 }
 
 #[cfg(test)]
@@ -690,7 +661,7 @@ mod tests {
     use super::*;
 
     fn tmp(tag: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("predator-setup-{tag}-{}", crate::util::rand::hex(4)));
+        let d = std::env::temp_dir().join(format!("vigil-setup-{tag}-{}", crate::util::rand::hex(4)));
         std::fs::create_dir_all(&d).unwrap();
         d
     }
@@ -699,23 +670,24 @@ mod tests {
     fn dangerous_folders_are_refused() {
         let forbidden = vec![PathBuf::from(r"C:\Windows"), PathBuf::from(r"C:\Program Files")];
         assert!(unsafe_dir_reason(Path::new(r"C:\"), &forbidden).is_some());
-        assert!(unsafe_dir_reason(Path::new(r"C:\Predator"), &forbidden).is_some(), "top-level folder");
+        assert!(unsafe_dir_reason(Path::new(r"C:\Vigil"), &forbidden).is_some(), "top-level folder");
         assert!(unsafe_dir_reason(Path::new(r"relative\dir"), &forbidden).is_some());
         assert!(unsafe_dir_reason(Path::new(r"C:\program files\"), &forbidden).is_some());
-        assert!(unsafe_dir_reason(Path::new(r"C:\Program Files\Predator"), &forbidden).is_none());
-        assert!(unsafe_dir_reason(Path::new(r"D:\Apps\Predator"), &forbidden).is_none());
+        assert!(unsafe_dir_reason(Path::new(r"C:\Program Files\Vigil"), &forbidden).is_none());
+        assert!(unsafe_dir_reason(Path::new(r"D:\Apps\Vigil"), &forbidden).is_none());
         let fb = forbidden_dirs();
         assert!(unsafe_dir_reason(&default_install_dir(), &fb).is_none(), "{}", default_install_dir().display());
-        assert!(default_install_dir().ends_with("Predator"));
+        assert!(default_install_dir().ends_with("Vigil"));
     }
 
     #[test]
     fn leftover_names() {
-        assert!(is_leftover("predator-service.exe.new-0a1b2c3d"));
-        assert!(is_leftover("PREDATOR-TRAY.EXE.old-ff00"));
-        assert!(!is_leftover("predator-service.exe"));
-        assert!(!is_leftover("predator-service.exe.old-"));
-        assert!(!is_leftover("predator-service.exe.old-xyz"));
+        assert!(is_leftover("Vigil.exe.new-0a1b2c3d"));
+        assert!(is_leftover("VIGIL.EXE.old-ff00"));
+        assert!(is_leftover(&format!("{}.old-ff00", legacy::TRAY_EXE)), "version-1 leftovers too");
+        assert!(!is_leftover("Vigil.exe"));
+        assert!(!is_leftover("Vigil.exe.old-"));
+        assert!(!is_leftover("Vigil.exe.old-xyz"));
         assert!(!is_leftover("other.exe.old-00"));
     }
 
@@ -757,7 +729,7 @@ mod tests {
         let d = tmp("clean");
         std::fs::write(d.join("version.dll"), b"x").unwrap();
         std::fs::write(d.join("uninstall.ps1"), b"x").unwrap();
-        std::fs::write(d.join("predator-tray.exe.old-12ab"), b"x").unwrap();
+        std::fs::write(d.join("Vigil.exe.old-12ab"), b"x").unwrap();
         std::fs::write(d.join("README.md"), b"x").unwrap();
         let notes = clean_dir(&d);
         assert!(notes.iter().any(|n| n.contains("version.dll")), "{notes:?}");
@@ -779,11 +751,11 @@ mod tests {
     }
 
     #[test]
-    fn uninstall_deletes_only_predator_files() {
+    fn uninstall_deletes_only_vigil_files() {
         // The service was registered from a shared folder (e.g. with 'install'): only Vigil's
         // executables and leftovers go; everything else, and the folder, stays.
         let d = tmp("shared");
-        for f in [SERVICE_EXE, TRAY_EXE, "predator-service.exe.old-0a0b", "README.md", "other.txt", "tool.dll"] {
+        for f in [SERVICE_EXE, legacy::TRAY_EXE, "Vigil.exe.old-0a0b", "README.md", "other.txt", "tool.dll"] {
             std::fs::write(d.join(f), b"MZ").unwrap();
         }
         std::fs::create_dir_all(d.join("docs")).unwrap();
@@ -796,14 +768,14 @@ mod tests {
 
         // A dedicated folder (named Vigil): the old installer's files go too, other files stay.
         let root = tmp("dedicated");
-        let p = root.join("Predator");
+        let p = root.join(legacy::DIR_NAME);
         std::fs::create_dir_all(p.join("assets")).unwrap();
         std::fs::create_dir_all(p.join("docs")).unwrap();
         std::fs::create_dir_all(p.join("data")).unwrap();
-        for f in [SERVICE_EXE, TRAY_EXE, "README.md", "uninstall.ps1", "install-manifest.txt"] {
+        for f in [legacy::SERVICE_EXE, legacy::TRAY_EXE, "README.md", "uninstall.ps1", "install-manifest.txt"] {
             std::fs::write(p.join(f), b"x").unwrap();
         }
-        for f in ["predator.ico", "predator-off.ico", "custom.png"] {
+        for f in [legacy::OLD_ICONS[0], legacy::OLD_ICONS[1], "custom.png"] {
             std::fs::write(p.join("assets").join(f), b"x").unwrap();
         }
         std::fs::write(p.join("docs").join("ARCHITECTURE.md"), b"x").unwrap();
@@ -827,16 +799,18 @@ mod tests {
     #[test]
     fn removable_files() {
         for dedicated in [false, true] {
-            assert!(is_removable(None, "PREDATOR-SERVICE.EXE", dedicated));
-            assert!(is_removable(None, TRAY_EXE, dedicated));
-            assert!(is_removable(None, "predator-tray.exe.new-1f2e", dedicated));
+            assert!(is_removable(None, "VIGIL.EXE", dedicated));
+            assert!(is_removable(None, legacy::TRAY_EXE, dedicated));
+            assert!(is_removable(None, "Vigil.exe.new-1f2e", dedicated));
             assert!(!is_removable(None, "other.exe", dedicated));
             assert!(!is_removable(None, "version.dll", dedicated));
             assert!(!is_removable(Some("data"), "x.md", dedicated));
         }
         assert!(is_removable(None, "readme.md", true) && !is_removable(None, "README.md", false));
         assert!(is_removable(None, "install-manifest.txt", true) && !is_removable(None, "uninstall.ps1", false));
-        assert!(is_removable(Some("assets"), "predator.ico", true) && !is_removable(Some("assets"), "x.ico", true));
+        assert!(
+            is_removable(Some("assets"), legacy::OLD_ICONS[0], true) && !is_removable(Some("assets"), "x.ico", true)
+        );
         assert!(is_removable(Some("Docs"), "TROUBLESHOOTING.md", true) && !is_removable(Some("docs"), "x.txt", true));
         assert!(!is_removable(Some("docs"), "x.md", false));
     }
@@ -845,9 +819,9 @@ mod tests {
     fn a_foreign_folder_is_never_taken_over() {
         let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
         assert!(foreign_contents(&[]).is_empty(), "an empty folder may be used");
-        assert!(foreign_contents(&s(&["README.md", "PREDATOR-SERVICE.EXE", "version.dll"])).is_empty());
+        assert!(foreign_contents(&s(&["README.md", "VIGIL.EXE", "version.dll"])).is_empty());
         assert!(foreign_contents(&s(&["install-manifest.txt", "docs"])).is_empty(), "old installer");
-        assert!(foreign_contents(&s(&["predator-tray.exe.old-00ff"])).is_empty(), "interrupted update");
+        assert!(foreign_contents(&s(&["Vigil.exe.old-00ff"])).is_empty(), "interrupted update");
         assert_eq!(foreign_contents(&s(&["app.exe", "app.dll"])), s(&["app.exe", "app.dll"]));
         assert_eq!(preview(&s(&["a", "b", "c", "d"])), "a, b, c, ...");
         // Refused before anything (ACL, module cleanup) is changed.
@@ -866,7 +840,7 @@ mod tests {
         use windows_sys::Win32::System::LibraryLoader::{LOAD_LIBRARY_AS_IMAGE_RESOURCE, LoadLibraryExW};
 
         let d = tmp("inuse");
-        let f = d.join(TRAY_EXE);
+        let f = d.join(SERVICE_EXE);
         let system = std::env::var_os("SystemRoot").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
         std::fs::copy(system.join("System32").join("version.dll"), &f).unwrap();
         // Mapped as an image (like a running program): it can be renamed, not deleted.
@@ -892,18 +866,19 @@ mod tests {
     }
 
     #[test]
-    fn images_and_extraction() {
-        // Tests run from target\...\deps without a sibling tray (and without the feature).
-        if embedded::tray().is_none() {
-            let e = extract_tray(&std::env::temp_dir().join("never-written.exe")).unwrap_err();
-            assert!(e.contains("embed-tray"), "{e}");
-        }
+    fn hashing_and_leftovers() {
+        assert!(Images::load().is_ok_and(|i| i.service.starts_with(b"MZ")));
         let d = tmp("hash");
         std::fs::write(d.join("f"), b"abc").unwrap();
         assert_eq!(
             sha256_file(&d.join("f")).unwrap(),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+        assert_eq!(only_leftovers(&d), None, "a normal file remains");
+        std::fs::remove_file(d.join("f")).unwrap();
+        std::fs::write(d.join("Vigil.exe.old-0a1b"), b"MZ").unwrap();
+        assert_eq!(only_leftovers(&d), Some(vec![d.join("Vigil.exe.old-0a1b")]));
         std::fs::remove_dir_all(&d).ok();
+        assert_eq!(only_leftovers(&d), None, "folder gone");
     }
 }

@@ -1,17 +1,20 @@
-//! Administrator rights for setup: relaunch this program elevated (UAC prompt, `runas`), wait
-//! for it and pass its exit code on; and whether the console window belongs to this process only
-//! (then the window closes when we exit, so the last screen needs a "Press Enter").
+//! Administrator rights for setup: relaunch this program elevated (UAC prompt, `runas`), either
+//! leaving at once (double-click: the elevated copy has its own window, ours would only be an
+//! empty leftover) or waiting for it and passing its exit code on (started from a terminal or a
+//! script); and whether the console window belongs to this process only (then the window closes
+//! when we exit, so the last screen needs a "Press Enter").
 
 use std::path::{Path, PathBuf};
 use std::ptr::null;
 
 use windows_sys::Win32::Foundation::{ERROR_CANCELLED, WAIT_OBJECT_0};
 use windows_sys::Win32::System::Com::{COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx};
-use windows_sys::Win32::System::Console::GetConsoleProcessList;
+use windows_sys::Win32::System::Console::{GetConsoleProcessList, GetConsoleWindow};
 use windows_sys::Win32::System::Threading::{GetExitCodeProcess, INFINITE, WaitForSingleObject};
 use windows_sys::Win32::UI::Shell::{SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW};
-use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+use windows_sys::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_SHOW, SW_SHOWNORMAL, ShowWindow};
 
+use super::super::cli::UninstallAppOptions;
 use super::SetupOptions;
 use crate::util::win::{OwnedHandle, WinError, last_error, wide, wide_path};
 
@@ -75,18 +78,45 @@ pub(crate) fn elevated_args(opts: &SetupOptions, invoking_sid: Option<&str>, cwd
     args
 }
 
+/// Arguments for the elevated copy of `uninstall-app`.
+pub(crate) fn uninstall_args(opts: &UninstallAppOptions) -> Vec<String> {
+    let mut args = vec!["uninstall-app".to_string()];
+    if opts.yes {
+        args.push("--yes".into());
+    }
+    if opts.verbose {
+        args.push("--verbose".into());
+    }
+    args
+}
+
 /// Outcome of [`relaunch_elevated`].
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Relaunch {
     /// The elevated copy ran and exited with this code.
     Exited(u32),
+    /// The elevated copy runs in its own window (not waited for).
+    Started,
     /// The user declined the UAC prompt.
     Declined,
 }
 
-/// Start this executable elevated with `args` (UAC prompt), wait until it exits and return its
-/// exit code. It gets its own console window.
-pub(crate) fn relaunch_elevated(args: &[String]) -> Result<Relaunch, String> {
+/// Hide (`false`) or show again (`true`) this process's console window. Nothing happens without
+/// a console window of our own (a terminal hosting other programs is never touched: callers only
+/// use this when [`console_is_ours`]).
+pub(crate) fn show_console(visible: bool) {
+    // SAFETY: plain calls; a null window (no console) is skipped.
+    unsafe {
+        let w = GetConsoleWindow();
+        if !w.is_null() {
+            ShowWindow(w, if visible { SW_SHOW } else { SW_HIDE });
+        }
+    }
+}
+
+/// Start this executable elevated with `args` (UAC prompt). With `wait`, wait until it exits and
+/// return its exit code. It gets its own console window.
+pub(crate) fn relaunch_elevated(args: &[String], wait: bool) -> Result<Relaunch, String> {
     let exe = std::env::current_exe().map_err(|e| format!("Cannot find this program's path: {e}"))?;
     let cwd = std::env::current_dir().ok();
     let verb = wide("runas");
@@ -120,6 +150,9 @@ pub(crate) fn relaunch_elevated(args: &[String]) -> Result<Relaunch, String> {
         return Ok(Relaunch::Exited(0));
     }
     let process = OwnedHandle(info.hProcess);
+    if !wait {
+        return Ok(Relaunch::Started);
+    }
     // SAFETY: valid process handle (SEE_MASK_NOCLOSEPROCESS), closed by OwnedHandle.
     if unsafe { WaitForSingleObject(process.raw(), INFINITE) } != WAIT_OBJECT_0 {
         return Err(format!("Waiting for the setup window failed: {}", WinError::last("WaitForSingleObject")));
@@ -198,7 +231,7 @@ mod tests {
         let cases = [
             "setup",
             "",
-            r"C:\Program Files\Predator\token.txt",
+            r"C:\Program Files\Vigil\token.txt",
             r"C:\dir with space\",
             r"C:\trailing\\",
             r#"say "hi""#,
@@ -243,5 +276,10 @@ mod tests {
         assert_eq!(a, vec!["setup"]);
         let abs = SetupOptions { token_file: Some(PathBuf::from(r"E:\t.txt")), ..Default::default() };
         assert!(elevated_args(&abs, None, Path::new(r"C:\x")).contains(&r"E:\t.txt".to_string()));
+        assert_eq!(uninstall_args(&UninstallAppOptions::default()), vec!["uninstall-app"]);
+        assert_eq!(
+            uninstall_args(&UninstallAppOptions { yes: true, verbose: true }),
+            vec!["uninstall-app", "--yes", "--verbose"]
+        );
     }
 }
