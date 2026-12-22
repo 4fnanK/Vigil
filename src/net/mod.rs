@@ -12,7 +12,9 @@
 pub mod connectivity;
 pub mod direct;
 pub mod http;
-mod http1;
+/// Crate-visible because `sys::tailscale` reads tailscaled's LocalAPI (HTTP over a named pipe)
+/// with the same response reader.
+pub(crate) mod http1;
 pub mod multipart;
 mod proxy;
 pub mod winhttp;
