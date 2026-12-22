@@ -20,6 +20,7 @@ pub mod tailscale;
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 /// The four power actions that require confirmation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -208,6 +209,76 @@ pub struct SessionInfo {
     pub client_address: Option<String>,
 }
 
+/// Is the computer locked? Derived from the active user sessions
+/// ([`session::computer_lock_state`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum LockState {
+    /// Every active user session is locked.
+    Locked,
+    /// At least one active user session is unlocked (in use).
+    Unlocked,
+    /// No user session is active (nobody is signed in, or every session is disconnected).
+    NoUser,
+    /// Windows did not report the lock state of the active session(s).
+    #[default]
+    Unknown,
+}
+
+impl LockState {
+    /// `Locked`, `Unlocked`, `No user signed in`, `Unknown`.
+    pub fn label(self) -> &'static str {
+        match self {
+            LockState::Locked => "Locked",
+            LockState::Unlocked => "Unlocked",
+            LockState::NoUser => "No user signed in",
+            LockState::Unknown => "Unknown",
+        }
+    }
+
+    /// The lock state of the computer with these sessions.
+    pub fn from_sessions(sessions: &[SessionInfo]) -> LockState {
+        session::computer_lock_state(sessions)
+    }
+}
+
+/// Result of a verified lock ([`SystemActions::lock_verified`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct LockReport {
+    /// What the lock request did, e.g. `Locked 1 session: alex (Console)`.
+    pub message: String,
+    /// The lock state read back after the request (after waiting for it, see
+    /// [`LOCK_VERIFY_TIMEOUT`]).
+    pub state: LockState,
+    /// Dry-run: nothing was locked, the state was only read.
+    pub simulated: bool,
+}
+
+impl LockReport {
+    /// Windows reports the computer locked after a real lock request.
+    pub fn verified(&self) -> bool {
+        !self.simulated && self.state == LockState::Locked
+    }
+}
+
+/// How long [`SystemActions::lock_verified`] waits for Windows to report the computer locked.
+pub const LOCK_VERIFY_TIMEOUT: Duration = Duration::from_secs(5);
+/// How often [`SystemActions::lock_verified`] reads the lock state while waiting.
+pub const LOCK_POLL_INTERVAL: Duration = Duration::from_millis(250);
+
+/// Read the lock state with `read` until it is [`LockState::Locked`] or `timeout` has passed
+/// (the first read happens at once, then one every `interval`). Returns the last state read.
+pub fn wait_until_locked(mut read: impl FnMut() -> LockState, timeout: Duration, interval: Duration) -> LockState {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let state = read();
+        let now = Instant::now();
+        if state == LockState::Locked || now >= deadline {
+            return state;
+        }
+        std::thread::sleep(interval.min(deadline - now));
+    }
+}
+
 /// Result of the System Status screen.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SystemStatus {
@@ -235,6 +306,22 @@ pub trait SystemActions: Send + Sync {
     fn execute_power(&self, action: PowerAction) -> Result<String, String>;
     /// Lock every active interactive session.
     fn lock(&self) -> Result<String, String>;
+    /// Is the computer locked right now? Derived from the active user sessions.
+    fn lock_state(&self) -> LockState {
+        LockState::from_sessions(&self.system_status().sessions)
+    }
+    /// `/lock`: [`SystemActions::lock`], then wait (up to [`LOCK_VERIFY_TIMEOUT`]) until Windows
+    /// reports the computer locked, so the reply can say whether the lock really happened.
+    /// Sessions that were locked already count as locked. In dry-run mode nothing is locked and
+    /// the state is only read once.
+    fn lock_verified(&self) -> Result<LockReport, String> {
+        let message = self.lock()?;
+        if self.is_dry_run() {
+            return Ok(LockReport { message, state: self.lock_state(), simulated: true });
+        }
+        let state = wait_until_locked(|| self.lock_state(), LOCK_VERIFY_TIMEOUT, LOCK_POLL_INTERVAL);
+        Ok(LockReport { message, state, simulated: false })
+    }
     /// Log off the active interactive user session.
     fn logout(&self) -> Result<String, String>;
     fn network(&self) -> Result<NetworkInfo, String>;
@@ -306,6 +393,10 @@ impl SystemActions for RealSystem {
             return Ok(format!("DRY-RUN: would lock {n} active session(s)."));
         }
         session::lock_active_sessions(&crate::paths::tray_exe_path())
+    }
+
+    fn lock_state(&self) -> LockState {
+        LockState::from_sessions(&session::list_sessions())
     }
 
     fn logout(&self) -> Result<String, String> {
@@ -387,5 +478,141 @@ impl SystemActions for RealSystem {
 
     fn is_dry_run(&self) -> bool {
         self.dry_run
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn session(id: u32, state: &str, locked: Option<bool>) -> SessionInfo {
+        SessionInfo {
+            id,
+            user: format!("user{id}"),
+            state: state.into(),
+            station: "Console".into(),
+            locked,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn lock_state_from_sessions() {
+        use LockState as L;
+        let from = |s: &[SessionInfo]| LockState::from_sessions(s);
+        assert_eq!(from(&[]), L::NoUser);
+        assert_eq!(from(&[session(1, "Active", Some(true))]), L::Locked);
+        assert_eq!(from(&[session(1, "Active", Some(false))]), L::Unlocked);
+        assert_eq!(from(&[session(1, "Active", None)]), L::Unknown);
+        // only active sessions count: a disconnected session alone is no signed-in user
+        assert_eq!(from(&[session(1, "Disconnected", Some(false))]), L::NoUser);
+        assert_eq!(from(&[session(1, "Active", Some(true)), session(2, "Disconnected", Some(false))]), L::Locked);
+        // one unlocked active session is enough to call the PC unlocked
+        assert_eq!(from(&[session(1, "Active", Some(true)), session(2, "Active", Some(false))]), L::Unlocked);
+        assert_eq!(from(&[session(1, "Active", Some(true)), session(2, "Active", None)]), L::Unknown);
+        // a session without a user is not a signed-in user
+        let nobody = SessionInfo { user: String::new(), ..session(1, "Active", Some(false)) };
+        assert_eq!(from(&[nobody]), L::NoUser);
+        assert_eq!(L::Locked.label(), "Locked");
+        assert_eq!(L::NoUser.label(), "No user signed in");
+    }
+
+    #[test]
+    fn waiting_for_the_lock() {
+        // locked at the third read
+        let reads = AtomicUsize::new(0);
+        let read = || {
+            if reads.fetch_add(1, Ordering::SeqCst) >= 2 { LockState::Locked } else { LockState::Unlocked }
+        };
+        let state = wait_until_locked(read, Duration::from_secs(5), Duration::from_millis(1));
+        assert_eq!(state, LockState::Locked);
+        assert_eq!(reads.load(Ordering::SeqCst), 3);
+        // never locked: the last state read is returned once the time is up
+        let started = Instant::now();
+        let state = wait_until_locked(|| LockState::Unlocked, Duration::from_millis(30), Duration::from_millis(5));
+        assert_eq!(state, LockState::Unlocked);
+        assert!(started.elapsed() >= Duration::from_millis(30));
+        // a zero timeout still reads once
+        assert_eq!(
+            wait_until_locked(|| LockState::Locked, Duration::ZERO, Duration::from_millis(5)),
+            LockState::Locked
+        );
+    }
+
+    /// The default `lock_verified` locks once, then reads the state until it is locked.
+    #[test]
+    fn lock_verified_reads_the_state_back() {
+        struct Sys {
+            dry_run: bool,
+            locks: AtomicUsize,
+            status_reads: AtomicUsize,
+            lock_result: Result<String, String>,
+        }
+        impl SystemActions for Sys {
+            fn check_power(&self, _: PowerAction) -> Result<(), String> {
+                Ok(())
+            }
+            fn execute_power(&self, _: PowerAction) -> Result<String, String> {
+                unreachable!()
+            }
+            fn lock(&self) -> Result<String, String> {
+                self.locks.fetch_add(1, Ordering::SeqCst);
+                self.lock_result.clone()
+            }
+            fn logout(&self) -> Result<String, String> {
+                unreachable!()
+            }
+            fn network(&self) -> Result<NetworkInfo, String> {
+                unreachable!()
+            }
+            fn battery(&self) -> Result<BatteryInfo, String> {
+                unreachable!()
+            }
+            fn tailscale_status(&self) -> TailscaleStatus {
+                unreachable!()
+            }
+            fn tailscale_up(&self) -> TailscaleOpResult {
+                unreachable!()
+            }
+            fn tailscale_down(&self) -> TailscaleOpResult {
+                unreachable!()
+            }
+            fn system_status(&self) -> SystemStatus {
+                // Windows reports the lock from the second read on
+                let n = self.status_reads.fetch_add(1, Ordering::SeqCst);
+                let locked = self.locks.load(Ordering::SeqCst) > 0 && n >= 1;
+                SystemStatus { sessions: vec![session(1, "Active", Some(locked))], ..Default::default() }
+            }
+            fn is_dry_run(&self) -> bool {
+                self.dry_run
+            }
+        }
+        let sys = |dry_run: bool, lock_result: Result<String, String>| Sys {
+            dry_run,
+            locks: AtomicUsize::new(0),
+            status_reads: AtomicUsize::new(0),
+            lock_result,
+        };
+
+        let real = sys(false, Ok("Locked 1 session: user1 (Console)".into()));
+        let r = real.lock_verified().unwrap();
+        assert_eq!(r.state, LockState::Locked);
+        assert!(r.verified());
+        assert_eq!(r.message, "Locked 1 session: user1 (Console)");
+        assert_eq!(real.locks.load(Ordering::SeqCst), 1);
+        assert_eq!(real.status_reads.load(Ordering::SeqCst), 2, "read until locked");
+
+        // dry run: simulated, read once, never verified
+        let dry = sys(true, Ok("DRY-RUN: would lock 1 active session(s).".into()));
+        let r = dry.lock_verified().unwrap();
+        assert!(r.simulated && !r.verified());
+        assert_eq!(r.state, LockState::Unlocked);
+        assert_eq!(dry.status_reads.load(Ordering::SeqCst), 1);
+
+        // a failed lock request is reported as such and nothing is read
+        let failed = sys(false, Err("No user is logged in — nothing to lock.".into()));
+        assert_eq!(failed.lock_verified().unwrap_err(), "No user is logged in — nothing to lock.");
+        assert_eq!(failed.status_reads.load(Ordering::SeqCst), 0);
     }
 }
