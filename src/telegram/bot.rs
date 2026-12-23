@@ -2437,9 +2437,9 @@ mod tests {
         assert!(h.tg.photos().is_empty() && h.tg.actions().is_empty());
 
         h.cmd_at("/status", old);
-        assert!(h.tg.last_text().contains("<b>System Status</b>"));
+        assert!(h.tg.last_text().starts_with("📊 <b>System Status</b>"));
         h.cmd_at("/network", old);
-        assert!(h.tg.last_text().contains("<b>Network Status</b>"));
+        assert!(h.tg.last_text().starts_with("🌐 <b>Network Status</b>"));
     }
 
     // ───────────── backlogged button presses ─────────────
@@ -2516,22 +2516,22 @@ mod tests {
     fn backlog_read_only_buttons_still_work() {
         let h = harness();
         let expected = [
-            (Nav::Main, "<b>Vigil Remote Control</b>"),
-            (Nav::Status, "<b>System Status</b>"),
-            (Nav::Network, "<b>Network Status</b>"),
-            (Nav::Battery, "<b>Battery Status</b>"),
-            (Nav::History, "<b>Login History</b>"),
-            (Nav::Features, "<b>Features</b>"),
-            (Nav::Tailscale, "<b>Tailscale</b>"),
-            (Nav::Help, "<b>Help</b>"),
-            (Nav::Performance, "<b>Live Performance</b>"),
+            (Nav::Main, "🖥️ <b>Vigil Remote Control</b>"),
+            (Nav::Status, "📊 <b>System Status</b>"),
+            (Nav::Network, "🌐 <b>Network Status</b>"),
+            (Nav::Battery, "🔋 <b>Battery Status</b>"),
+            (Nav::History, "📜 <b>Login History</b>"),
+            (Nav::Features, "⚙️ <b>Features</b>"),
+            (Nav::Tailscale, "🔗 <b>Tailscale</b>"),
+            (Nav::Help, "❓ <b>Help</b>"),
+            (Nav::Performance, "⚡ <b>Live Performance</b>"),
         ];
         assert_eq!(expected.len(), Nav::ALL.len());
         for (nav, needle) in expected {
             h.tg.clear();
             h.press_backlog(nav.data());
             let t = h.tg.last_text();
-            assert!(t.contains(needle), "{}: {t}", nav.data());
+            assert!(t.starts_with(needle), "{}: {t}", nav.data());
             assert_ne!(t, ui::BACKLOG_IGNORED);
             assert_eq!(h.tg.answers().len(), 1, "{}", nav.data());
         }
@@ -2707,7 +2707,7 @@ mod tests {
         let h = harness();
         h.cmd("/status");
         let t = h.tg.last_text();
-        assert!(t.starts_with("<b>System Status</b>\n"), "{t}");
+        assert!(t.starts_with("📊 <b>System Status</b>\n"), "{t}");
         for needle in ["\nComputer: <code>", "\nState: Unlocked\n", "\nBattery: 80% · Charging\n", "\nUptime: 1h 0m\n"]
         {
             assert!(t.contains(needle), "missing {needle:?} in {t}");
@@ -2734,7 +2734,7 @@ mod tests {
         // the menu header: computer, online, state, uptime
         h.cmd("/menu");
         let t = h.tg.last_text();
-        assert!(t.starts_with("<b>Vigil Remote Control</b>\n\nComputer: <code>"), "{t}");
+        assert!(t.starts_with("🖥️ <b>Vigil Remote Control</b>\n\nComputer: <code>"), "{t}");
         assert!(t.contains("\nStatus: 🟢 Online\nState: Unlocked\nUptime: 1h 0m"), "{t}");
         assert!(!t.contains("Queued") && !t.contains("Login monitor"), "{t}");
     }
@@ -2744,6 +2744,8 @@ mod tests {
         for (c, d) in Bot::command_list() {
             assert!(!d.contains("(immediate)") && !d.contains("(asks for confirmation)"), "/{c}: {d}");
             assert!(!d.contains('('), "/{c}: {d}");
+            // plain text, no emoji
+            assert!(d.chars().all(|ch| ch.is_ascii_alphanumeric() || " ,'".contains(ch)), "/{c}: {d}");
         }
         let list: HashMap<&str, &str> = Bot::command_list().into_iter().collect();
         assert_eq!(list["lock"], "Lock the PC");
@@ -2864,7 +2866,10 @@ mod tests {
         assert_eq!(photos.len(), 1);
         let (chat, id, caption, as_document) = photos[0].clone();
         assert_eq!((chat, as_document), (OWNER, false));
-        assert!(caption.starts_with("<b>Screenshot</b> · <code>TESTPC</code>\n\nScreen: 1920 × 1080\n"), "{caption}");
+        assert!(
+            caption.starts_with("📸 <b>Screenshot</b> · <code>TESTPC</code>\n\nScreen: 1920 × 1080\n"),
+            "{caption}"
+        );
         assert!(caption.contains("\nState: Unlocked\nTaken: "), "{caption}");
         assert!(!caption.contains("Showing:") && !caption.contains("monitors"), "{caption}");
         match h.tg.calls().last() {
@@ -2980,7 +2985,7 @@ mod tests {
         h.cmd("/screenshot");
         assert_eq!(
             h.tg.last_text(),
-            "<b>Screenshot Failed</b>\n\nReason: Windows is switching users, try again in a few seconds."
+            "❌ <b>Screenshot Failed</b>\n\nReason: Windows is switching users, try again in a few seconds."
         );
         assert_eq!(h.tg.last_keyboard_in(OWNER).unwrap().callback_datas(), vec!["act:screenshot", "nav:main"]);
         assert!(h.tg.photos().is_empty());
@@ -2996,7 +3001,7 @@ mod tests {
         h.cmd("/screenshot");
         assert_eq!(
             h.tg.last_text(),
-            "<b>Screenshot Failed</b>\n\nReason: The photo could not be sent: network error: timeout"
+            "❌ <b>Screenshot Failed</b>\n\nReason: The photo could not be sent: network error: timeout"
         );
         assert!(h.tg.photos().is_empty());
         assert_eq!(h.tg.image_attempts.load(Ordering::SeqCst), 1, "never resent after a network error");
@@ -3299,10 +3304,14 @@ mod tests {
         let h = harness();
         h.cmd("/performance");
         let text = h.tg.last_text();
-        assert!(text.starts_with("<b>Live Performance</b>"), "{text}");
-        for needle in
-            ["<b>CPU: 12.5%</b>", "├ User: 8.0%", "└ Available: 87.5%", "<b>Memory: 50%</b>", "55.0 °C (131.0 °F)"]
-        {
+        assert!(text.starts_with("⚡ <b>Live Performance</b>"), "{text}");
+        for needle in [
+            "🧠 <b>CPU: 12.5%</b>",
+            "├ User: 8.0%",
+            "└ Available: 87.5%",
+            "💾 <b>Memory: 50%</b>",
+            "55.0 °C (131.0 °F)",
+        ] {
             assert!(text.contains(needle), "missing {needle:?} in {text}");
         }
         assert_eq!(h.sys.count("performance"), 1);
@@ -3315,7 +3324,7 @@ mod tests {
         h.cmd("/status");
         let text = h.tg.last_text();
         assert_eq!(h.sys.count("performance"), 4);
-        let cpu = text.find("<b>CPU: 12.5%</b>").expect("live block in /status");
+        let cpu = text.find("\n\n🧠 <b>CPU: 12.5%</b>\n").expect("live block in /status");
         assert!(cpu > text.find("\nState: ").unwrap(), "{text}");
         // switched off: /status no longer measures, /performance is refused
         h.disable(Feature::PerformanceInfo);
@@ -3851,7 +3860,7 @@ mod tests {
             bot.join_workers();
             assert_eq!(
                 tg.last_text(),
-                "<b>Screenshot Failed</b>\n\nReason: internal error — see the service log",
+                "❌ <b>Screenshot Failed</b>\n\nReason: internal error — see the service log",
                 "{}",
                 tg.all_text()
             );
@@ -3881,7 +3890,7 @@ mod tests {
             assert!(added.added_unix > 0);
             assert_eq!(
                 h.tg.sends(),
-                vec![(STRANGER, "<b>Pairing Complete</b>\nPaired with TESTPC. Send /menu to start.".to_string())]
+                vec![(STRANGER, "✅ <b>Pairing Complete</b>\nPaired with TESTPC. Send /menu to start.".to_string())]
             );
             // the notice goes to every OTHER user (the new one is pre-excluded)
             assert_eq!(h.ctx.queue.len(), 1);
@@ -4016,7 +4025,7 @@ mod tests {
         assert!(h.ctx.pairing.status(now_unix()).active, "malformed input is no guess");
         h.say_as(STRANGER, &format!("/pair {}", code.display()), 60);
         assert!(h.ctx.settings.is_authorized(STRANGER));
-        assert_eq!(h.last_sent_to(STRANGER), "<b>Pairing Complete</b>\nPaired with TESTPC. Send /menu to start.");
+        assert_eq!(h.last_sent_to(STRANGER), "✅ <b>Pairing Complete</b>\nPaired with TESTPC. Send /menu to start.");
     }
 
     /// A valid code redeemed while every slot is taken: the generic denial, nobody is added and
@@ -4063,15 +4072,15 @@ mod tests {
         let h = harness();
         h.add_second();
         for (cmd, needle) in [
-            ("/menu", "<b>Vigil Remote Control</b>"),
-            ("/status", "<b>System Status</b>"),
-            ("/network", "<b>Network Status</b>"),
-            ("/battery", "<b>Battery Status</b>"),
-            ("/history", "<b>Login History</b>"),
-            ("/features", "<b>Features</b>"),
-            ("/tailscale", "<b>Tailscale</b>"),
-            ("/help", "<b>Help</b>"),
-            ("/users", "<b>Telegram Users</b>"),
+            ("/menu", "🖥️ <b>Vigil Remote Control</b>"),
+            ("/status", "📊 <b>System Status</b>"),
+            ("/network", "🌐 <b>Network Status</b>"),
+            ("/battery", "🔋 <b>Battery Status</b>"),
+            ("/history", "📜 <b>Login History</b>"),
+            ("/features", "⚙️ <b>Features</b>"),
+            ("/tailscale", "🔗 <b>Tailscale</b>"),
+            ("/help", "❓ <b>Help</b>"),
+            ("/users", "👥 <b>Telegram Users</b>"),
             ("/cancel", "Nothing to cancel"),
         ] {
             h.say_as(SECOND, cmd, 60);

@@ -154,7 +154,7 @@ Waiting for the new account… (Ctrl+C aborts)
 
 1. On your phone, open the link and press **Start**, or open a **private chat** with your bot and
    send `/pair 1234 5678` (spaces and dashes in the code are fine).
-2. The bot answers **Pairing Complete** / `Paired with DESKTOP-01. Send /menu to start.` and the
+2. The bot answers **✅ Pairing Complete** / `Paired with DESKTOP-01. Send /menu to start.` and the
    setup window shows `Paired: @alex (Telegram user id 123456789) as Admin.`
 3. Setup continues with step 4 (program file, service and Installed apps entry) and step 5 (start;
    the service then starts the tray icon).

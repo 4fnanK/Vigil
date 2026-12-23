@@ -267,8 +267,8 @@ On the phone with the Telegram account to add:
 ```
 
 On your phone, either open the link and tap **Start**, or send `/pair 1234 5678` to your bot (the
-space is optional). The bot answers `Pairing Complete — Paired with DESKTOP-01. Send /menu to
-start.` and the setup continues.
+space is optional). The bot answers `✅ Pairing Complete — Paired with DESKTOP-01. Send /menu
+to start.` and the setup continues.
 
 At the end, the setup prints a summary and waits for Enter:
 
@@ -452,6 +452,10 @@ A few general rules:
 - Plain text gets the hint `I only understand commands. Open the control panel with /menu or see
   /help.` with a **[Main Menu]** button.
 - An unknown command gets `Unknown command. Send /help for the list of commands.`
+- Screens use the same layout as the alerts: one emoji in front of the bold title, then plain
+  `Label: value` lines. The section headings of the status and performance screens and the
+  main-menu buttons have one emoji each, too. Other buttons (Refresh, Back, Main Menu, Confirm,
+  Cancel …) are plain text, and body lines only show the 🟢/🔴/🟡 and 🔒 state markers.
 
 ### Commands
 
@@ -491,42 +495,44 @@ If a feature is switched off, its commands and buttons reply with, for example,
 ### Main menu (`/menu`)
 
 ```
-Vigil Remote Control
+🖥️ Vigil Remote Control
 
 Computer: DESKTOP-01
 Status: 🟢 Online
 State: Unlocked
 Uptime: 3h 12m
 
-[Status]         [Performance]
-[Network]        [Battery]
-[Login History]  [Features]
-[Shutdown]       [Restart]
-[Sleep]          [Hibernate]
-[Lock]           [Log Out]
-[Tailscale]      [Screenshot]
-[Help]
+[📊 Status]         [⚡ Performance]
+[🌐 Network]        [🔋 Battery]
+[📜 Login History]  [⚙️ Features]
+[🔌 Shutdown]       [🔄 Restart]
+[💤 Sleep]          [🌙 Hibernate]
+[🔒 Lock]           [🚪 Log Out]
+[🔗 Tailscale]      [📸 Screenshot]
+[❓ Help]
 ```
 
 *State* is `🔒 Locked`, `Unlocked` or `No user signed in`.
 
 | Button | What it does | Confirmation |
 |---|---|---|
-| Status | Opens the status screen (same as `/status`) | No |
-| Performance | Opens the live performance screen (same as `/performance`) | No |
-| Network | Opens the network screen (same as `/network`) | No |
-| Battery | Opens the battery screen (same as `/battery`). A PC without a battery shows `No battery detected. This PC runs on AC power.` | No |
-| Login History | Shows the last 10 login events, newest first | No |
-| Features | Opens the feature switches | No |
-| Shutdown | Opens the shutdown confirmation | **Yes** |
-| Restart | Opens the restart confirmation | **Yes** |
-| Sleep | Opens the sleep confirmation | **Yes** |
-| Hibernate | Opens the hibernate confirmation | **Yes** |
-| Lock | Locks every active session at once and reports whether Windows locked the PC | No |
-| Log Out | Logs off the active user at once and reports the result | No |
-| Tailscale | Opens the Tailscale screen | No |
-| Screenshot | Sends a picture of the display as a new message (same as `/screenshot`) | No |
-| Help | Opens the help screen | No |
+| 📊 Status | Opens the status screen (same as `/status`) | No |
+| ⚡ Performance | Opens the live performance screen (same as `/performance`) | No |
+| 🌐 Network | Opens the network screen (same as `/network`) | No |
+| 🔋 Battery | Opens the battery screen (same as `/battery`). A PC without a battery shows `No battery detected. This PC runs on AC power.` | No |
+| 📜 Login History | Shows the last 10 login events, newest first | No |
+| ⚙️ Features | Opens the feature switches | No |
+| 🔌 Shutdown | Opens the shutdown confirmation | **Yes** |
+| 🔄 Restart | Opens the restart confirmation | **Yes** |
+| 💤 Sleep | Opens the sleep confirmation | **Yes** |
+| 🌙 Hibernate | Opens the hibernate confirmation | **Yes** |
+| 🔒 Lock | Locks every active session at once and reports whether Windows locked the PC | No |
+| 🚪 Log Out | Logs off the active user at once and reports the result | No |
+| 🔗 Tailscale | Opens the Tailscale screen | No |
+| 📸 Screenshot | Sends a picture of the display as a new message (same as `/screenshot`) | No |
+| ❓ Help | Opens the help screen | No |
+
+Each screen a button opens has the button's emoji on its title.
 
 In dry-run mode, the header also shows
 `Dry-run mode: power, lock, logout and Tailscale up/down are simulated.` (see
@@ -535,7 +541,7 @@ In dry-run mode, the header also shows
 ### Status screen
 
 ```
-System Status
+📊 System Status
 
 Computer: DESKTOP-01
 State: Unlocked
@@ -544,10 +550,10 @@ Uptime: 3h 12m
 OS: Windows 11 Pro 25H2 (build 26200.7171)
 Vigil: v2.1.0 · running for 3h 11m
 
-Sessions
+👤 Sessions
 • alex · Console · Active · Unlocked
 
-CPU: 16.5%
+🧠 CPU: 16.5%
 ├ User: 9.6%
 …
 
@@ -565,14 +571,14 @@ Performance Information is off.
 Manager does, and show the result. `/status` ends with the same block.
 
 ```
-Live Performance · DESKTOP-01
+⚡ Live Performance · DESKTOP-01
 
-CPU: 16.5%
+🧠 CPU: 16.5%
 ├ User: 9.6%
 ├ Kernel: 6.9%
 └ Available: 83.5%
 
-GPU
+🎮 GPU
 ├ Average: 1.6%
 ├ Maximum: 3.2%
 ├ GPU 0 · Intel(R) Iris(R) Xe Graphics: 3.2% (3D)
@@ -580,17 +586,17 @@ GPU
 └ GPU 1 · NVIDIA GeForce RTX 4070 Laptop GPU: 0.0% · 49 °C
    └ Dedicated memory: 512.0 MB / 8.00 GB
 
-Memory: 44%
+💾 Memory: 44%
 ├ Total: 15.73 GB
 ├ Used: 6.92 GB
 └ Available: 8.81 GB
 
-Temperature
+🌡️ Temperature
 ├ Average: 62.0 °C (143.6 °F)
 ├ Maximum: 75.0 °C (167.0 °F)
 └ Sensors: Thermal zone 75 °C · GPU 1 49 °C
 
-Storage
+💽 Storage
 ├ C: System · 61.4%
 │  ├ Used: 291.20 GB
 │  ├ Available: 183.06 GB
@@ -602,7 +608,7 @@ Storage
    ├ HDD · Example HDD 1TB
    └ Disk 0 · Active 0% · Read 0 B/s · Write 0 B/s
 
-Network · Wi-Fi
+🌐 Network · Wi-Fi
 ├ Sent: 12.3 KB/s
 └ Received: 48.6 KB/s
 
@@ -634,7 +640,8 @@ pass-through command to the drive, and some RAID drivers can hang on it.
 
 ### Network, Battery and Login History screens
 
-These screens, like the status screen, have two buttons:
+Their titles are **🌐 Network Status**, **🔋 Battery Status** and **📜 Login History**. These
+screens, like the status screen, have two buttons:
 
 | Button | What it does |
 |---|---|
@@ -644,7 +651,7 @@ These screens, like the status screen, have two buttons:
 Network example:
 
 ```
-Network Status
+🌐 Network Status
 
 Connection: Wi-Fi
 SSID: HomeNetwork
@@ -676,7 +683,7 @@ with the state that was read, for example `State: Unlocked`.
 picture always arrives as a new message, with a caption:
 
 ```
-Screenshot · DESKTOP-01
+📸 Screenshot · DESKTOP-01
 
 Screen: 3840 × 1080 · 2 monitors
 Showing: Lock or sign-in screen
@@ -690,7 +697,7 @@ Taken: 14:30:25 · 23 Dec 2026
 the screen saver); the monitor count only with more than one monitor. A button press first shows
 *Taking a screenshot…*. One screenshot is taken at a time: a second request while one is still
 being taken or sent gets `A screenshot is already being taken.` When the capture fails, the reply
-is **Screenshot Failed** with the reason and **[Try Again] [Main Menu]**.
+is **❌ Screenshot Failed** with the reason and **[Try Again] [Main Menu]**.
 
 - **What is captured.** The whole physical display: every monitor, joined into one image at its
   real resolution (gaps between monitors of different sizes come out black). The picture shows
@@ -732,10 +739,10 @@ it uploads it.
 
 ### Features screen
 
-The screen lists all eleven features with 🟢 (on) or 🔴 (off), followed by one toggle button per
-feature (for example **🟢 Login Monitor**), two per row, and **[Back]**. A tap switches the
-feature at once and shows a short notice such as *SSH Monitoring disabled*. No confirmation is
-needed.
+The screen, titled **⚙️ Features**, lists all eleven features with 🟢 (on) or 🔴 (off), followed
+by one toggle button per feature (for example **🟢 Login Monitor**), two per row, and **[Back]**.
+A tap switches the feature at once and shows a short notice such as *SSH Monitoring disabled*. No
+confirmation is needed.
 
 | Button | Feature (`settings.json` key) | Default | When it is off |
 |---|---|---|---|
@@ -756,7 +763,7 @@ needed.
 ### Tailscale screen
 
 ```
-Tailscale
+🔗 Tailscale
 
 Installed: Yes (v1.90.4)
 Service: Running
@@ -779,8 +786,8 @@ Tailnet: example.ts.net
 
 - **Up** and **Down** are only shown when Tailscale is installed.
 - While Up or Down runs, the message shows `Bringing Tailscale up…` or `Bringing Tailscale down…`.
-  It then changes to **Tailscale Up Completed** or **Tailscale Up Failed** (Down likewise), with
-  the steps and the current status.
+  It then changes to **✅ Tailscale Up Completed** or **❌ Tailscale Up Failed** (Down likewise),
+  with the steps and the current status.
 - A second request while one is running gets `A Tailscale operation is already running.`
 - When Tailscale needs a login, the screen shows the login link, with the warning that whoever
   opens it binds this PC to their tailnet.
@@ -818,7 +825,7 @@ How confirmations behave:
 ### Users screen (`/users`)
 
 ```
-Telegram Users (2 of 20)
+👥 Telegram Users (2 of 20)
 
 • alex · 123456789 · Admin · added 27 Nov 2026 (you)
 • sam · 987654321 · User · added 27 Nov 2026
@@ -840,8 +847,9 @@ An admin cannot remove their own account here, and the last admin can never be r
 
 ### Help screen
 
-`/help` and **Help** list every command and explain the confirmation and security rules. The
-screen has one button, **[Back]**.
+`/help` and the **❓ Help** button open the screen titled **❓ Help**. It lists every command and
+explains the confirmation and security rules, in plain sections (Information, Screenshot, Power,
+Session, Tailscale, Users, Chat, Confirmation Policy, Security). It has one button, **[Back]**.
 
 ### Late commands and button presses
 
@@ -1023,7 +1031,7 @@ On their own phone, the new person then does one of two things:
 - opens the link `https://t.me/YourPcBot?start=pair-12345678` and taps **Start**; or
 - sends `/pair 1234 5678` to the bot in a private chat.
 
-The bot answers **Pairing Complete** / `Paired with DESKTOP-01. Send /menu to start.` Everyone
+The bot answers **✅ Pairing Complete** / `Paired with DESKTOP-01. Send /menu to start.` Everyone
 else gets a **New Telegram User Paired** notice.
 
 ### Removing an account

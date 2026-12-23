@@ -366,7 +366,7 @@ Invariants that the rest of the code relies on:
   chat (`chat.id == from.id`); an account that is already authorized gets the ordinary denial
   there. Then `redeem`. On success the account is added (`add_user` with the display name, the
   code's role and `added_unix = now`), the result is recorded for `PairingStatus`, a security-log
-  line is written, the reply is **Pairing Complete** `Paired with DESKTOP-01. Send /menu to start.`
+  line is written, the reply is **✅ Pairing Complete** `Paired with DESKTOP-01. Send /menu to start.`
   with `[Main Menu]`, and *New Telegram User Paired* (Name, User ID, Role, Computer) is queued for
   every other user (`emit_notice(Security, …, exclude = [new id])`; kept in the chat, §12). The
   pairing message and the reply are short-lived chat messages like any other command.
@@ -447,10 +447,27 @@ Alerts and notices go to every paired account, each delivery recorded per recipi
 Parse mode **HTML** everywhere. Every dynamic value goes through `notify::format::esc` (truncate,
 control characters → spaces, bidirectional-text controls removed, then `escape_html`).
 
-Style (`telegram/ui.rs`): a bold Title Case heading, `Label: value` lines, sections separated by a
-blank line, plain-text buttons. Emoji appear only where they carry meaning: 🟢/🔴 (online/offline,
-on/off), 🟡 (in between), 🔒 (locked), ⚠️ on the power confirmation and one marker on alert
-titles (§8).
+Style (`telegram/ui.rs`): the same `<emoji> <b>Title</b>` layout as the alerts (*Notification
+formats* below), then `Label: value` lines, sections separated by a blank line. Exactly one emoji
+goes in front of:
+* every screen title, matching its main-menu button: 🖥️ Vigil Remote Control, 📊 System Status,
+  ⚡ Live Performance, 🌐 Network Status, 🔋 Battery Status, 📜 Login History, ⚙️ Features,
+  🔗 Tailscale, ❓ Help, 👥 Telegram Users, 📸 Screenshot (photo caption), ⚠️ Confirm *Action*;
+  results only where it adds meaning: ✅ Pairing Complete / Tailscale Up|Down Completed, ❌ on every
+  *… Failed* title, and 🔒 PC Locked / 🟡 Lock Not Confirmed. Progress, notice and other result
+  screens (Shutting Down, Dry Run, *… Unavailable*, Screen Is Black, *… is disabled*, Log Out,
+  Lock Simulated) have none;
+* every section heading of the status and performance screens: 👤 Sessions, ⚡ Performance (only
+  when it is unavailable), 🧠 CPU, 🎮 GPU, 💾 Memory, 🌡️ Temperature, 💽 Storage, 🌐 Network.
+  Section headings elsewhere (Help, Tailscale *Health Warnings* / *Current Status*) stay plain;
+* every main-menu button (see *Main menu* below).
+
+Nothing else gets an emoji: never two in a row, none on body lines except the state markers
+🟢/🔴 (online/offline, on/off), 🟡 (in between) and 🔒 (locked). All other buttons (Refresh,
+Back, Main Menu, Confirm/Cancel, New Screenshot, Try Again, Wake Display and Retry, Up/Down, the
+feature toggles with their 🟢/🔴 state) and the fixed notices (`ACCESS_DENIED` …) are plain text,
+and so are the `setMyCommands` descriptions. Emoji that are not shown as emoji by default carry
+U+FE0F (⚙️ 🖥️ 🌡️ ⚠️). `ui::tests::screens_follow_the_emoji_design` pins all of this.
 
 ### Authorization (every update, before anything else)
 * An account may use the bot when its numeric id is in `settings.authorized_users` (§6). While
@@ -551,7 +568,7 @@ Confirmation flow:
    * Power Management disabled meanwhile → disabled screen;
    * otherwise toast `Shutdown…`, edit to `Shutting down…`, security log, `sys.execute_power`,
      then edit with the result **Shutting Down** `DESKTOP-01 will power off in 5 seconds.` or
-     **Shutdown Failed** with the error.
+     **❌ Shutdown Failed** with the error.
 
    A wrong or used nonce → alert `This confirmation is no longer valid.`
 3. Cancel button or `/cancel` → clears the caller's own pending confirmation and edits its message
@@ -575,13 +592,13 @@ then `wait_until_locked` reads the lock state of the active sessions every 250 m
 (`LOCK_POLL_INTERVAL`) for up to 5 s (`LOCK_VERIFY_TIMEOUT`). The button is answered with the
 toast `Locking…` first. Result (`ui::lock_result`): `🔒 <b>PC Locked</b>` + `State: Locked
 (verified)`, or `🟡 <b>Lock Not Confirmed</b>` (Windows did not report the PC locked within 5
-seconds) + the state read last, or **Lock Failed** with the error; the helper's message follows in
+seconds) + the state read last, or **❌ Lock Failed** with the error; the helper's message follows in
 italics. In dry-run mode nothing is locked (**Lock Simulated**, state read once). `/logout` →
-**Log Out** / **Log Out Failed** with the result.
+**Log Out** / **❌ Log Out Failed** with the result.
 
 ### Main menu (`/start`, `/menu`, `nav:main`)
 ```
-<b>Vigil Remote Control</b>
+🖥️ <b>Vigil Remote Control</b>
 
 Computer: <code>DESKTOP-01</code>
 Status: 🟢 Online
@@ -590,14 +607,14 @@ Uptime: 3h 12m
 ```
 Keyboard (callback data in parentheses):
 ```
-[Status (nav:status)] [Performance (nav:perf)]
-[Network (nav:net)] [Battery (nav:bat)]
-[Login History (nav:hist)] [Features (nav:feat)]
-[Shutdown (pw:shutdown)] [Restart (pw:restart)]
-[Sleep (pw:sleep)] [Hibernate (pw:hibernate)]
-[Lock (act:lock)] [Log Out (act:logout)]
-[Tailscale (nav:ts)] [Screenshot (act:screenshot)]
-[Help (nav:help)]
+[📊 Status (nav:status)] [⚡ Performance (nav:perf)]
+[🌐 Network (nav:net)] [🔋 Battery (nav:bat)]
+[📜 Login History (nav:hist)] [⚙️ Features (nav:feat)]
+[🔌 Shutdown (pw:shutdown)] [🔄 Restart (pw:restart)]
+[💤 Sleep (pw:sleep)] [🌙 Hibernate (pw:hibernate)]
+[🔒 Lock (act:lock)] [🚪 Log Out (act:logout)]
+[🔗 Tailscale (nav:ts)] [📸 Screenshot (act:screenshot)]
+[❓ Help (nav:help)]
 ```
 `State` is `LockState::from_sessions` over the active user sessions. Navigation edits the menu
 message in place (`edit_message`, with a new message as fallback when Telegram refuses the edit);
@@ -610,12 +627,13 @@ Dry-run banner (main menu and status screen):
 
 ### Screens
 * **Live performance** (`nav:perf`, gated by Performance Information):
-  `<b>Live Performance</b> · <code>DESKTOP-01</code>`, then the `perf_block` tree — CPU, GPUs,
-  memory, temperatures, drives (activity once per physical disk), network. No footer.
+  `⚡ <b>Live Performance</b> · <code>DESKTOP-01</code>`, then the `perf_block` tree — 🧠 CPU,
+  🎮 GPUs, 💾 memory, 🌡️ temperatures, 💽 drives (activity once per physical disk), 🌐 network,
+  each section `<emoji> <b>Heading</b>` followed by `├`/`└` lines. No footer.
   Refresh/Back.
 * **System status** (`nav:status`, `/status`):
   ```
-  <b>System Status</b>
+  📊 <b>System Status</b>
 
   Computer: <code>DESKTOP-01</code>
   State: Unlocked
@@ -624,16 +642,17 @@ Dry-run banner (main menu and status screen):
   OS: Windows 11 Pro 25H2 (build 26200.7171)
   Vigil: v2.1.0 · running for 3h 11m
 
-  <b>Sessions</b>
+  👤 <b>Sessions</b>
   • alex · Console · Active · Unlocked
   ```
   Sessions: user · Console/RDP · state · `from <client address>` · the lock state of active
-  sessions; at most 10. Then the live performance block (when Performance Information is on), and
+  sessions; at most 10. Then the live performance block (when Performance Information is on; when
+  the measurement fails, `⚡ <b>Performance</b>` + `Unavailable: …`), and
   the dry-run banner if enabled. Service memory, CPU time, monitor, audit-policy and queue details
   are not shown here (`Vigil.exe status` prints them).
 * **Network**:
   ```
-  <b>Network Status</b>
+  🌐 <b>Network Status</b>
 
   Connection: Wi-Fi
   SSID: ExampleWiFi
@@ -644,7 +663,7 @@ Dry-run banner (main menu and status screen):
   The SSID comes from the `ssid-helper` child process (§8).
 * **Battery**:
   ```
-  <b>Battery Status</b>
+  🔋 <b>Battery Status</b>
 
   Charge: 85%
   Status: Charging
@@ -652,17 +671,17 @@ Dry-run banner (main menu and status screen):
   ```
   (`Fully charged`, `Plugged in, not charging`, `Discharging` + `Time left: about 2h 10m`,
   `Battery saver: On`); desktops: `No battery detected. This PC runs on AC power.`
-* **Login history**: `<b>Login History</b>`, *Last N events, newest first*, then the last 10
+* **Login history**: `📜 <b>Login History</b>`, *Last N events, newest first*, then the last 10
   `EventDetails`, one compact line each: `• 25 Nov 14:30 · alex · Sign-in · Interactive` /
   `🔴 … · Failed sign-in · 192.168.1.20` / `• … · Sign-out` / `• … · SSH login · 192.168.1.20`.
-* **Features**: title `<b>Features</b>` + one line per feature
+* **Features**: title `⚙️ <b>Features</b>` + one line per feature
   (`🟢 Windows Login Monitoring` / `🔴 Failed Login Notifications`), then two italic footnotes
   (toggles take effect immediately; `Power Management covers shutdown, restart, sleep, hibernate,
   lock and logout.`); keyboard: one toggle button per feature, 2 per row, text `🟢 Login Monitor`
   / `🔴 Failed Logins` (`ft:<index>`), plus `[Back]`. Toggling edits in place immediately (no
   confirmation) and answers the callback with e.g. `SSH Monitoring disabled`. `/features` works
   even if every other feature is disabled.
-* **Tailscale** (`nav:ts`, `/tailscale`, `/tailscale status`): `<b>Tailscale</b>`, installed (+
+* **Tailscale** (`nav:ts`, `/tailscale`, `/tailscale status`): `🔗 <b>Tailscale</b>`, installed (+
   version), service state, `App: 🟢 Running` / `App: Not running`
   (`TailscaleStatus.app_running`: is `tailscale-ipn.exe` running in any session — one process
   snapshot, no CLI call), connection line, Tailscale IPv4, hostname, tailnet, *Health Warnings*
@@ -677,12 +696,12 @@ Dry-run banner (main menu and status screen):
   Buttons `[Up (ts:up)] [Down (ts:down)]` (only when installed) `[Refresh] [Back]`.
   Up/Down: no confirmation; first edit/send `Bringing Tailscale up…`, run on a worker thread
   (one Tailscale operation at a time; if busy the alert `A Tailscale operation is already
-  running.`), then edit to **Tailscale Up Completed** / **Tailscale Up Failed** with the step log
+  running.`), then edit to **✅ Tailscale Up Completed** / **❌ Tailscale Up Failed** with the step log
   (✅ / ℹ️ / ⚠️ / ❌ lines, at most 12) + *Current Status*. Tailscale Management disabled →
   rejection. The steps themselves are described in §13.
 * **Users** (`/users`, `um:ls`):
   ```
-  <b>Telegram Users</b> (2 of 20)
+  👥 <b>Telegram Users</b> (2 of 20)
 
   • <b>@alex</b> · <code>123456789</code> · Admin · added 25 Nov 2026 <i>(you)</i>
   • <b>Sam</b> · <code>234567890</code> · User · added 26 Nov 2026
@@ -696,7 +715,7 @@ Dry-run banner (main menu and status screen):
 * **Screenshot** (`act:screenshot`, `/screenshot`, gated by Screenshot): always a new message, a
   photo (or a document) whose caption is
   ```
-  <b>Screenshot</b> · <code>DESKTOP-01</code>
+  📸 <b>Screenshot</b> · <code>DESKTOP-01</code>
 
   Screen: 3840 × 1080 · 2 monitors         (" · N monitors" only for more than one)
   Showing: Lock or sign-in screen          (only when it is not the normal desktop)
@@ -706,11 +725,11 @@ Dry-run banner (main menu and status screen):
   with `[New Screenshot (act:screenshot)] [Main Menu (nav:main)]`. The button is answered with
   the toast `Taking a screenshot…` (`Waking the display…` for `act:shotwake`). One screenshot at a
   time: while one is being taken or sent, a command gets `A screenshot is already being taken.`
-  and a button press the same text as an alert. Failure → `<b>Screenshot Failed</b>` +
+  and a button press the same text as an alert. Failure → `❌ <b>Screenshot Failed</b>` +
   `Reason: …` with `[Try Again (act:screenshot)] [Main Menu]`. All-black capture →
   `<b>Screen Is Black</b>` + the explanation + an italic note that waking is visible at the PC,
   with `[Wake Display and Retry (act:shotwake)]` / `[Main Menu]`. Details in §11.
-* **Help**: grouped list of commands (Information, Screenshot, Power, Session, Tailscale, Users,
+* **Help**: title `❓ <b>Help</b>`, then a grouped list of commands (Information, Screenshot, Power, Session, Tailscale, Users,
   Chat), the Power Management scope (all six actions), the Tailscale Management feature name, how a
   new account is paired, a *Chat* section (`/clear` and, when auto-clean is on, "deleted
   automatically when you send the next command or after <chat_clean_after_secs> without use … Login,

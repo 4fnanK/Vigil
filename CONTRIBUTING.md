@@ -31,6 +31,11 @@ the service, setup, command-line tool and tray icon (`vigil tray`) are the same 
 - Only shutdown, restart, sleep and hibernate may ask for confirmation in the bot. Every other
   action executes immediately — please keep it that way.
 - Telegram input must never reach a shell or a process command line.
+- Telegram screens follow the alert style `<emoji> <b>Title</b>`: one emoji in front of each screen
+  title, each section heading of the status and performance screens and each main-menu button,
+  and nowhere else (body lines keep only the 🟢/🔴/🟡/🔒 state markers; other buttons and fixed
+  notices stay plain text). `telegram::ui::tests::screens_follow_the_emoji_design` checks this;
+  see [docs/ARCHITECTURE.md §7](docs/ARCHITECTURE.md#7-telegram-ui-specification).
 - Never write a screenshot to disk or to a log, and never send it to anyone but the account that
   asked for it. Work that needs COM, WinRT, WIC or screen capture runs in a short-lived helper
   process (like `perf-helper` or `--screenshot`), never in the service.
