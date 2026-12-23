@@ -31,7 +31,7 @@ pub(crate) fn owner_sessions(
 }
 
 /// Start the tray in the owner's sessions (`only`: just that session) on a short-lived thread,
-/// so the SCM control loop is never held up. `delay` gives Explorer a moment after a sign-in.
+/// so the SCM event thread that delivers session changes is never held up. `delay` gives Explorer a moment after a sign-in.
 pub(crate) fn start_trays(ctx: &Arc<AppContext>, only: Option<u32>, delay: Duration) {
     if ctx.console_mode {
         return;

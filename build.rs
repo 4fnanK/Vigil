@@ -127,12 +127,13 @@ fn run() -> Result<(), String> {
 /// share); the service-only libraries cost every other role ~0.2 MB private and ~0.9 MB working
 /// set (the long-lived tray about 11 % of its private bytes).
 ///
-/// Service only — the other roles never call them:
+/// Service only (plus the helpers noted below) — the tray never calls them:
 /// * `crypt32`, `secur32`, `ws2_32` — the direct HTTPS transport (TCP + SChannel certificate
 ///   validation) and DPAPI for the bot token; `iphlpapi` — the connectivity watcher, `/network`
-///   and the Wi-Fi helper; `wevtapi` — the event-log monitor; `bcrypt` — `BCryptGenRandom`
+///   and the Wi-Fi and perf helpers; `wevtapi` — the event-log monitor; `bcrypt` — `BCryptGenRandom`
 ///   (pairing codes, tokens). The service loads these on its idle path within seconds anyway, so
-///   for it nothing changes; the tray and the helpers no longer map them at all.
+///   for it nothing changes; the tray no longer maps them at all, and each helper maps only
+///   what it calls.
 /// * `winhttp` — only the proxy fallback of the HTTPS client uses it (`net::http`); the normal
 ///   path is the direct TcpStream + SChannel transport, so on most PCs it is never loaded (and
 ///   with it neither its thread pool nor WPAD machinery).

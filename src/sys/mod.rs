@@ -425,8 +425,9 @@ pub const SHUTDOWN_GRACE_SECS: u32 = 5;
 pub struct RealSystem {
     dry_run: bool,
     service_start_unix: i64,
-    /// Cache of the last Tailscale status (time, value) — status is relatively expensive
-    /// (spawns tailscale.exe) so the tray/menus reuse a recent value.
+    /// Cache of the last Tailscale status (time, value), so menus opened in quick succession reuse
+    /// a recent value instead of asking tailscaled again (LocalAPI pipe, or tailscale.exe as the
+    /// fallback).
     ts_cache: Mutex<Option<(i64, TailscaleStatus)>>,
     /// The last performance report, for moving between `/status` and `/performance`.
     perf_cache: PerfCache,

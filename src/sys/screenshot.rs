@@ -116,7 +116,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use super::process::{BinaryOutput, BinaryStdout};
 use crate::util::win::{WinError, from_wide, last_error, wide};
-use crate::{log_info, log_warn};
+use crate::{log_debug, log_warn};
 
 // The `Win32_UI_Input_Ime` windows-sys feature is not enabled; this is the only IMM function used
 // (the tray declares the same one).
@@ -530,7 +530,9 @@ pub(crate) fn capture_result(
         helper_peak_working_set: report.peak_ws,
         buf,
     };
-    log_info!(
+    // Debug only: the caller (the bot) logs one INFO line with the same figures, who asked and
+    // the upload time.
+    log_debug!(
         "screenshot: {width}x{height}, {} JPEG bytes, {}, {} monitor(s), session {session_id}; helper {} ms, \
          peak private {} KB, peak working set {} KB",
         capture.jpeg.len(),

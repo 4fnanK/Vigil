@@ -1,19 +1,21 @@
 Monitor and control your Windows PC from a private Telegram bot: instant login alerts, status,
-a verified lock, power actions with a confirmation, and Tailscale up and down for Remote Desktop
-and SSH from anywhere.
+a screenshot of the screen, a verified lock, power actions with a confirmation, and Tailscale up
+and down for Remote Desktop and SSH from anywhere.
 
-## What's new in 2.0.0
+## What's new in 2.1.0
 
-- **One program file.** `Vigil_2.0.0.exe` is the setup, the service, the management menu and the
-  tray icon. It is installed as `C:\Program Files\Vigil\Vigil.exe`.
-- **Clearer setup** in five steps: Tailscale check, bot token, your Telegram account, install,
-  start. The bot token is pasted visibly, and the setup can continue without Tailscale.
-- **Uninstall from anywhere:** Settings → Apps → Installed apps, the tray icon menu or the
-  management menu.
-- **Telegram:** a cleaner look, the lock state and battery in `/status`, and `/lock` confirms that
-  Windows really locked the PC.
-- **One alert per sign-in**, also after Windows' automatic sign-in following an update or restart.
-- A new icon.
+- **`/screenshot`:** a photo of everything the PC's display shows, all monitors in one image, also
+  the lock and sign-in screen. It works while the monitor is off and does not wake it. Send
+  `/screenshot file` for the full-resolution original. The photo is deleted with the chat cleanup
+  like every reply, is never stored on the PC, and every request is written to the security log.
+  It can be switched off under **Features → Screenshot**.
+- **Lighter:** the screenshot is taken by a short-lived helper (about 2.7 MB at 1080p) that exits
+  right away, so the service uses no extra memory between screenshots. The service, tray icon and
+  helpers load fewer Windows libraries, helpers no longer open a hidden console, the tray releases
+  memory it no longer needs, and the Tailscale status is read from Tailscale's own service instead
+  of starting `tailscale.exe` each time.
+- **More reliable uploads** on slow connections: the time allowed for sending grows with the size
+  of the file.
 
 The full list is in [CHANGELOG.md](https://github.com/4fnanK/Vigil/blob/main/CHANGELOG.md).
 
@@ -21,7 +23,7 @@ The full list is in [CHANGELOG.md](https://github.com/4fnanK/Vigil/blob/main/CHA
 
 | File | What it is |
 |---|---|
-| `Vigil_2.0.0.exe` | The whole program in one file: setup, service, management menu and tray icon. Windows 10/11 x64. |
+| `Vigil_2.1.0.exe` | The whole program in one file: setup, service, management menu and tray icon. Windows 10/11 x64. |
 | `SHA256SUMS.txt` | SHA-256 checksums for checking the download |
 
 ## Check the download
@@ -30,7 +32,7 @@ In PowerShell, in the folder with both files:
 
 ```powershell
 $expected = ((Select-String -Path .\SHA256SUMS.txt -Pattern 'Vigil_.*\.exe').Line -split '\s+')[0]
-(Get-FileHash .\Vigil_2.0.0.exe -Algorithm SHA256).Hash -eq $expected
+(Get-FileHash .\Vigil_2.1.0.exe -Algorithm SHA256).Hash -eq $expected
 ```
 
 `True` means the file is intact.
@@ -42,7 +44,7 @@ $expected = ((Select-String -Path .\SHA256SUMS.txt -Pattern 'Vigil_.*\.exe').Lin
 
 1. **Create a bot.** In Telegram, open [@BotFather](https://t.me/BotFather), send `/newbot` and
    copy the token it gives you.
-2. **Double-click `Vigil_2.0.0.exe`** and confirm the UAC prompt.
+2. **Double-click `Vigil_2.1.0.exe`** and confirm the UAC prompt.
 3. **Follow the five steps.** Paste the token when asked, then pair your account: on your phone,
    open the link the setup shows and tap **Start**, or send `/pair CODE` to your bot. Your account
    becomes the first Admin.
@@ -52,7 +54,7 @@ $expected = ((Select-String -Path .\SHA256SUMS.txt -Pattern 'Vigil_.*\.exe').Lin
 
 ## Upgrading
 
-**From 1.x:** double-click `Vigil_2.0.0.exe` and confirm the UAC prompt. The setup finds the
+**From 1.x:** double-click `Vigil_2.1.0.exe` and confirm the UAC prompt. The setup finds the
 earlier installation and moves it over automatically: your bot token, Telegram users and settings
 are kept, so nobody has to pair again.
 
