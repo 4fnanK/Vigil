@@ -20,9 +20,9 @@ and down for Remote Desktop and SSH from anywhere.
   Telegram screens and the main menu (one per title, section or button).
 
 **Coming from 1.1.0?** This is the first release since 1.1.0, so it also brings everything from
-2.0.0: one program file instead of several, the new name Vigil (the setup moves an existing
-installation over and keeps your token, users and settings), uninstall from Settings → Installed
-apps or the tray menu, a Tailscale check in the setup, a verified `/lock`, and lock state and
+2.0.0: one program file instead of several, Vigil's own names for the service and folders (the
+setup moves an existing installation over and keeps your token, users and settings), uninstall
+from Settings → Installed apps or the tray menu, a Tailscale check in the setup, a verified `/lock`, and lock state and
 battery in `/status`.
 
 The full list is in [CHANGELOG.md](https://github.com/4fnanK/Vigil/blob/main/CHANGELOG.md).

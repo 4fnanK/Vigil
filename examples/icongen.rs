@@ -6,7 +6,7 @@
 //! * `assets/vigil.ico` — normal icon, frames 16, 20, 24, 32, 40, 48, 64, 128, 256 px
 //! * `assets/vigil-off.ico` — "service stopped" variant (grey shield, plane struck through), 16–48 px
 //! * `assets/vigil-256.png`, `assets/vigil-off-48.png` — previews for the README and the bot
-//! * `assets/preview-sizes.png` — contact sheet: the 16/24/32 px frames at 8x zoom plus every
+//! * `assets/preview-sizes.png` — contact sheet: the 16/20/24/32 px frames at 8x zoom plus every
 //!   frame of both icons at 1:1, on the dark and the light Windows taskbar colour
 //!
 //! Artwork: a paper plane climbing over a heater shield — Vigil keeps watch and reports to
@@ -235,7 +235,7 @@ impl Shape {
 }
 
 /// Exact signed distance to a simple polygon: the distance to the nearest edge, negative inside
-/// (inside means an odd number of edge crossings to the left of `p`).
+/// (a ray from `p` towards +x crosses an odd number of edges).
 fn sd_polygon(v: &[P2], p: P2) -> f32 {
     let n = v.len();
     if n < 3 {
@@ -672,7 +672,7 @@ fn bold_plane() -> Plane {
 }
 
 /// The plane of one frame. 16–32 px are hand-hinted (the plane fills the shield, its vertices on
-/// half pixels); 40 px is the bold plane, 48–64 px the mid-size and 128 px and up the large one.
+/// half or quarter pixels); 40 px is the bold plane, 48–64 px the mid-size and 128 px and up the large one.
 fn plane_for(size: u32) -> Plane {
     match size {
         16 => Plane::new((14.0, 2.0), (2.0, 8.0), (7.5, 9.5), (7.5, 9.5), (8.5, 13.0)),
@@ -747,8 +747,9 @@ fn slash_for(size: u32) -> (Shape, f32) {
     (Shape::Segment { a, b, hw }, gap)
 }
 
-/// The stopped plane: with no trail to make room for, the bold plane fills the shield at every
-/// size, and from 24 px down it is one flat silhouette (fold closed).
+/// The stopped plane: with no trail to make room for, the bold plane fills the shield from 40 px;
+/// 16–32 px keep the hand-hinted planes, which already fill it, and from 24 px down it is one flat
+/// silhouette (fold closed).
 fn stopped_plane(size: u32) -> Plane {
     let mut p = match size {
         0..40 => plane_for(size),
@@ -1536,9 +1537,15 @@ mod tests {
                 }
                 let g = Geom::for_size(size);
                 let at = |p: P2| img.pixel(p.x as u32, p.y as u32);
-                // Shield body below the plane's tail, on the right: clear of the plane and the trail.
+                // Shield body in the lower half, clear of the plane: right of the centre line in the
+                // normal icon (the trail is on the left), left of it in the stopped one (the slash
+                // runs to the bottom right).
+                let side = match variant {
+                    Variant::Normal => 0.25,
+                    Variant::Stopped => -0.25,
+                };
                 let body_at =
-                    p2((g.left + g.right) * 0.5 + (g.right - g.left) * 0.25, g.shoulder + (g.tip - g.shoulder) * 0.45);
+                    p2((g.left + g.right) * 0.5 + (g.right - g.left) * side, g.shoulder + (g.tip - g.shoulder) * 0.45);
                 let body = at(body_at);
                 assert_eq!(body[3], 255, "{size}px {variant:?}: shield body must be opaque");
                 let plane = match variant {
@@ -1546,15 +1553,32 @@ mod tests {
                     Variant::Stopped => stopped_plane(size),
                 };
                 assert!(plane.outline().sd(body_at) > 1.0, "{size}px {variant:?}: body sample hits the plane");
+                let marks = match variant {
+                    Variant::Normal => trail_for(size),
+                    Variant::Stopped => vec![slash_for(size).0],
+                };
+                assert!(
+                    marks.iter().all(|s| s.sd(body_at) > 1.0),
+                    "{size}px {variant:?}: body sample hits the trail or slash"
+                );
+                assert!(body[0] < 200, "{size}px {variant:?}: shield body must not be white {body:?}");
                 match variant {
                     Variant::Normal => {
                         assert!(body[2] > body[0] + 60, "{size}px: shield must be blue {body:?}");
                         // Centroid of the upper wing.
                         let wing = at((plane.n + plane.l + plane.fu) * (1.0 / 3.0));
                         assert!(bright(wing), "{size}px: upper wing must be white {wing:?}");
-                        if let Some(Shape::Arc { c, r, a0, a1, .. }) = trail_for(size).first() {
-                            let mid = (a0 + a1) * 0.5;
-                            let dash = at(*c + p2(mid.cos(), mid.sin()) * *r);
+                        // Middle of the dash nearest the plane.
+                        let dash_mid = match trail_for(size).first() {
+                            Some(Shape::Arc { c, r, a0, a1, .. }) => {
+                                Some(*c + p2(((a0 + a1) * 0.5).cos(), ((a0 + a1) * 0.5).sin()) * *r)
+                            }
+                            Some(Shape::Segment { a, b, .. }) => Some((*a + *b) * 0.5),
+                            _ => None,
+                        };
+                        assert_eq!(dash_mid.is_some(), size > 16, "{size}px: trail");
+                        if let Some(mid) = dash_mid {
+                            let dash = at(mid);
                             assert!(bright(dash), "{size}px: trail must be white {dash:?}");
                         }
                     }

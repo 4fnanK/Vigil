@@ -1277,7 +1277,9 @@ mod tests {
     /// the copied parent entries without the `ID` marker and MARTA adds it by comparing them with
     /// the parent. That happens for a file in a folder made by `create_dir_with_sddl` (protected
     /// but not auto-inherited), and for everything under a temp folder without `AI`, as on the
-    /// GitHub Actions runner. No trust decision looks at `ID`.
+    /// GitHub Actions runner. The difference is accepted only for a DACL that is neither
+    /// protected nor auto-inherited: the one check that reads `ID` is `is_secure_data_dir_sddl`
+    /// (exactly `OICI`), and it runs on the protected data folder, which stays byte-identical.
     #[test]
     fn path_sddl_matches_the_named_security_api() {
         let me = current_process_facts().unwrap().sid;
@@ -1306,8 +1308,9 @@ mod tests {
         for p in [dir.clone(), child, base.clone(), base.join("sub"), plain, link.clone(), windir] {
             let (ours, named) = (path_sddl(&p).unwrap(), named_sddl(&p));
             if ours != named {
-                let auto_inherited = parse_sddl(&ours).dacl_flags.as_deref().is_some_and(|f| f.contains("AI"));
-                assert!(!auto_inherited, "{}: {ours} vs {named}", p.display());
+                let info = parse_sddl(&ours);
+                let auto_inherited = info.dacl_flags.as_deref().is_some_and(|f| f.contains("AI"));
+                assert!(!auto_inherited && !info.dacl_protected(), "{}: {ours} vs {named}", p.display());
                 assert_eq!(ours, without_id_marker(&named), "{}", p.display());
             }
             assert!(ours.starts_with("O:") && ours.contains("D:"), "{ours}");
