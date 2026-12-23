@@ -1,15 +1,25 @@
-//! Running the few allowlisted external programs with a hard timeout, hidden window and output
+//! Running the few allowlisted external programs with a hard timeout, no window and output
 //! capture; process lookup helpers.
 //!
 //! Design:
-//! * the child is started directly (no shell) with `CREATE_NO_WINDOW`, stdin = NUL and piped
+//! * the child is started directly (no shell) with `DETACHED_PROCESS`, stdin = NUL and piped
 //!   stdout/stderr, and is put into a job object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, so
-//!   neither it nor anything it starts can outlive the call;
+//!   neither it nor anything it starts can outlive the call. `DETACHED_PROCESS` (no console at
+//!   all) rather than `CREATE_NO_WINDOW` (a console without a window): every console a child gets
+//!   is a `conhost.exe` process of its own (measured ~1.2-1.4 MB private, ~7.8 MB working set per
+//!   child), and the pipes work without a console. The one rule this sets: such a child must not
+//!   start a console program of its own without `CREATE_NO_WINDOW` — having no console to share,
+//!   that grandchild would get a new console, visible when it runs in a user session. None of the
+//!   allowlisted programs (Vigil's own helpers, `tailscale status | up | down`) starts any;
 //! * every child process of this crate is created while holding [`SPAWN_LOCK`]: handles are only
 //!   ever inheritable while that lock is held (see `session.rs`), so no concurrent spawn can
 //!   inherit another child's pipe ends (KB315939);
 //! * two short-lived reader threads (small stacks) drain the pipes, keeping at most
 //!   [`MAX_CAPTURE_BYTES`] per stream (the rest is read and discarded so the child never blocks);
+//! * binary output (the screenshot helper's JPEG, [`run_binary_with_timeout`]) is read instead
+//!   straight into one caller-shaped buffer ([`BinaryStdout`]: room in front for a header, a hard
+//!   cap, spare capacity behind) without UTF-8 conversion or chunk copies; its stderr stays a
+//!   small capped text stream;
 //! * the calling thread blocks in `WaitForSingleObject` on the process handle (no polling) and
 //!   terminates the whole job when the timeout expires.
 
@@ -17,7 +27,7 @@ use std::io::{ErrorKind, Read};
 use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStderr, ChildStdout, Command, Stdio};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -34,12 +44,12 @@ use windows_sys::Win32::System::JobObjects::{
     SetInformationJobObject, TerminateJobObject,
 };
 use windows_sys::Win32::System::Threading::{
-    CREATE_NO_WINDOW, GetCurrentProcessId, GetExitCodeProcess, INFINITE, OpenProcess, PROCESS_SYNCHRONIZE,
+    DETACHED_PROCESS, GetCurrentProcessId, GetExitCodeProcess, INFINITE, OpenProcess, PROCESS_SYNCHRONIZE,
     PROCESS_TERMINATE, TerminateProcess, WaitForSingleObject,
 };
 
 use crate::util::win::{OwnedHandle, WinError, from_wide, last_error};
-use crate::{log_debug, log_warn};
+use crate::{log_debug, log_error, log_warn};
 
 /// Crate-wide lock held by every code path that creates a child process (and for as long as any
 /// handle of this process is inheritable). `std::process::Command` serialises only its own
@@ -56,6 +66,9 @@ pub(crate) fn spawn_lock() -> MutexGuard<'static, ()> {
 
 /// Maximum number of bytes kept per captured stream (stdout / stderr).
 pub const MAX_CAPTURE_BYTES: usize = 1024 * 1024;
+/// Maximum number of stderr bytes kept from a child whose stdout is binary
+/// ([`run_binary_with_timeout`]): there stderr only carries a short diagnostic report.
+pub const MAX_BINARY_STDERR_BYTES: usize = 4096;
 /// Stack size of the short-lived pipe reader threads.
 const READER_STACK_BYTES: usize = 64 * 1024;
 /// Read chunk size of the pipe readers.
@@ -80,6 +93,40 @@ pub struct ProcessOutput {
     pub timed_out: bool,
 }
 
+/// How a child's stdout is read as bytes ([`run_binary_with_timeout`]): one buffer shaped for the
+/// caller, so the output never has to be moved again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BinaryStdout {
+    /// Zero bytes reserved in front of the output (`stdout[..head_room]`), for a header the caller
+    /// writes there later without moving the output.
+    pub head_room: usize,
+    /// Capacity allocated up front for the output itself (a larger output grows the buffer).
+    pub initial: usize,
+    /// Most output bytes accepted. One byte more and the reader stops: it frees the buffer and
+    /// closes its end of the pipe (so the child's next write fails instead of blocking), and the
+    /// result is marked [`BinaryOutput::stdout_overflow`].
+    pub cap: usize,
+    /// Spare capacity guaranteed behind the output once it has been read (for a trailer).
+    pub tail_room: usize,
+}
+
+/// Result of a child whose stdout was read as bytes ([`run_binary_with_timeout`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BinaryOutput {
+    /// Exit code, `None` when killed due to timeout.
+    pub exit_code: Option<u32>,
+    pub timed_out: bool,
+    /// `[head_room zero bytes][stdout]` with at least `tail_room` spare capacity, once stdout was
+    /// read to its end within the cap; empty otherwise.
+    pub stdout: Vec<u8>,
+    /// Stdout was read to its end (EOF) within the cap.
+    pub stdout_complete: bool,
+    /// Stdout was larger than [`BinaryStdout::cap`] (reading stopped there).
+    pub stdout_overflow: bool,
+    /// Stderr as lossy UTF-8, at most [`MAX_BINARY_STDERR_BYTES`].
+    pub stderr: String,
+}
+
 impl ProcessOutput {
     pub fn success(&self) -> bool {
         self.exit_code == Some(0)
@@ -98,8 +145,8 @@ impl ProcessOutput {
     }
 }
 
-/// Run `exe args...` (no shell!) with CREATE_NO_WINDOW, inside a kill-on-close job object,
-/// capturing stdout/stderr; kill it after `timeout`.
+/// Run `exe args...` (no shell!) without a console (`DETACHED_PROCESS`), inside a kill-on-close
+/// job object, capturing stdout/stderr; kill it after `timeout`.
 pub fn run_with_timeout(exe: &Path, args: &[&str], timeout: Duration) -> Result<ProcessOutput, String> {
     run_impl(exe, args, timeout, MAX_CAPTURE_BYTES).map(|(out, _pid)| out)
 }
@@ -117,56 +164,103 @@ pub fn run_with_timeout_capped(
 
 /// [`run_with_timeout_capped`] that also reports the child's PID (used by tests).
 fn run_impl(exe: &Path, args: &[&str], timeout: Duration, cap: usize) -> Result<(ProcessOutput, u32), String> {
-    let name = display_name(exe);
-    // Create the job first: if that fails we have not started anything yet.
-    let mut job = match Job::new() {
-        Ok(j) => Some(j),
-        Err(e) => {
-            log_warn!("process: no job object for {name} ({e}); falling back to TerminateProcess");
-            None
-        }
-    };
-
-    let mut child = spawn_piped(exe, args).map_err(|e| spawn_error_text(&name, &e))?;
-    let pid = child.id();
-    let handle = child.as_raw_handle() as HANDLE;
-
-    if let Some(j) = &job
-        && let Err(e) = j.assign(handle)
-    {
-        log_warn!("process: cannot put {name} (pid {pid}) into a job ({e}); falling back to TerminateProcess");
-        job = None;
-    }
-
-    let readers = match OutputReaders::start_capped(child.stdout.take(), child.stderr.take(), cap) {
-        Ok(r) => r,
-        Err(e) => {
-            kill(handle, job.as_ref());
-            let _ = child.wait();
-            return Err(e);
-        }
-    };
-
-    let result = supervise(handle, job.as_ref(), readers, timeout);
-    // Reap (the process has exited or was killed by now; this only closes bookkeeping).
-    let _ = child.try_wait();
-    if let Ok(out) = &result {
-        if out.timed_out {
-            log_warn!("process: {name} (pid {pid}) killed after {} ms timeout", timeout.as_millis());
-        } else {
-            log_debug!("process: {name} (pid {pid}) exited with {:?}", out.exit_code);
-        }
-    }
-    result.map(|out| (out, pid))
+    let mut child = JobChild::start(exe, args)?;
+    let readers = child.start_readers(|out, err| OutputReaders::start_capped(out, err, cap))?;
+    let result = supervise(child.handle(), child.job.as_ref(), readers, timeout);
+    child.finish(result.as_ref().ok().map(|o| (o.exit_code, o.timed_out)), timeout);
+    result.map(|out| (out, child.pid))
 }
 
-/// Start `exe args...` hidden (stdin = NUL, stdout/stderr piped) while holding [`SPAWN_LOCK`].
-/// std creates the child's pipe ends inheritable and closes them before `spawn` returns, i.e.
-/// inside the lock. (Not created suspended: std exposes the main thread handle only since Rust
-/// 1.100, above this crate's MSRV; the job is assigned right after `spawn` returns.)
+/// Run `exe args...` like [`run_with_timeout`], but read its stdout as bytes into one buffer
+/// shaped by `stdout` (no UTF-8 conversion, no chunk copies, a hard size cap); stderr is kept as
+/// text up to [`MAX_BINARY_STDERR_BYTES`]. Used for the screenshot helper's JPEG.
+pub fn run_binary_with_timeout(
+    exe: &Path,
+    args: &[&str],
+    timeout: Duration,
+    stdout: BinaryStdout,
+) -> Result<BinaryOutput, String> {
+    let mut child = JobChild::start(exe, args)?;
+    let readers =
+        child.start_readers(|out, err| OutputReaders::start_binary(out, err, stdout, MAX_BINARY_STDERR_BYTES))?;
+    let result = supervise_binary(child.handle(), child.job.as_ref(), readers, timeout);
+    child.finish(result.as_ref().ok().map(|o| (o.exit_code, o.timed_out)), timeout);
+    result
+}
+
+/// A child started by [`JobChild::start`]: piped, hidden, in a kill-on-close job when possible.
+struct JobChild {
+    child: Child,
+    pid: u32,
+    /// `None` when no job could be created or joined: a timeout then terminates the process only.
+    job: Option<Job>,
+    name: String,
+}
+
+impl JobChild {
+    /// Create a kill-on-close job, start `exe args...` with [`spawn_piped`] and put it into the job.
+    fn start(exe: &Path, args: &[&str]) -> Result<Self, String> {
+        let name = display_name(exe);
+        // Create the job first: if that fails we have not started anything yet.
+        let mut job = match Job::new() {
+            Ok(j) => Some(j),
+            Err(e) => {
+                log_warn!("process: no job object for {name} ({e}); falling back to TerminateProcess");
+                None
+            }
+        };
+        let child = spawn_piped(exe, args).map_err(|e| spawn_error_text(&name, &e))?;
+        let pid = child.id();
+        if let Some(j) = &job
+            && let Err(e) = j.assign(child.as_raw_handle() as HANDLE)
+        {
+            log_warn!("process: cannot put {name} (pid {pid}) into a job ({e}); falling back to TerminateProcess");
+            job = None;
+        }
+        Ok(Self { child, pid, job, name })
+    }
+
+    fn handle(&self) -> HANDLE {
+        self.child.as_raw_handle() as HANDLE
+    }
+
+    /// Hand the child's pipes to `start`; when that fails the child is killed and reaped.
+    fn start_readers(
+        &mut self,
+        start: impl FnOnce(Option<ChildStdout>, Option<ChildStderr>) -> Result<OutputReaders, String>,
+    ) -> Result<OutputReaders, String> {
+        match start(self.child.stdout.take(), self.child.stderr.take()) {
+            Ok(r) => Ok(r),
+            Err(e) => {
+                kill(self.handle(), self.job.as_ref());
+                let _ = self.child.wait();
+                Err(e)
+            }
+        }
+    }
+
+    /// Reap the child (it has exited or was killed by now; this only closes bookkeeping) and log
+    /// how it ended (`outcome` = exit code and timed out, when it was supervised successfully).
+    fn finish(&mut self, outcome: Option<(Option<u32>, bool)>, timeout: Duration) {
+        let _ = self.child.try_wait();
+        let (name, pid) = (&self.name, self.pid);
+        match outcome {
+            Some((_, true)) => log_warn!("process: {name} (pid {pid}) killed after {} ms timeout", timeout.as_millis()),
+            Some((code, false)) => log_debug!("process: {name} (pid {pid}) exited with {code:?}"),
+            None => {}
+        }
+    }
+}
+
+/// Start `exe args...` without a console (stdin = NUL, stdout/stderr piped) while holding
+/// [`SPAWN_LOCK`]. `DETACHED_PROCESS`, not `CREATE_NO_WINDOW`: no `conhost.exe` is created for the
+/// child (see the module notes). std creates the child's pipe ends inheritable and closes them
+/// before `spawn` returns, i.e. inside the lock. (Not created suspended: std exposes the main
+/// thread handle only since Rust 1.100, above this crate's MSRV; the job is assigned right after
+/// `spawn` returns.)
 fn spawn_piped(exe: &Path, args: &[&str]) -> std::io::Result<Child> {
     let mut cmd = Command::new(exe);
-    cmd.args(args).creation_flags(CREATE_NO_WINDOW).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    cmd.args(args).creation_flags(DETACHED_PROCESS).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let _spawn = spawn_lock();
     cmd.spawn()
 }
@@ -325,8 +419,18 @@ impl Job {
 pub(crate) struct OutputReaders {
     stdout: Arc<Mutex<Vec<u8>>>,
     stderr: Arc<Mutex<Vec<u8>>>,
+    /// Binary stdout mode ([`OutputReaders::start_binary`]): what the stdout reader delivered.
+    binary: Arc<Mutex<BinarySlot>>,
     done: mpsc::Receiver<()>,
     pending: usize,
+}
+
+/// What a binary stdout reader delivered (filled once, when it has finished reading).
+#[derive(Debug, Default)]
+struct BinarySlot {
+    buf: Vec<u8>,
+    complete: bool,
+    overflow: bool,
 }
 
 impl OutputReaders {
@@ -346,13 +450,7 @@ impl OutputReaders {
         O: Read + Send + 'static,
         E: Read + Send + 'static,
     {
-        let (tx, rx) = mpsc::channel();
-        let mut me = Self {
-            stdout: Arc::new(Mutex::new(Vec::new())),
-            stderr: Arc::new(Mutex::new(Vec::new())),
-            done: rx,
-            pending: 0,
-        };
+        let (tx, mut me) = Self::empty();
         if let Some(r) = stdout {
             spawn_reader("proc-stdout", r, me.stdout.clone(), tx.clone(), cap)?;
             me.pending += 1;
@@ -364,10 +462,40 @@ impl OutputReaders {
         Ok(me)
     }
 
+    /// Binary mode: read `stdout` as bytes into one buffer shaped by `spec` (see [`read_binary`]),
+    /// `stderr` as text keeping at most `stderr_cap` bytes. Collect with
+    /// [`OutputReaders::take_binary`].
+    pub(crate) fn start_binary<O, E>(
+        stdout: Option<O>,
+        stderr: Option<E>,
+        spec: BinaryStdout,
+        stderr_cap: usize,
+    ) -> Result<Self, String>
+    where
+        O: Read + Send + 'static,
+        E: Read + Send + 'static,
+    {
+        let (tx, mut me) = Self::empty();
+        if let Some(r) = stdout {
+            spawn_binary_reader(r, me.binary.clone(), tx.clone(), spec)?;
+            me.pending += 1;
+        }
+        if let Some(r) = stderr {
+            spawn_reader("proc-stderr", r, me.stderr.clone(), tx, stderr_cap)?;
+            me.pending += 1;
+        }
+        Ok(me)
+    }
+
     /// No streams to read (process started without captured output).
     pub(crate) fn none() -> Self {
-        let (_tx, rx) = mpsc::channel();
-        Self { stdout: Arc::default(), stderr: Arc::default(), done: rx, pending: 0 }
+        Self::empty().1
+    }
+
+    /// A set without readers, plus the sender the reader threads report completion on.
+    fn empty() -> (mpsc::Sender<()>, Self) {
+        let (tx, rx) = mpsc::channel();
+        (tx, Self { stdout: Arc::default(), stderr: Arc::default(), binary: Arc::default(), done: rx, pending: 0 })
     }
 
     /// Wait until every reader reached EOF, at most `timeout`. Returns true when all finished.
@@ -391,6 +519,20 @@ impl OutputReaders {
     /// Take what has been captured so far (lossy UTF-8).
     pub(crate) fn take(&self) -> (String, String) {
         (take_lossy(&self.stdout), take_lossy(&self.stderr))
+    }
+
+    /// Binary mode: the stdout buffer (empty unless it was read completely within its cap) and
+    /// the stderr text, as a [`BinaryOutput`] with the given exit status.
+    pub(crate) fn take_binary(&self, exit_code: Option<u32>, timed_out: bool) -> BinaryOutput {
+        let slot = std::mem::take(&mut *self.binary.lock().unwrap_or_else(|e| e.into_inner()));
+        BinaryOutput {
+            exit_code,
+            timed_out,
+            stdout: slot.buf,
+            stdout_complete: slot.complete,
+            stdout_overflow: slot.overflow,
+            stderr: take_lossy(&self.stderr),
+        }
     }
 }
 
@@ -418,6 +560,72 @@ fn spawn_reader<R: Read + Send + 'static>(
         })
         .map(|_| ())
         .map_err(|e| format!("Cannot start an output reader thread: {e}"))
+}
+
+/// Reader thread of a binary stdout: runs [`read_binary`] and stores the outcome in `slot` once
+/// it is complete, so [`OutputReaders::take_binary`] never waits for a reader still at work (it
+/// then finds an empty, incomplete slot).
+fn spawn_binary_reader<R: Read + Send + 'static>(
+    reader: R,
+    slot: Arc<Mutex<BinarySlot>>,
+    done: mpsc::Sender<()>,
+    spec: BinaryStdout,
+) -> Result<(), String> {
+    std::thread::Builder::new()
+        .name("proc-stdout".to_string())
+        .stack_size(READER_STACK_BYTES)
+        .spawn(move || {
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| read_binary(reader, spec)));
+            {
+                let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
+                match r {
+                    Ok(BinaryRead::Complete(buf)) => {
+                        slot.buf = buf;
+                        slot.complete = true;
+                    }
+                    Ok(BinaryRead::Overflow) => slot.overflow = true,
+                    Ok(BinaryRead::Failed(e)) => log_warn!("process: reading a child's output failed: {e}"),
+                    Err(_) => log_error!("process: output reader thread panicked"),
+                }
+            }
+            let _ = done.send(());
+        })
+        .map(|_| ())
+        .map_err(|e| format!("Cannot start an output reader thread: {e}"))
+}
+
+/// Outcome of [`read_binary`].
+#[derive(Debug)]
+enum BinaryRead {
+    /// Read to EOF: `[head_room zero bytes][output]` with at least `tail_room` spare capacity.
+    Complete(Vec<u8>),
+    /// More than `cap` bytes: reading stopped, the buffer is already freed and the reader closed.
+    Overflow,
+    /// A read error other than the end of the pipe (the output is incomplete).
+    Failed(std::io::Error),
+}
+
+/// Read `reader` to EOF into one buffer: `spec.head_room` zero bytes, then the output, then at
+/// least `spec.tail_room` spare capacity. The buffer is allocated once with room for
+/// `spec.initial` output bytes; `read_to_end` reads straight into its spare capacity (no
+/// intermediate chunk, no UTF-8 conversion) and grows it by doubling only for a larger output.
+/// `take(cap + 1)`: one byte more than allowed tells "over the cap" from "exactly the cap"
+/// without reading anything beyond it. On overflow the buffer is dropped at once and `reader` is
+/// closed, so the writer's next write fails instead of blocking on a full pipe. std reports the
+/// end of a pipe (`ERROR_BROKEN_PIPE` once the writer has closed it) as EOF.
+fn read_binary<R: Read>(reader: R, spec: BinaryStdout) -> BinaryRead {
+    let mut buf = Vec::with_capacity(spec.head_room + spec.initial + spec.tail_room);
+    buf.resize(spec.head_room, 0);
+    let mut limited = reader.take((spec.cap as u64).saturating_add(1));
+    if let Err(e) = limited.read_to_end(&mut buf) {
+        return BinaryRead::Failed(e);
+    }
+    if buf.len() - spec.head_room > spec.cap {
+        return BinaryRead::Overflow;
+    }
+    // No-op unless the output ended exactly at the end of the capacity.
+    buf.reserve_exact(spec.tail_room);
+    BinaryRead::Complete(buf)
 }
 
 /// Read `r` to EOF, appending at most `cap` bytes in total to `buf` (the rest is discarded so the
@@ -490,6 +698,31 @@ pub(crate) fn supervise(
     mut readers: OutputReaders,
     timeout: Duration,
 ) -> Result<ProcessOutput, String> {
+    let (exit_code, timed_out) = wait_and_drain(process, job, &mut readers, timeout)?;
+    let (stdout, stderr) = readers.take();
+    Ok(ProcessOutput { exit_code, stdout, stderr, timed_out })
+}
+
+/// [`supervise`] for readers started with [`OutputReaders::start_binary`].
+pub(crate) fn supervise_binary(
+    process: HANDLE,
+    job: Option<&Job>,
+    mut readers: OutputReaders,
+    timeout: Duration,
+) -> Result<BinaryOutput, String> {
+    let (exit_code, timed_out) = wait_and_drain(process, job, &mut readers, timeout)?;
+    Ok(readers.take_binary(exit_code, timed_out))
+}
+
+/// The waiting part of [`supervise`]: wait for `process` up to `timeout` (kill it and its job on
+/// timeout), then give the readers time to reach EOF. Returns the exit code and whether the
+/// process was killed for taking too long.
+fn wait_and_drain(
+    process: HANDLE,
+    job: Option<&Job>,
+    readers: &mut OutputReaders,
+    timeout: Duration,
+) -> Result<(Option<u32>, bool), String> {
     let (exit_code, timed_out) = match wait_handle(process, timeout) {
         WaitOutcome::Signaled => (exit_code_of(process), false),
         WaitOutcome::TimedOut => {
@@ -512,8 +745,7 @@ pub(crate) fn supervise(
             log_warn!("process: output pipes still open after the process ended; returning partial output");
         }
     }
-    let (stdout, stderr) = readers.take();
-    Ok(ProcessOutput { exit_code, stdout, stderr, timed_out })
+    Ok((exit_code, timed_out))
 }
 
 fn current_pid() -> u32 {
@@ -553,6 +785,7 @@ mod tests {
     use super::*;
     use std::io::Cursor;
     use std::path::PathBuf;
+    use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
     #[test]
     fn ancestry_chain() {
@@ -608,6 +841,130 @@ mod tests {
         let buf = Mutex::new(Vec::new());
         drain_capped(&mut small, &buf, MAX_CAPTURE_BYTES);
         assert_eq!(&*buf.lock().unwrap(), b"hello");
+    }
+
+    const SPEC: BinaryStdout = BinaryStdout { head_room: 16, initial: 8, cap: 1000, tail_room: 4 };
+
+    #[test]
+    fn binary_reader_keeps_every_byte() {
+        // Not UTF-8 at all: every byte value, a lone 0xFF, CR/LF that must not be translated.
+        let mut data: Vec<u8> = (0..=255u8).cycle().take(900).collect();
+        data.extend_from_slice(&[0xFF, 0xD9, b'\r', b'\n', 0x00]);
+        let BinaryRead::Complete(buf) = read_binary(Cursor::new(data.clone()), SPEC) else { panic!("not complete") };
+        assert_eq!(&buf[..16], &[0u8; 16], "head room is zero-filled");
+        assert_eq!(&buf[16..], &data[..]);
+        assert!(buf.capacity() - buf.len() >= SPEC.tail_room);
+        // Empty output: just the head room.
+        let BinaryRead::Complete(buf) = read_binary(Cursor::new(Vec::new()), SPEC) else { panic!("not complete") };
+        assert_eq!(buf, vec![0u8; 16]);
+        assert!(buf.capacity() >= 16 + SPEC.tail_room);
+    }
+
+    #[test]
+    fn binary_reader_enforces_the_cap() {
+        // Exactly the cap is fine ...
+        let BinaryRead::Complete(buf) = read_binary(Cursor::new(vec![7u8; 1000]), SPEC) else { panic!("cap") };
+        assert_eq!(buf.len(), 16 + 1000);
+        assert!(buf.capacity() - buf.len() >= SPEC.tail_room);
+        // ... one byte more is an overflow, and nothing beyond cap + 1 is read.
+        let mut cur = Cursor::new(vec![7u8; 5000]);
+        assert!(matches!(read_binary(&mut cur, SPEC), BinaryRead::Overflow));
+        assert_eq!(cur.position(), 1001);
+        // A read error is reported, not taken for the end of the output.
+        struct Failing;
+        impl Read for Failing {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("boom"))
+            }
+        }
+        assert!(matches!(read_binary(Failing, SPEC), BinaryRead::Failed(_)));
+    }
+
+    #[test]
+    fn binary_readers_over_a_pipe() {
+        // The production shape: a pipe written by another party, a large binary output, a
+        // capped text stderr.
+        let spec = BinaryStdout { head_room: 4096, initial: 1024, cap: 1 << 20, tail_room: 64 };
+        let data: Vec<u8> = (0..300_000u32).map(|i| (i % 253) as u8 ^ 0x80).collect();
+        let (out_r, mut out_w) = std::io::pipe().unwrap();
+        let (err_r, mut err_w) = std::io::pipe().unwrap();
+        let mut readers = OutputReaders::start_binary(Some(out_r), Some(err_r), spec, 10).unwrap();
+        let expected = data.clone();
+        let writer = std::thread::spawn(move || {
+            use std::io::Write;
+            out_w.write_all(&data).unwrap();
+            err_w.write_all(b"0123456789 and more").unwrap();
+        });
+        writer.join().unwrap();
+        assert!(readers.wait(Duration::from_secs(10)), "readers reach EOF once the writers are gone");
+        let out = readers.take_binary(Some(0), false);
+        assert!(out.stdout_complete && !out.stdout_overflow);
+        assert_eq!(&out.stdout[4096..], &expected[..]);
+        assert!(out.stdout.capacity() - out.stdout.len() >= 64);
+        assert_eq!(out.stderr, "0123456789", "stderr keeps only its cap");
+
+        // Over the cap: reading stops, the read end is closed (the writer's next write fails
+        // instead of blocking forever), nothing is kept.
+        let small = BinaryStdout { cap: 1000, ..spec };
+        let (out_r, mut out_w) = std::io::pipe().unwrap();
+        let mut readers = OutputReaders::start_binary(Some(out_r), None::<std::io::PipeReader>, small, 10).unwrap();
+        let writer = std::thread::spawn(move || {
+            use std::io::Write;
+            let chunk = [1u8; 4096];
+            (0..1000).map(|_| out_w.write_all(&chunk)).find_map(Result::err)
+        });
+        assert!(readers.wait(Duration::from_secs(10)));
+        assert!(writer.join().unwrap().is_some(), "the writer sees a broken pipe");
+        let out = readers.take_binary(Some(8), false);
+        assert!(out.stdout_overflow && !out.stdout_complete);
+        assert!(out.stdout.is_empty() && out.stdout.capacity() == 0, "the buffer is freed");
+    }
+
+    #[test]
+    fn run_binary_captures_a_real_child() {
+        let spec = BinaryStdout { head_room: 128, initial: 16, cap: 4096, tail_room: 8 };
+        let out = run_binary_with_timeout(&system32("hostname.exe"), &[], Duration::from_secs(10), spec).unwrap();
+        assert_eq!(out.exit_code, Some(0), "{out:?}");
+        assert!(out.stdout_complete && !out.timed_out && !out.stdout_overflow);
+        assert_eq!(&out.stdout[..128], &[0u8; 128][..]);
+        let host = String::from_utf8_lossy(&out.stdout[128..]).trim().to_string();
+        let expected = std::env::var("COMPUTERNAME").unwrap_or_default();
+        if !expected.is_empty() {
+            assert!(host.eq_ignore_ascii_case(&expected), "{host} vs {expected}");
+        }
+        // Over the cap, with a timeout that does not trigger.
+        let tiny = BinaryStdout { cap: 2, ..spec };
+        let out = run_binary_with_timeout(&system32("hostname.exe"), &[], Duration::from_secs(10), tiny).unwrap();
+        assert!(out.stdout_overflow && out.stdout.is_empty(), "{out:?}");
+        // A timeout kills the child; whatever it wrote is not reported as complete output.
+        let started = Instant::now();
+        let out =
+            run_binary_with_timeout(&system32("PING.EXE"), &["-n", "30", "127.0.0.1"], Duration::from_secs(1), spec)
+                .unwrap();
+        assert!(out.timed_out && out.exit_code.is_none());
+        assert!(started.elapsed() < Duration::from_secs(6), "{:?}", started.elapsed());
+        let e =
+            run_binary_with_timeout(Path::new(r"C:\definitely\not\here\nope.exe"), &[], Duration::from_secs(1), spec)
+                .unwrap_err();
+        assert!(e.contains("not found"), "{e}");
+    }
+
+    #[test]
+    fn children_get_no_console() {
+        // DETACHED_PROCESS: no console, so no conhost.exe per helper (with CREATE_NO_WINDOW the
+        // child starts one, a child process of its own). The pipes work without a console (see
+        // run_binary_captures_a_real_child).
+        let mut child = spawn_piped(&system32("PING.EXE"), &["-n", "3", "127.0.0.1"]).unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        let conhosts = find_processes("conhost.exe");
+        let own_console: Vec<u32> = process_parents()
+            .into_iter()
+            .filter(|&(pid, parent)| parent == child.id() && conhosts.contains(&pid))
+            .map(|(pid, _)| pid)
+            .collect();
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(own_console.is_empty(), "conhost.exe started for the child: {own_console:?}");
     }
 
     #[test]

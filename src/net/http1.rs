@@ -1,6 +1,8 @@
 //! Minimal HTTP/1.1 client message handling for the direct transport (pure, no I/O of its own).
 //!
-//! * [`write_request_head`] builds a `POST` request head (the body is written by the caller).
+//! * [`write_request_head`] builds a `POST` request head (the body is written by the caller); the
+//!   body's media type is a parameter (`application/json` for Bot API calls,
+//!   `multipart/form-data; boundary=…` for file uploads) and is checked by [`valid_header_value`].
 //! * [`read_response`] reads one response from any [`BufRead`]: status line, headers (block
 //!   capped, names case-insensitive, obs-fold unfolded), interim 1xx responses skipped, body by
 //!   `Content-Length`, `chunked` (extensions and trailers accepted) or until the connection closes
@@ -18,6 +20,8 @@ pub(crate) const MAX_HEAD_BYTES: usize = 16 * 1024;
 const MAX_CHUNK_LINE: usize = 4 * 1024;
 /// Interim (1xx) responses skipped before the final one.
 const MAX_INTERIM_RESPONSES: usize = 8;
+/// Longest header value accepted from a caller ([`valid_header_value`]).
+const MAX_HEADER_VALUE: usize = 256;
 
 /// Size limits for one response.
 #[derive(Debug, Clone, Copy)]
@@ -58,19 +62,23 @@ pub(crate) struct ResponseError {
     pub received_any: bool,
 }
 
-/// `POST {path} HTTP/1.1` head with `Host`, `User-Agent`, `Content-Type: application/json`,
+/// `POST {path} HTTP/1.1` head with `Host`, `User-Agent`, `Content-Type: {content_type}`,
 /// `Content-Length` and `Connection: keep-alive`, appended to `out`.
 ///
-/// `host` and `path` must have passed [`valid_host`] / [`valid_path`]; `user_agent` must come from
-/// [`sanitize_header_value`]. `port` is added to `Host` only when it is not 443.
+/// `host` and `path` must have passed [`valid_host`] / [`valid_path`], `content_type`
+/// [`valid_header_value`] (the caller rejects the request otherwise: a CR/LF in it would let the
+/// value inject header lines); `user_agent` must come from [`sanitize_header_value`]. `port` is
+/// added to `Host` only when it is not 443.
 pub(crate) fn write_request_head(
     out: &mut Vec<u8>,
     host: &str,
     port: u16,
     path: &str,
     user_agent: &str,
+    content_type: &str,
     body_len: usize,
 ) {
+    debug_assert!(valid_header_value(content_type), "content type not checked by the caller");
     out.extend_from_slice(b"POST ");
     out.extend_from_slice(path.as_bytes());
     out.extend_from_slice(b" HTTP/1.1\r\nHost: ");
@@ -81,7 +89,9 @@ pub(crate) fn write_request_head(
     }
     out.extend_from_slice(b"\r\nUser-Agent: ");
     out.extend_from_slice(user_agent.as_bytes());
-    out.extend_from_slice(b"\r\nContent-Type: application/json\r\nContent-Length: ");
+    out.extend_from_slice(b"\r\nContent-Type: ");
+    out.extend_from_slice(content_type.as_bytes());
+    out.extend_from_slice(b"\r\nContent-Length: ");
     push_decimal(out, body_len as u64);
     out.extend_from_slice(b"\r\nConnection: keep-alive\r\n\r\n");
 }
@@ -111,6 +121,13 @@ pub(crate) fn valid_host(host: &str) -> bool {
 /// An origin-form request target: starts with `/`, only visible ASCII (no space, no controls).
 pub(crate) fn valid_path(path: &str) -> bool {
     path.starts_with('/') && path.len() <= 8 * 1024 && path.bytes().all(|b| (0x21..=0x7E).contains(&b))
+}
+
+/// A header value that may be sent as it is: 1..=256 bytes of visible ASCII and spaces (no CR, LF
+/// or other control characters, so it can never end the header line or start another one).
+/// Used for caller-supplied values such as the request's `Content-Type`.
+pub(crate) fn valid_header_value(value: &str) -> bool {
+    (1..=MAX_HEADER_VALUE).contains(&value.len()) && value.bytes().all(|b| (0x20..=0x7E).contains(&b))
 }
 
 /// Header value safe to send: visible ASCII and spaces only (anything else becomes `_`), ≤ 256.
@@ -598,19 +615,52 @@ mod tests {
     #[test]
     fn request_head_layout() {
         let mut out = Vec::new();
-        write_request_head(&mut out, "api.telegram.org", 443, "/botX/getMe", "Agent/1.0", 2);
+        write_request_head(&mut out, "api.telegram.org", 443, "/botX/getMe", "Agent/1.0", "application/json", 2);
         assert_eq!(
             String::from_utf8(out).unwrap(),
             "POST /botX/getMe HTTP/1.1\r\nHost: api.telegram.org\r\nUser-Agent: Agent/1.0\r\n\
              Content-Type: application/json\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\n"
         );
         let mut out = Vec::new();
-        write_request_head(&mut out, "127.0.0.1", 8443, "/", "A", 0);
+        write_request_head(&mut out, "127.0.0.1", 8443, "/", "A", "application/json", 0);
         let s = String::from_utf8(out).unwrap();
         assert!(s.contains("Host: 127.0.0.1:8443\r\n") && s.contains("Content-Length: 0\r\n"), "{s}");
         let mut out = Vec::new();
         push_decimal(&mut out, u64::MAX);
         assert_eq!(out, u64::MAX.to_string().as_bytes());
+    }
+
+    #[test]
+    fn request_head_with_a_multipart_content_type() {
+        let ct = "multipart/form-data; boundary=vigil-000102030405060708090a0b0c0d0e0f";
+        assert!(valid_header_value(ct));
+        let mut out = Vec::new();
+        write_request_head(&mut out, "api.telegram.org", 443, "/botX/sendPhoto", "Agent/1.0", ct, 312_000);
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "POST /botX/sendPhoto HTTP/1.1\r\nHost: api.telegram.org\r\nUser-Agent: Agent/1.0\r\n\
+             Content-Type: multipart/form-data; boundary=vigil-000102030405060708090a0b0c0d0e0f\r\n\
+             Content-Length: 312000\r\nConnection: keep-alive\r\n\r\n"
+        );
+    }
+
+    #[test]
+    fn header_values_with_line_breaks_or_controls_are_refused() {
+        assert!(valid_header_value("application/json"));
+        assert!(valid_header_value("a b ~"));
+        assert!(valid_header_value(&"x".repeat(MAX_HEADER_VALUE)));
+        for bad in [
+            "",
+            "application/json\r\nX-Injected: 1",
+            "text/plain\nX: y",
+            "text/plain\r",
+            "a\tb",
+            "\u{7f}",
+            "caf\u{e9}",
+            &"x".repeat(MAX_HEADER_VALUE + 1),
+        ] {
+            assert!(!valid_header_value(bad), "{bad:?}");
+        }
     }
 
     #[test]

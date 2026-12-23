@@ -5,6 +5,12 @@
 //! pairing code created from the tray is active does a one-shot timer ask the service every 5 s
 //! whether it was used ("Paired: …" balloon); it stops with the code.
 //!
+//! Memory: the tray lives as long as the session, so anything it maps stays for hours. It runs
+//! with EcoQoS (off while a menu or dialog is open), gives freed heap memory back and trims its
+//! working set after menus and periodic refreshes, and opens the dashboard link through a
+//! separate `explorer.exe` process instead of `ShellExecuteW` (which would map the URL /
+//! protocol-association stack — ~2.5 MB private, ~30 DLLs — into the tray for good).
+//!
 //! Re-entrancy: modal calls (`TrackPopupMenuEx`, `MessageBoxW`, `ShellExecuteW`) and even
 //! `Shell_NotifyIconW` / `DestroyWindow` can dispatch messages back into the window procedure.
 //! The [`App`] state is therefore only borrowed for short sections that never call such APIs
@@ -24,8 +30,10 @@ use windows_sys::Win32::System::Com::{
     COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::System::Memory::SetProcessWorkingSetSizeEx;
-use windows_sys::Win32::System::Threading::{CreateMutexW, GetCurrentProcess, INFINITE};
+use windows_sys::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
+use windows_sys::Win32::System::Threading::{
+    CreateMutexW, CreateProcessW, INFINITE, PROCESS_INFORMATION, STARTUPINFOW,
+};
 use windows_sys::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, GetSystemMetricsForDpi, SetProcessDpiAwarenessContext,
 };
@@ -35,16 +43,16 @@ use windows_sys::Win32::UI::Shell::{
     ShellExecuteW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, ChangeWindowMessageFilterEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
-    DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics, HICON, HMENU,
-    IDI_APPLICATION, IMAGE_ICON, KillTimer, LR_DEFAULTCOLOR, LoadIconW, LoadImageW, MB_ICONERROR, MB_ICONINFORMATION,
-    MB_ICONWARNING, MB_OK, MB_SETFOREGROUND, MENU_ITEM_FLAGS, MESSAGEBOX_STYLE, MF_CHECKED, MF_GRAYED, MF_POPUP,
-    MF_SEPARATOR, MF_STRING, MSG, MSGFLT_ALLOW, MWMO_ALERTABLE, MWMO_INPUTAVAILABLE, MessageBoxW,
-    MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW, PostMessageW, PostQuitMessage, QS_ALLINPUT, RegisterClassExW,
-    RegisterWindowMessageW, SHOW_WINDOW_CMD, SM_CXSMICON, SM_CYSMICON, SM_MENUDROPALIGNMENT, SW_HIDE, SW_SHOWNORMAL,
-    SetCoalescableTimer, SetForegroundWindow, SetTimer, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTALIGN,
-    TPM_RIGHTBUTTON, TrackPopupMenuEx, TranslateMessage, UnregisterClassW, WM_APP, WM_CLOSE, WM_DESTROY, WM_ENDSESSION,
-    WM_NULL, WM_QUIT, WM_TIMER, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_POPUP,
+    ASFW_ANY, AllowSetForegroundWindow, AppendMenuW, ChangeWindowMessageFilterEx, CreatePopupMenu, CreateWindowExW,
+    DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
+    GetSystemMetrics, HICON, HMENU, IDI_APPLICATION, IMAGE_ICON, KillTimer, LR_DEFAULTCOLOR, LoadIconW, LoadImageW,
+    MB_ICONERROR, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MB_SETFOREGROUND, MENU_ITEM_FLAGS, MESSAGEBOX_STYLE,
+    MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, MSGFLT_ALLOW, MWMO_ALERTABLE, MWMO_INPUTAVAILABLE,
+    MessageBoxW, MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW, PostMessageW, PostQuitMessage, QS_ALLINPUT,
+    RegisterClassExW, RegisterWindowMessageW, SHOW_WINDOW_CMD, SM_CXSMICON, SM_CYSMICON, SM_MENUDROPALIGNMENT, SW_HIDE,
+    SW_SHOWNORMAL, SetCoalescableTimer, SetForegroundWindow, SetTimer, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD,
+    TPM_RIGHTALIGN, TPM_RIGHTBUTTON, TrackPopupMenuEx, TranslateMessage, UnregisterClassW, WM_APP, WM_CLOSE,
+    WM_DESTROY, WM_ENDSESSION, WM_NULL, WM_QUIT, WM_TIMER, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
 use super::model::{
@@ -56,7 +64,7 @@ use crate::features::Feature;
 use crate::ipc::{self, IpcRequest, IpcResponse};
 use crate::paths;
 use crate::sys::{ServiceState, scm, tailscale};
-use crate::util::win::{OwnedHandle, WinError, error_message, last_error, wide, wide_path};
+use crate::util::win::{OwnedHandle, WinError, error_message, from_wide, last_error, wide, wide_path};
 
 // The `Win32_UI_Input_Ime` windows-sys feature is not enabled; this is the only IMM function used.
 #[link(name = "imm32", kind = "raw-dylib")]
@@ -128,6 +136,11 @@ pub fn run() -> i32 {
         Instance::AlreadyRunning => return 0,
         Instance::First(guard) => guard,
     };
+
+    // A background process like the service: its refreshes are short and I/O bound, so Windows
+    // may run them on efficiency cores at an efficient clock. Switched off while the user works
+    // with a menu or dialog ([`Interactive`]). Refused on old builds: harmless.
+    crate::util::win::set_eco_qos(true);
 
     // SAFETY: no pointers; failure (e.g. awareness already set by the manifest) is harmless.
     unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
@@ -602,10 +615,13 @@ fn allow_message(hwnd: HWND, msg: u32) {
     }
 }
 
-/// Give back the pages touched by the menu/dialog code (the tray is idle almost all the time).
+/// Give back what the menu/dialog/refresh code used (the tray is idle almost all the time), like
+/// the service's trim: first the heap blocks freed meanwhile (menus, message boxes and IPC
+/// replies allocate and free tens to hundreds of KB; without this the heap keeps them committed
+/// as private bytes), then the working set (pages move to the standby list).
 fn trim_working_set() {
-    // SAFETY: pseudo-handle of the current process; (SIZE_T)-1 twice = trim.
-    unsafe { SetProcessWorkingSetSizeEx(GetCurrentProcess(), usize::MAX, usize::MAX, 0) };
+    crate::util::win::release_heap_caches();
+    crate::util::win::trim_working_set();
     LAST_TRIM.set(Some(std::time::Instant::now()));
 }
 
@@ -1034,10 +1050,28 @@ fn show_menu(hwnd: HWND, anchor: (i32, i32)) {
         return; // this click dismissed the previous menu
     }
     {
+        let _interactive = Interactive::new();
         let _pause = WatchPause::new(hwnd);
         menu_and_action(hwnd, anchor);
     }
     trim_working_set();
+}
+
+/// EcoQoS off while the user works with a menu or a dialog opened from it (Microsoft advises
+/// against EcoQoS for UI that responds to the user); back on afterwards, also when unwinding.
+struct Interactive;
+
+impl Interactive {
+    fn new() -> Interactive {
+        crate::util::win::set_eco_qos(false);
+        Interactive
+    }
+}
+
+impl Drop for Interactive {
+    fn drop(&mut self) {
+        crate::util::win::set_eco_qos(true);
+    }
 }
 
 /// Refresh, show the menu and run the chosen action (watches paused, busy flag held).
@@ -1120,7 +1154,11 @@ fn open_dashboard(hwnd: HWND) -> bool {
         );
         return true;
     };
-    if let Err(code) = shell_execute(hwnd, "open", &wide(&url), None, None, SW_SHOWNORMAL) {
+    // Only when explorer.exe cannot be started at all (no Explorer shell installed?): the old
+    // in-process way, at the memory cost described at `open_url_via_explorer`.
+    let opened =
+        open_url_via_explorer(&url).or_else(|_| shell_execute(hwnd, "open", &wide(&url), None, None, SW_SHOWNORMAL));
+    if let Err(code) = opened {
         balloon(
             hwnd,
             "Could not open the dashboard",
@@ -1129,6 +1167,77 @@ fn open_dashboard(hwnd: HWND) -> bool {
         );
     }
     true
+}
+
+/// Open `url` in the default browser from a separate, short-lived process:
+/// `<windows>\explorer.exe "<url>"` hands it to the running shell and exits within a second.
+/// `ShellExecuteW` inside the tray would do the same, but it maps the protocol-association, URL
+/// and launcher libraries (urlmon, propsys, Windows.System.Launcher, …) into the long-lived
+/// tray, where they stay for the rest of the session: measured in a test program that already
+/// had shell32 loaded, an https `ShellExecuteExW` adds ~2.5 MB private bytes and ~30 DLLs even
+/// when it fails before starting anything; `CreateProcessW` adds ~50 KB and one DLL.
+/// `Err` = the Win32 error of `CreateProcessW` (the caller falls back).
+fn open_url_via_explorer(url: &str) -> Result<(), u32> {
+    let explorer = windows_dir().join("explorer.exe");
+    let Some(command_line) = explorer_command_line(&explorer, url) else {
+        return Err(windows_sys::Win32::Foundation::ERROR_INVALID_PARAMETER);
+    };
+    let app = wide_path(&explorer);
+    let mut command_line = wide(&command_line); // CreateProcessW may write to it
+    let startup = STARTUPINFOW { cb: size_of::<STARTUPINFOW>() as u32, ..Default::default() };
+    let mut info = PROCESS_INFORMATION::default();
+    // The tray got the foreground right with the menu click (SetForegroundWindow before
+    // TrackPopupMenuEx): pass it on, so the browser window may come to the front.
+    // SAFETY: plain call; failure only means the browser may open in the background.
+    unsafe { AllowSetForegroundWindow(ASFW_ANY) };
+    let created = {
+        // Crate-wide spawn rule (see `sys::process::SPAWN_LOCK`); nothing is inherited here.
+        let _spawn = crate::sys::process::spawn_lock();
+        // SAFETY: `app` is NUL-terminated, `command_line` a writable NUL-terminated buffer,
+        // `startup` / `info` valid for the call; no handles are inherited (bInheritHandles =
+        // FALSE), default security, environment and directory; explorer is a GUI program, so no
+        // creation flags are needed.
+        unsafe {
+            CreateProcessW(
+                app.as_ptr(),
+                command_line.as_mut_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                0,
+                0,
+                std::ptr::null(),
+                std::ptr::null(),
+                &startup,
+                &mut info,
+            )
+        }
+    };
+    if created == 0 {
+        return Err(last_error());
+    }
+    // Not waited for: close both handles at once.
+    drop(OwnedHandle(info.hThread));
+    drop(OwnedHandle(info.hProcess));
+    Ok(())
+}
+
+/// `"<explorer>" "<url>"`, or `None` for anything but a plain https link (the dashboard URL is
+/// `https://t.me/<username>` with `[A-Za-z0-9_]` only, so there is nothing to escape).
+fn explorer_command_line(explorer: &Path, url: &str) -> Option<String> {
+    let plain = url.starts_with("https://") && url.bytes().all(|b| b.is_ascii_graphic() && b != b'"');
+    let exe = explorer.to_str().filter(|e| !e.contains('"'))?;
+    plain.then(|| format!("\"{exe}\" \"{url}\""))
+}
+
+/// The shared Windows directory (`C:\Windows`), never a per-user one.
+fn windows_dir() -> std::path::PathBuf {
+    let mut buf = [0u16; 260];
+    // SAFETY: `buf` holds 260 UTF-16 units.
+    let n = unsafe { GetSystemWindowsDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    if n == 0 || n >= buf.len() {
+        return std::path::PathBuf::from(r"C:\Windows");
+    }
+    std::path::PathBuf::from(from_wide(&buf[..n]))
 }
 
 /// "Service Status" dialog. User-initiated, so it may ask the service for a live Tailscale status
@@ -1374,5 +1483,57 @@ fn com_uninitialize() {
     if COM_INITIALIZED.replace(false) {
         // SAFETY: balances the successful CoInitializeEx on this thread.
         unsafe { CoUninitialize() };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn explorer_command_line_quotes_a_plain_https_link_only() {
+        let explorer = Path::new(r"C:\Windows\explorer.exe");
+        assert_eq!(
+            explorer_command_line(explorer, "https://t.me/Example_bot").as_deref(),
+            Some(r#""C:\Windows\explorer.exe" "https://t.me/Example_bot""#)
+        );
+        // never anything that could become a second argument or another program
+        assert_eq!(explorer_command_line(explorer, "https://t.me/a b"), None);
+        assert_eq!(explorer_command_line(explorer, "https://t.me/a\"b"), None);
+        assert_eq!(explorer_command_line(explorer, "https://t.me/a\tb"), None);
+        assert_eq!(explorer_command_line(explorer, "file:///C:/Windows/System32/calc.exe"), None);
+        assert_eq!(explorer_command_line(explorer, "C:\\Windows\\System32\\calc.exe"), None);
+        assert_eq!(explorer_command_line(Path::new(r#"C:\x"y\explorer.exe"#), "https://t.me/a"), None);
+        // whatever the model accepts as a dashboard link is accepted here
+        for name in ["ExampleBot", "@my_bot", "b"] {
+            let url = model::dashboard_url(name).unwrap();
+            assert!(explorer_command_line(explorer, &url).is_some(), "{url}");
+        }
+    }
+
+    #[test]
+    fn explorer_lives_in_the_system_windows_directory() {
+        let dir = windows_dir();
+        assert!(dir.is_absolute(), "{}", dir.display());
+        assert!(dir.join("explorer.exe").is_file(), "{}", dir.display());
+        // an invalid link is refused before any process is started
+        assert_eq!(open_url_via_explorer("not a link"), Err(windows_sys::Win32::Foundation::ERROR_INVALID_PARAMETER));
+    }
+
+    /// Manual check of the real hand-over: the default browser opens the link (in front).
+    #[test]
+    #[ignore = "opens the default browser on the interactive desktop"]
+    fn explorer_opens_the_link_in_the_default_browser() {
+        open_url_via_explorer("https://t.me/BotFather").unwrap();
+    }
+
+    #[test]
+    fn interactive_guard_restores_eco_qos() {
+        // Only the calls are exercised (the process state is not readable back); both must work
+        // on Windows 10 1709+ and the guard must not panic when dropped.
+        {
+            let _i = Interactive::new();
+        }
+        assert!(crate::util::win::set_eco_qos(false), "test process ends at full speed");
     }
 }

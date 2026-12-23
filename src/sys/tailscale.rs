@@ -1,9 +1,16 @@
-//! Tailscale management through its official CLI (never arbitrary commands):
-//! `status --json --peers=false` (plain `status --json` only for CLIs without `--peers`), bare
-//! `up`, bare `down`, plus starting/stopping the `Tailscale` Windows service and the Tailscale
-//! app (`tailscale-ipn.exe`, the GUI).
+//! Tailscale management. The backend status is read from tailscaled's LocalAPI named pipe (the
+//! endpoint the CLI itself talks to, so no `tailscale.exe` — a ~50 MB Go process plus a conhost —
+//! is started for it). Everything else goes through the official CLI (never arbitrary commands):
+//! `status --json --peers=false` only as the fallback when the LocalAPI read failed (plain
+//! `status --json` only for CLIs without `--peers`), bare `up`, bare `down`, plus
+//! starting/stopping the `Tailscale` Windows service and the Tailscale app (`tailscale-ipn.exe`,
+//! the GUI).
 //!
 //! Rules:
+//! * the LocalAPI is only ever sent `GET /localapi/v0/status?peers=false` (read-only), and every
+//!   exchange is bounded by a deadline; a missing pipe means tailscaled is not running and is
+//!   reported as such (the CLI would dial the same pipe and fail the same way), any other
+//!   LocalAPI failure falls back to the CLI once;
 //! * only a *bare* `tailscale up` / `tailscale down` is ever run — any flag (even `--timeout`)
 //!   disables the "bring it up without changing settings" path of the CLI;
 //! * `up` is never run as SYSTEM while the node is logged out without a profile (it would start
@@ -19,28 +26,38 @@
 //!   still alive after the service stopped are ever terminated.
 
 use std::ffi::OsString;
+use std::fmt;
+use std::io::{self, BufRead, BufReader, Read};
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
-use std::ptr::null_mut;
+use std::ptr::{null, null_mut};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Deserializer};
-use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_PARAMETER, HANDLE};
-use windows_sys::Win32::Storage::FileSystem::{
-    GetFileVersionInfoSizeW, GetFileVersionInfoW, VS_FIXEDFILEINFO, VerQueryValueW,
+use windows_sys::Win32::Foundation::{
+    ERROR_BROKEN_PIPE, ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_PARAMETER, ERROR_IO_PENDING,
+    ERROR_PIPE_BUSY, ERROR_PIPE_NOT_CONNECTED, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
+    WAIT_OBJECT_0,
 };
+use windows_sys::Win32::Storage::FileSystem::{
+    CreateFileW, FILE_FLAG_OVERLAPPED, GetFileVersionInfoSizeW, GetFileVersionInfoW, OPEN_EXISTING, ReadFile,
+    SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT, VS_FIXEDFILEINFO, VerQueryValueW, WriteFile,
+};
+use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
+use windows_sys::Win32::System::Pipes::WaitNamedPipeW;
 use windows_sys::Win32::System::Threading::{
     OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
-    QueryFullProcessImageNameW, TerminateProcess,
+    QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
 };
 
 use super::process::{self, ProcessOutput};
 use super::sysinfo::RegRoot;
 use super::{ServiceState, SessionInfo, TailscaleOpResult, TailscaleStatus, scm, session, sysinfo};
+use crate::net::http1;
 use crate::util::truncate_chars;
-use crate::util::win::{OwnedHandle, WinError, wide, wide_path};
+use crate::util::win::{OwnedEvent, OwnedHandle, WinError, last_error, wide, wide_path};
 
 /// Windows service name of tailscaled.
 pub const SERVICE_NAME: &str = "Tailscale";
@@ -61,6 +78,32 @@ const STATUS_ARGS_LEGACY: [&str; 2] = ["status", "--json"];
 const LEGACY_STATUS_CAPTURE_BYTES: usize = 8 * 1024 * 1024;
 /// How many candidate `{` positions are tried when stdout carries text around the JSON.
 const MAX_JSON_CANDIDATES: usize = 8;
+
+/// tailscaled's LocalAPI pipe (`paths.DefaultTailscaledSocket()` on Windows). Only
+/// administrators and SYSTEM can create pipes under `ProtectedPrefix\Administrators`, so whoever
+/// serves this name is tailscaled, never a user process posing as it. Its DACL grants Users and
+/// SYSTEM read/write, so the service (SYSTEM) and the setup console can both connect.
+const LOCALAPI_PIPE: &str = r"\\.\pipe\ProtectedPrefix\Administrators\Tailscale\tailscaled";
+/// The only request ever sent: the local node's status without the peer map, the same endpoint
+/// and query `tailscale status --json --peers=false` uses, so the JSON is the one
+/// [`parse_status_json`] already reads. `Host` is tailscaled's fixed pseudo host name; there is
+/// no `Origin` / `Referer` (tailscaled answers 403 to anything that looks like a browser) and no
+/// `Tailscale-Cap` (the status endpoint does not need it). `Connection: close` makes tailscaled
+/// close the pipe after its reply.
+const LOCALAPI_STATUS_REQUEST: &[u8] =
+    b"GET /localapi/v0/status?peers=false HTTP/1.1\r\nHost: local-tailscaled.sock\r\nConnection: close\r\n\r\n";
+/// Bound for one whole LocalAPI exchange (connect, request, reply). tailscaled answers in well
+/// under a millisecond; this only keeps a hung daemon from blocking a bot worker for long.
+const LOCALAPI_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long to wait, once, for a free pipe instance when every instance is busy.
+const LOCALAPI_BUSY_WAIT: Duration = Duration::from_secs(1);
+/// Largest status body accepted: a few KB without peers. An old tailscaled that ignores
+/// `peers=false` on a large tailnet can exceed it; the CLI fallback (with its larger legacy
+/// capture) covers that case.
+const LOCALAPI_MAX_BODY: usize = 256 * 1024;
+/// Read buffer of the pipe reader; a whole status reply (~3.5 KB) needs one or two reads.
+const LOCALAPI_READ_BUFFER: usize = 4 * 1024;
+
 const STATUS_TIMEOUT: Duration = Duration::from_secs(15);
 const UP_TIMEOUT: Duration = Duration::from_secs(30);
 const DOWN_TIMEOUT: Duration = Duration::from_secs(15);
@@ -69,7 +112,13 @@ const SERVICE_TIMEOUT: Duration = Duration::from_secs(30);
 /// start and connect).
 const READY_WAIT: Duration = Duration::from_secs(30);
 const VERIFY_WAIT: Duration = Duration::from_secs(20);
+/// `wait_for`'s re-check interval after a status read that started tailscale.exe (the LocalAPI
+/// fallback): each read is a Go process, so it is not repeated faster.
 const STATUS_RETRY_INTERVAL: Duration = Duration::from_secs(2);
+/// `wait_for`'s re-check interval after a status read answered by the LocalAPI (or a missing
+/// LocalAPI pipe): such a read starts no process and costs well under a millisecond, so asking
+/// more often only makes `up` finish sooner.
+const LOCALAPI_RETRY_INTERVAL: Duration = Duration::from_millis(500);
 const PROCESS_EXIT_WAIT: Duration = Duration::from_secs(10);
 /// How long `down` waits for terminated Tailscale app processes to disappear.
 const APP_EXIT_WAIT: Duration = Duration::from_secs(5);
@@ -175,7 +224,9 @@ fn format_version(ms: u32, ls: u32) -> String {
 }
 
 // ---------------------------------------------------------------------------------------------
-// `tailscale status --json` parsing (only the fields we need; everything else is skipped).
+// Status JSON parsing (only the fields we need; everything else is skipped). The LocalAPI reply
+// body and the stdout of `tailscale status --json` are the same JSON (the CLI prints what the
+// LocalAPI returned).
 // ---------------------------------------------------------------------------------------------
 
 // Every field is read leniently: the CLI warns that its JSON "has changed between releases", so a
@@ -300,8 +351,8 @@ fn parse_object_at(stdout: &str, start: usize) -> Option<StatusJson> {
     serde_json::Deserializer::from_str(tail).into_iter::<StatusJson>().next()?.ok()
 }
 
-/// Parse the stdout of `tailscale status --json` (tolerates text before and after the object,
-/// unexpected field types and unknown fields).
+/// Parse the stdout of `tailscale status --json` or a LocalAPI status body (tolerates text before
+/// and after the object, unexpected field types and unknown fields).
 fn parse_status_json(stdout: &str) -> Result<Backend, String> {
     let mut fallback = None;
     let mut chosen = None;
@@ -395,7 +446,7 @@ fn apply_backend(st: &mut TailscaleStatus, b: &Backend) {
     st.error = None;
 }
 
-/// Why `tailscale status` could not be read.
+/// Why the backend status could not be read (from the LocalAPI or through the CLI).
 #[derive(Clone, Debug, PartialEq)]
 struct QueryError {
     msg: String,
@@ -405,7 +456,61 @@ struct QueryError {
 
 type BackendResult = Result<Backend, QueryError>;
 
-fn query_backend(cli: &Path) -> BackendResult {
+/// Where a status read was answered (decides how soon [`wait_for`] asks again).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StatusSource {
+    /// tailscaled's LocalAPI pipe answered, or does not exist: no process was started.
+    LocalApi,
+    /// tailscale.exe was started (the LocalAPI failed otherwise).
+    Cli,
+}
+
+/// Read the backend status: tailscaled's LocalAPI first (no process, well under 1 ms); the CLI
+/// only when the LocalAPI failed for another reason than a stopped daemon.
+fn query_backend(cli: &Path) -> (BackendResult, StatusSource) {
+    query_backend_using(|| localapi_status(Instant::now() + LOCALAPI_TIMEOUT), || query_backend_cli(cli))
+}
+
+/// [`query_backend`] with both sources passed in, so the fallback rules are testable without a
+/// daemon: the CLI runs at most once, and never after a success or a missing pipe.
+fn query_backend_using(
+    localapi: impl FnOnce() -> Result<Backend, LocalApiError>,
+    cli: impl FnOnce() -> BackendResult,
+) -> (BackendResult, StatusSource) {
+    let e = match localapi() {
+        Ok(b) => return (Ok(b), StatusSource::LocalApi),
+        Err(e) => e,
+    };
+    if let Some(final_error) = localapi_final_error(&e) {
+        return (Err(final_error), StatusSource::LocalApi);
+    }
+    crate::log_warn!("tailscale: the LocalAPI status read failed ({e}); asking tailscale.exe instead");
+    (cli(), StatusSource::Cli)
+}
+
+/// What a failed LocalAPI read means for [`query_backend`]: `Some(error)` is the final answer,
+/// `None` asks the CLI once.
+///
+/// Only a missing pipe is final: tailscaled is not running (or has not opened its pipe yet), and
+/// the CLI dials exactly this pipe, so it could only fail the same way — after starting a Go
+/// process, up to ~25 times over inside [`wait_for`]. The result is a transient error, like the
+/// CLI's "failed to connect to local tailscaled" then, so `up` keeps waiting for the daemon.
+/// Everything else (a refusal, an unexpected reply, a time-out, a busy pipe) may be something the
+/// CLI handles differently, so it gets one chance, with its own legacy handling.
+fn localapi_final_error(e: &LocalApiError) -> Option<QueryError> {
+    match e {
+        LocalApiError::NotRunning => Some(QueryError {
+            msg: "tailscale status failed: tailscaled is not running (the Tailscale service may still be starting)"
+                .into(),
+            transient: true,
+        }),
+        _ => None,
+    }
+}
+
+/// The status through `tailscale.exe status --json --peers=false`, switching (and remembering
+/// the switch) to plain `status --json` for a CLI that rejects `--peers`.
+fn query_backend_cli(cli: &Path) -> BackendResult {
     let mut legacy = is_known_legacy_cli(cli);
     let mut out = run_status(cli, legacy)?;
     if !legacy && !out.timed_out && peers_flag_unsupported(&out.combined()) {
@@ -481,16 +586,264 @@ fn is_transient(r: &BackendResult) -> bool {
     }
 }
 
-/// Re-run `status` every 2 s until `done` or `max` elapsed; returns the last result.
+/// Pause before the next status read in [`wait_for`]: short after a LocalAPI read, the old 2 s
+/// after a read that had to start tailscale.exe (a shorter pause there would only multiply the
+/// Go process launches).
+fn retry_interval(source: StatusSource) -> Duration {
+    match source {
+        StatusSource::LocalApi => LOCALAPI_RETRY_INTERVAL,
+        StatusSource::Cli => STATUS_RETRY_INTERVAL,
+    }
+}
+
+/// Re-read the status (every 0.5 s via the LocalAPI, every 2 s via the CLI) until `done` or `max`
+/// elapsed; returns the last result.
 fn wait_for(cli: &Path, max: Duration, done: impl Fn(&BackendResult) -> bool) -> BackendResult {
     let deadline = Instant::now() + max;
     loop {
-        let r = query_backend(cli);
+        let (r, source) = query_backend(cli);
         let now = Instant::now();
         if done(&r) || now >= deadline {
             return r;
         }
-        std::thread::sleep(STATUS_RETRY_INTERVAL.min(deadline - now));
+        std::thread::sleep(retry_interval(source).min(deadline - now));
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// tailscaled's LocalAPI: the status over its named pipe, without starting tailscale.exe.
+// ---------------------------------------------------------------------------------------------
+
+/// Why the LocalAPI status could not be read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum LocalApiError {
+    /// The pipe does not exist: tailscaled is not running (or not listening yet).
+    NotRunning,
+    /// Every pipe instance stayed busy.
+    Busy,
+    /// No complete reply before the deadline.
+    TimedOut,
+    /// Opening or using the pipe failed otherwise (Win32 error code of `op`).
+    Win { op: &'static str, code: u32 },
+    /// The exchange broke the protocol: the request was not taken, or the reply was malformed,
+    /// truncated or oversized.
+    Protocol(&'static str),
+    /// tailscaled answered with another status than 200 (`text`: first line of its body).
+    Status { code: u16, text: String },
+    /// The 200 body was not a status object.
+    Parse(String),
+}
+
+impl fmt::Display for LocalApiError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotRunning => f.write_str("tailscaled is not running (its LocalAPI pipe does not exist)"),
+            Self::Busy => f.write_str("every LocalAPI pipe instance is busy"),
+            Self::TimedOut => f.write_str("tailscaled did not answer in time"),
+            Self::Win { op, code } => write!(f, "{}", WinError::new(*code, *op)),
+            Self::Protocol(why) => write!(f, "invalid reply: {why}"),
+            Self::Status { code, text } if text.is_empty() => write!(f, "HTTP {code}"),
+            Self::Status { code, text } => write!(f, "HTTP {code}: {text}"),
+            Self::Parse(why) => write!(f, "unreadable status: {why}"),
+        }
+    }
+}
+
+/// Read the backend status from tailscaled's LocalAPI, all of it before `deadline`.
+fn localapi_status(deadline: Instant) -> Result<Backend, LocalApiError> {
+    localapi_status_at(LOCALAPI_PIPE, deadline)
+}
+
+/// [`localapi_status`] on the pipe `pipe_name` (tests point it at their own pipe server).
+fn localapi_status_at(pipe_name: &str, deadline: Instant) -> Result<Backend, LocalApiError> {
+    let pipe = open_pipe(&wide(pipe_name), deadline)?;
+    let event = OwnedEvent::new_manual().map_err(|e| LocalApiError::Win { op: "CreateEventW", code: e.code })?;
+    let io = PipeIo { pipe: &pipe, event: &event, deadline };
+    io.write_all(LOCALAPI_STATUS_REQUEST)?;
+    status_from_reply(&mut BufReader::with_capacity(LOCALAPI_READ_BUFFER, io))
+}
+
+/// Connect to the pipe `name` (NUL-terminated). The QoS flags allow identification-level
+/// impersonation only: tailscaled must identify its caller (without them it answers 401 "Unable
+/// to impersonate") but can never act as it — the caller is usually SYSTEM. On a busy pipe the
+/// connection is retried once after waiting (at most [`LOCALAPI_BUSY_WAIT`]) for a free instance.
+fn open_pipe(name: &[u16], deadline: Instant) -> Result<OwnedHandle, LocalApiError> {
+    let mut waited = false;
+    loop {
+        // SAFETY: `name` is NUL-terminated; a valid handle is owned by OwnedHandle below.
+        let h = unsafe {
+            CreateFileW(
+                name.as_ptr(),
+                GENERIC_READ | GENERIC_WRITE,
+                0,
+                null(),
+                OPEN_EXISTING,
+                FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
+                null_mut(),
+            )
+        };
+        if h != INVALID_HANDLE_VALUE && !h.is_null() {
+            return Ok(OwnedHandle(h));
+        }
+        let e = open_error(last_error());
+        if e != LocalApiError::Busy || waited {
+            return Err(e);
+        }
+        waited = true;
+        // A timeout of 0 would mean NMPWAIT_USE_DEFAULT_WAIT: a spent deadline ends here instead.
+        let ms = remaining_ms(deadline.min(Instant::now() + LOCALAPI_BUSY_WAIT));
+        if ms == 0 {
+            return Err(LocalApiError::Busy);
+        }
+        // SAFETY: `name` is NUL-terminated.
+        if unsafe { WaitNamedPipeW(name.as_ptr(), ms) } == 0 {
+            // ERROR_SEM_TIMEOUT: still busy. ERROR_FILE_NOT_FOUND: tailscaled went away meanwhile.
+            return Err(match open_error(last_error()) {
+                LocalApiError::NotRunning => LocalApiError::NotRunning,
+                _ => LocalApiError::Busy,
+            });
+        }
+    }
+}
+
+/// Classify a failed `CreateFileW` on the LocalAPI pipe.
+fn open_error(code: u32) -> LocalApiError {
+    match code {
+        ERROR_FILE_NOT_FOUND => LocalApiError::NotRunning,
+        ERROR_PIPE_BUSY => LocalApiError::Busy,
+        code => LocalApiError::Win { op: "CreateFileW", code },
+    }
+}
+
+/// Milliseconds left until `deadline` (0 once it has passed; never INFINITE).
+fn remaining_ms(deadline: Instant) -> u32 {
+    let ms = deadline.saturating_duration_since(Instant::now()).as_millis();
+    u32::try_from(ms).unwrap_or(u32::MAX).min(u32::MAX - 1)
+}
+
+/// Why one overlapped pipe operation did not complete.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PipeIoError {
+    TimedOut,
+    Win(u32),
+}
+
+/// Did tailscaled close its end? (`Connection: close`: that is the end of the reply.)
+fn pipe_closed(code: u32) -> bool {
+    matches!(code, ERROR_BROKEN_PIPE | ERROR_PIPE_NOT_CONNECTED)
+}
+
+/// Overlapped I/O on the LocalAPI pipe, every operation bounded by one deadline. `std::fs::File`
+/// cannot be used: the handle is opened with FILE_FLAG_OVERLAPPED (the only way to bound a read
+/// on a pipe), and File's synchronous ReadFile/WriteFile calls are not valid on such a handle.
+struct PipeIo<'a> {
+    pipe: &'a OwnedHandle,
+    /// Manual-reset event for the OVERLAPPED (ReadFile/WriteFile reset it when they start).
+    event: &'a OwnedEvent,
+    deadline: Instant,
+}
+
+impl PipeIo<'_> {
+    /// Start one overlapped operation (`start` gets the pipe handle and the OVERLAPPED) and wait
+    /// for it until the deadline. On time-out the operation is cancelled and its completion
+    /// awaited (GetOverlappedResult with bWait = TRUE) before returning, so the kernel never
+    /// touches the OVERLAPPED or the caller's buffer after this returns. Returns the bytes moved.
+    fn op(&self, start: impl FnOnce(HANDLE, *mut OVERLAPPED) -> i32) -> Result<u32, PipeIoError> {
+        let h = self.pipe.raw();
+        // SAFETY: OVERLAPPED is plain data; all-zero is its documented initial state.
+        let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
+        ov.hEvent = self.event.raw();
+        if start(h, &mut ov) == 0 {
+            let code = last_error();
+            if code != ERROR_IO_PENDING {
+                return Err(PipeIoError::Win(code));
+            }
+            // SAFETY: valid event handle owned by `self.event`.
+            if unsafe { WaitForSingleObject(self.event.raw(), remaining_ms(self.deadline)) } != WAIT_OBJECT_0 {
+                let mut n = 0u32;
+                // SAFETY: cancels only the operation started with `ov` on our own handle, then
+                // waits (bWait = TRUE) until the kernel is done with `ov` and the buffer.
+                unsafe {
+                    CancelIoEx(h, &ov);
+                    GetOverlappedResult(h, &ov, &mut n, 1);
+                }
+                return Err(PipeIoError::TimedOut);
+            }
+        }
+        let mut n = 0u32;
+        // SAFETY: the operation has completed (synchronously, or its event is signaled).
+        if unsafe { GetOverlappedResult(h, &ov, &mut n, 0) } == 0 {
+            return Err(PipeIoError::Win(last_error()));
+        }
+        Ok(n)
+    }
+
+    /// Send all of `data`.
+    fn write_all(&self, mut data: &[u8]) -> Result<(), LocalApiError> {
+        while !data.is_empty() {
+            let (ptr, len) = (data.as_ptr(), u32::try_from(data.len()).unwrap_or(u32::MAX));
+            // SAFETY: `data` stays alive and unchanged until `op` returns, and `op` only returns
+            // once the kernel is done with it.
+            match self.op(|h, ov| unsafe { WriteFile(h, ptr, len, null_mut(), ov) }) {
+                Ok(0) => return Err(LocalApiError::Protocol("tailscaled did not accept the request")),
+                Ok(n) => data = &data[(n as usize).min(data.len())..],
+                Err(PipeIoError::TimedOut) => return Err(LocalApiError::TimedOut),
+                Err(PipeIoError::Win(code)) => return Err(LocalApiError::Win { op: "WriteFile", code }),
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Bounded reads for `http1::read_response`: the deadline surfaces as `ErrorKind::TimedOut`, a
+/// closed pipe as end of file (http1 then tells a complete reply from a cut-off one).
+impl Read for PipeIo<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let (ptr, len) = (buf.as_mut_ptr(), u32::try_from(buf.len()).unwrap_or(u32::MAX));
+        loop {
+            // SAFETY: `buf` is exclusively borrowed and alive until `op` returns, and `op` only
+            // returns once the kernel is done with it.
+            match self.op(|h, ov| unsafe { ReadFile(h, ptr, len, null_mut(), ov) }) {
+                // A zero-byte message is not the end of the reply: read again (bounded).
+                Ok(0) if remaining_ms(self.deadline) > 0 => continue,
+                Ok(0) | Err(PipeIoError::TimedOut) => return Err(io::ErrorKind::TimedOut.into()),
+                Ok(n) => return Ok(n as usize),
+                Err(PipeIoError::Win(code)) if pipe_closed(code) => return Ok(0),
+                Err(PipeIoError::Win(code)) => return Err(io::Error::from_raw_os_error(code as i32)),
+            }
+        }
+    }
+}
+
+/// Interpret tailscaled's reply to [`LOCALAPI_STATUS_REQUEST`] in any framing `http1` reads
+/// (tailscaled sends a typical status `chunked`, a small one with `Content-Length`), the body
+/// capped at [`LOCALAPI_MAX_BODY`]. Only a 200 carries a status.
+fn status_from_reply<R: BufRead>(reader: &mut R) -> Result<Backend, LocalApiError> {
+    let limits = http1::Limits { head: http1::MAX_HEAD_BYTES, body: LOCALAPI_MAX_BODY };
+    let reply = http1::read_response(reader, &mut Vec::new(), limits).map_err(|e| reply_error(e.kind))?;
+    let body = String::from_utf8_lossy(&reply.body);
+    if reply.status != 200 {
+        let text = first_meaningful_line(&body).map(|l| truncate_chars(l, MAX_QUOTE)).unwrap_or_default();
+        return Err(LocalApiError::Status { code: reply.status, text });
+    }
+    parse_status_json(&body).map_err(LocalApiError::Parse)
+}
+
+/// Classify a failed `http1::read_response` on the pipe.
+fn reply_error(kind: http1::ReadError) -> LocalApiError {
+    match kind {
+        http1::ReadError::Io(e) if e.kind() == io::ErrorKind::TimedOut => LocalApiError::TimedOut,
+        http1::ReadError::Io(e) => {
+            LocalApiError::Win { op: "ReadFile", code: e.raw_os_error().map_or(0, |c| c as u32) }
+        }
+        http1::ReadError::Eof => LocalApiError::Protocol("tailscaled closed the pipe without answering"),
+        http1::ReadError::Truncated => LocalApiError::Protocol("the reply was cut off"),
+        http1::ReadError::Malformed(why) => LocalApiError::Protocol(why),
+        http1::ReadError::HeadTooLarge => LocalApiError::Protocol("the reply header is too large"),
+        http1::ReadError::BodyTooLarge => LocalApiError::Protocol("the reply is too large"),
     }
 }
 
@@ -837,7 +1190,9 @@ fn op_result(success: bool, steps: Steps, status: TailscaleStatus, error: Option
     TailscaleOpResult { success, steps: steps.0, status, error }
 }
 
-/// Installation facts and whether the app runs (no CLI call).
+/// Installation facts and whether the app runs (no CLI call). The version always comes from
+/// tailscale.exe's version resource, never from the status JSON: it is needed while the daemon is
+/// stopped too, and the JSON `Version` is a build string (`1.104.6-t3b273a64c-…`).
 fn base_status() -> TailscaleStatus {
     let exe = find_cli();
     let (service, _) = scm::query(SERVICE_NAME);
@@ -875,7 +1230,7 @@ pub fn status() -> TailscaleStatus {
     if !daemon_may_run(&st.service) {
         return without_daemon(st);
     }
-    let backend = query_backend(&cli);
+    let (backend, _) = query_backend(&cli);
     status_from(st, &backend)
 }
 
@@ -960,7 +1315,8 @@ fn up_inner() -> TailscaleOpResult {
     let app_started = start_app(&cli, &plan, &mut steps);
     let app_connecting = app_is_connecting(app_started, service_started, base.app_running);
 
-    // 3. Wait until the backend is past NoState/Starting (≤ 30 s, status every 2 s).
+    // 3. Wait until the backend is past NoState/Starting (≤ 30 s, status every 0.5 s via the
+    //    LocalAPI, every 2 s when it falls back to the CLI).
     let ready = wait_for(&cli, READY_WAIT, |r| backend_ready(r, app_connecting));
     base.app_running = app_is_running();
     match &ready {
@@ -1998,5 +2354,503 @@ mod tests {
             None => println!("Tailscale is not installed on this machine"),
         }
         assert_eq!(file_version(Path::new(r"C:\definitely\missing\file.exe")), None);
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // LocalAPI.
+    // -----------------------------------------------------------------------------------------
+
+    /// Head of tailscaled 1.104.6's reply to [`LOCALAPI_STATUS_REQUEST`], byte for byte as read
+    /// from the real pipe (the body follows `chunked`, as one chunk).
+    const LOCALAPI_HEAD_CHUNKED: &str = "HTTP/1.1 200 OK\r\n\
+        Content-Security-Policy: default-src 'none'; frame-ancestors 'none'; script-src 'none'; \
+        script-src-elem 'none'; script-src-attr 'none'\r\n\
+        Content-Type: application/json\r\n\
+        Tailscale-Cap: 148\r\n\
+        Tailscale-Version: 1.104.6-t3b273a64c-gdf9d2ed85\r\n\
+        X-Content-Type-Options: nosniff\r\n\
+        X-Frame-Options: DENY\r\n\
+        Date: Tue, 22 Dec 2026 17:45:39 GMT\r\n\
+        Connection: close\r\n\
+        Transfer-Encoding: chunked\r\n\r\n";
+
+    /// The same head for a body under Go's 2 KiB chunking threshold: `Content-Length` framing
+    /// (header order as in tailscaled's 404 reply from the same pipe). `{}` is the length.
+    const LOCALAPI_HEAD_LENGTH: &str = "HTTP/1.1 200 OK\r\n\
+        Content-Security-Policy: default-src 'none'; frame-ancestors 'none'; script-src 'none'; \
+        script-src-elem 'none'; script-src-attr 'none'\r\n\
+        Content-Type: application/json\r\n\
+        Tailscale-Cap: 148\r\n\
+        Tailscale-Version: 1.104.6-t3b273a64c-gdf9d2ed85\r\n\
+        X-Content-Type-Options: nosniff\r\n\
+        X-Frame-Options: DENY\r\n\
+        Date: Tue, 22 Dec 2026 17:45:52 GMT\r\n\
+        Content-Length: {}\r\n\
+        Connection: close\r\n\r\n";
+
+    /// tailscaled's answer to a request with an `Origin` header, as read from the pipe.
+    const LOCALAPI_403: &str = "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain; charset=utf-8\r\n\
+        X-Content-Type-Options: nosniff\r\nDate: Tue, 22 Dec 2026 17:45:52 GMT\r\nContent-Length: 25\r\n\
+        Connection: close\r\n\r\ninvalid localapi request\n";
+
+    /// tailscaled's answer to an unknown LocalAPI path, as read from the pipe.
+    const LOCALAPI_404: &str = "HTTP/1.1 404 Not Found\r\n\
+        Content-Security-Policy: default-src 'none'; frame-ancestors 'none'; script-src 'none'; \
+        script-src-elem 'none'; script-src-attr 'none'\r\n\
+        Content-Type: text/plain; charset=utf-8\r\nTailscale-Cap: 148\r\n\
+        Tailscale-Version: 1.104.6-t3b273a64c-gdf9d2ed85\r\nX-Content-Type-Options: nosniff\r\n\
+        X-Frame-Options: DENY\r\nDate: Tue, 22 Dec 2026 17:45:52 GMT\r\nContent-Length: 19\r\n\
+        Connection: close\r\n\r\n404 page not found\n";
+
+    /// A 1.104.6 `/localapi/v0/status?peers=false` body with every field it had on a real node
+    /// (tailscaled indents with tabs; names, keys and addresses replaced by examples). The same
+    /// top-level fields as `tailscale status --json --peers=false` prints.
+    const LOCALAPI_BODY: &str = r#"{
+  "Version": "1.104.6-t3b273a64c-gdf9d2ed85",
+  "TUN": true,
+  "BackendState": "Running",
+  "HaveNodeKey": true,
+  "AuthURL": "",
+  "TailscaleIPs": [
+    "100.101.102.103",
+    "fd7a:115c:a1e0::6f01:6667"
+  ],
+  "Self": {
+    "ID": "nAbCdEf123CNTRL",
+    "NodeID": 1234567890123456,
+    "PublicKey": "nodekey:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    "HostName": "DESKTOP-01",
+    "DNSName": "desktop-01.tail1234.ts.net.",
+    "OS": "windows",
+    "UserID": 1234,
+    "TailscaleIPs": ["100.101.102.103", "fd7a:115c:a1e0::6f01:6667"],
+    "AllowedIPs": ["100.101.102.103/32", "fd7a:115c:a1e0::6f01:6667/128"],
+    "Addrs": ["192.0.2.10:41641", "[2001:db8::10]:41641", "198.51.100.7:41641"],
+    "CurAddr": "",
+    "Relay": "fra",
+    "PeerRelay": "",
+    "RxBytes": 0,
+    "TxBytes": 0,
+    "Created": "2026-01-01T12:00:00.000000000Z",
+    "LastWrite": "0001-01-01T00:00:00Z",
+    "LastSeen": "0001-01-01T00:00:00Z",
+    "LastHandshake": "0001-01-01T00:00:00Z",
+    "Online": true,
+    "ExitNode": false,
+    "ExitNodeOption": false,
+    "Active": false,
+    "PeerAPIURL": ["http://100.101.102.103:45703", "http://[fd7a:115c:a1e0::6f01:6667]:58707"],
+    "TaildropTarget": 0,
+    "NoFileSharingReason": "",
+    "Capabilities": ["https://tailscale.com/cap/file-sharing", "https://tailscale.com/cap/ssh"],
+    "CapMap": {
+      "default-auto-update": [true],
+      "https://tailscale.com/cap/file-sharing": null,
+      "https://tailscale.com/cap/ssh": null,
+      "tailnet-display-name": ["user@example.com"]
+    },
+    "InNetworkMap": true,
+    "InMagicSock": false,
+    "InEngine": false,
+    "KeyExpiry": "2027-01-01T12:00:00Z"
+  },
+  "Health": [],
+  "MagicDNSSuffix": "tail1234.ts.net",
+  "CurrentTailnet": {
+    "Name": "user@example.com",
+    "StableID": "TabCdEf123CNTRL",
+    "MagicDNSSuffix": "tail1234.ts.net",
+    "MagicDNSEnabled": true
+  },
+  "CertDomains": null,
+  "ExtraRecords": null,
+  "Peer": null,
+  "User": {
+    "1234": {"ID": 1234, "LoginName": "user@example.com", "DisplayName": "User", "ProfilePicURL": ""}
+  },
+  "ClientVersion": null
+}
+"#;
+
+    /// A small status (daemon starting), the kind tailscaled sends with `Content-Length`.
+    const LOCALAPI_SMALL_BODY: &str = r#"{"Version":"1.104.6-t3b273a64c-gdf9d2ed85","TUN":true,"BackendState":"NoState",
+"HaveNodeKey":true,"AuthURL":"","TailscaleIPs":null,"Self":{"ID":"","HostName":"DESKTOP-01","TailscaleIPs":null,
+"Online":false},"Health":["Tailscale is starting. Please wait."],"MagicDNSSuffix":"","CurrentTailnet":null,
+"Peer":null,"User":null,"ClientVersion":null}
+"#;
+
+    /// `head` + `body` as one chunk, the way tailscaled frames it.
+    fn chunked_reply(body: &str) -> Vec<u8> {
+        format!("{LOCALAPI_HEAD_CHUNKED}{:x}\r\n{body}\r\n0\r\n\r\n", body.len()).into_bytes()
+    }
+
+    fn length_reply(body: &str) -> Vec<u8> {
+        format!("{}{body}", LOCALAPI_HEAD_LENGTH.replace("{}", &body.len().to_string())).into_bytes()
+    }
+
+    /// `status_from_reply` over `data`, read through buffers of several sizes (all must agree).
+    fn reply_status(data: &[u8]) -> Result<Backend, LocalApiError> {
+        let mut first = None;
+        for cap in [1, 7, 512, LOCALAPI_READ_BUFFER] {
+            let got = status_from_reply(&mut BufReader::with_capacity(cap, io::Cursor::new(data)));
+            match &first {
+                None => first = Some(got),
+                Some(f) => assert_eq!(f, &got, "buffer of {cap} bytes disagrees"),
+            }
+        }
+        first.unwrap()
+    }
+
+    #[test]
+    fn localapi_request_bytes() {
+        assert_eq!(
+            std::str::from_utf8(LOCALAPI_STATUS_REQUEST).unwrap(),
+            "GET /localapi/v0/status?peers=false HTTP/1.1\r\nHost: local-tailscaled.sock\r\nConnection: close\r\n\r\n"
+        );
+        let text = String::from_utf8_lossy(LOCALAPI_STATUS_REQUEST).to_ascii_lowercase();
+        // tailscaled refuses anything that looks like a browser request.
+        assert!(!text.contains("origin:") && !text.contains("referer:"), "{text}");
+        assert_eq!(LOCALAPI_PIPE, r"\\.\pipe\ProtectedPrefix\Administrators\Tailscale\tailscaled");
+    }
+
+    #[test]
+    fn localapi_chunked_reply_as_captured() {
+        let b = reply_status(&chunked_reply(LOCALAPI_BODY)).unwrap();
+        assert_eq!(b, parse_status_json(LOCALAPI_BODY).unwrap(), "the body is parsed like the CLI's stdout");
+        assert_eq!(b.state, "Running");
+        assert!(b.is_running() && b.have_node_key && b.has_tailnet && b.online);
+        assert_eq!(b.ipv4.as_deref(), Some("100.101.102.103"));
+        assert_eq!(b.ipv6.as_deref(), Some("fd7a:115c:a1e0::6f01:6667"));
+        assert_eq!(b.hostname.as_deref(), Some("DESKTOP-01"));
+        assert_eq!(b.tailnet.as_deref(), Some("user@example.com"));
+        assert!(b.health.is_empty() && b.auth_url.is_none());
+        // Several chunks (Go flushes larger bodies in pieces) give the same result.
+        let (a, rest) = LOCALAPI_BODY.split_at(1000);
+        let multi = format!("{LOCALAPI_HEAD_CHUNKED}{:x}\r\n{a}\r\n{:X}\r\n{rest}\r\n0\r\n\r\n", a.len(), rest.len());
+        assert_eq!(reply_status(multi.as_bytes()).unwrap(), b);
+    }
+
+    #[test]
+    fn localapi_content_length_reply() {
+        assert!(LOCALAPI_SMALL_BODY.len() < 2048);
+        let b = reply_status(&length_reply(LOCALAPI_SMALL_BODY)).unwrap();
+        assert_eq!(b.state, "NoState");
+        assert!(is_transient(&Ok(b.clone())), "a starting daemon keeps wait_for waiting");
+        assert_eq!(b.hostname.as_deref(), Some("DESKTOP-01"));
+        assert_eq!(b.health, vec!["Tailscale is starting. Please wait.".to_string()]);
+        // The same body chunked is the same status.
+        assert_eq!(reply_status(&chunked_reply(LOCALAPI_SMALL_BODY)).unwrap(), b);
+    }
+
+    #[test]
+    fn localapi_reply_errors() {
+        assert_eq!(
+            reply_status(LOCALAPI_403.as_bytes()),
+            Err(LocalApiError::Status { code: 403, text: "invalid localapi request".into() })
+        );
+        assert_eq!(
+            reply_status(LOCALAPI_404.as_bytes()),
+            Err(LocalApiError::Status { code: 404, text: "404 page not found".into() })
+        );
+        let empty_401 = "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        assert_eq!(reply_status(empty_401.as_bytes()), Err(LocalApiError::Status { code: 401, text: String::new() }));
+        // 200 without a status object.
+        assert!(matches!(reply_status(&length_reply("[1,2,3]\n")), Err(LocalApiError::Parse(_))));
+        assert!(matches!(reply_status(&chunked_reply("not json")), Err(LocalApiError::Parse(_))));
+        // Cut off in the middle of the chunk / of the head; nothing at all; not HTTP.
+        let full = chunked_reply(LOCALAPI_BODY);
+        let cut = &full[..full.len() - 200];
+        assert_eq!(reply_status(cut), Err(LocalApiError::Protocol("the reply was cut off")));
+        assert_eq!(reply_status(&full[..40]), Err(LocalApiError::Protocol("the reply was cut off")));
+        assert_eq!(reply_status(b""), Err(LocalApiError::Protocol("tailscaled closed the pipe without answering")));
+        assert_eq!(reply_status(b"SSH-2.0-x\r\n\r\n"), Err(LocalApiError::Protocol("not an HTTP/1.x response")));
+        // Over the 256 KiB body cap: announced, and while reading chunks.
+        let big = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", LOCALAPI_MAX_BODY + 1);
+        assert_eq!(reply_status(big.as_bytes()), Err(LocalApiError::Protocol("the reply is too large")));
+        let huge = format!("{{\"BackendState\":\"Running\",\"Pad\":\"{}\"}}", "x".repeat(LOCALAPI_MAX_BODY));
+        assert_eq!(reply_status(&chunked_reply(&huge)), Err(LocalApiError::Protocol("the reply is too large")));
+        let at_cap = format!("{{\"BackendState\":\"Running\",\"Pad\":\"{}\"}}", "x".repeat(LOCALAPI_MAX_BODY - 40));
+        assert!(at_cap.len() <= LOCALAPI_MAX_BODY);
+        assert_eq!(reply_status(&chunked_reply(&at_cap)).unwrap().state, "Running");
+    }
+
+    /// A reader whose deadline passes (as [`PipeIo`] reports it) after `ok` bytes.
+    struct Stalls<'a>(&'a [u8], io::ErrorKind);
+
+    impl Read for Stalls<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.0.is_empty() {
+                return Err(self.1.into());
+            }
+            let n = buf.len().min(self.0.len());
+            buf[..n].copy_from_slice(&self.0[..n]);
+            self.0 = &self.0[n..];
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn localapi_error_classification() {
+        assert_eq!(open_error(ERROR_FILE_NOT_FOUND), LocalApiError::NotRunning);
+        assert_eq!(open_error(ERROR_PIPE_BUSY), LocalApiError::Busy);
+        assert_eq!(open_error(5), LocalApiError::Win { op: "CreateFileW", code: 5 });
+        assert!(pipe_closed(ERROR_BROKEN_PIPE) && pipe_closed(ERROR_PIPE_NOT_CONNECTED));
+        assert!(!pipe_closed(ERROR_IO_PENDING) && !pipe_closed(5));
+
+        // A stalled pipe (deadline reached) is a time-out, before or after the head.
+        let full = chunked_reply(LOCALAPI_BODY);
+        for at in [0, 100, full.len() - 10] {
+            let r = status_from_reply(&mut BufReader::new(Stalls(&full[..at], io::ErrorKind::TimedOut)));
+            assert_eq!(r, Err(LocalApiError::TimedOut), "stalled after {at} bytes");
+        }
+        let r = status_from_reply(&mut BufReader::new(Stalls(b"", io::ErrorKind::ConnectionReset)));
+        assert!(matches!(r, Err(LocalApiError::Win { op: "ReadFile", .. })), "{r:?}");
+        assert_eq!(
+            reply_error(http1::ReadError::Io(io::Error::from_raw_os_error(6))),
+            LocalApiError::Win { op: "ReadFile", code: 6 }
+        );
+        assert_eq!(
+            reply_error(http1::ReadError::HeadTooLarge),
+            LocalApiError::Protocol("the reply header is too large")
+        );
+
+        // Texts for the log line of a CLI fallback.
+        assert!(LocalApiError::NotRunning.to_string().contains("not running"));
+        assert_eq!(LocalApiError::Status { code: 403, text: "x".into() }.to_string(), "HTTP 403: x");
+        assert_eq!(LocalApiError::Status { code: 500, text: String::new() }.to_string(), "HTTP 500");
+        assert!(LocalApiError::Win { op: "CreateFileW", code: 5 }.to_string().starts_with("CreateFileW: "));
+        assert_eq!(LocalApiError::Protocol("p").to_string(), "invalid reply: p");
+    }
+
+    #[test]
+    fn localapi_fallback_rules() {
+        let running = || parse_status_json(LOCALAPI_BODY).unwrap();
+        let no_cli = || -> BackendResult { panic!("the CLI must not be started") };
+
+        // LocalAPI answered: no CLI.
+        let (r, source) = query_backend_using(|| Ok(running()), no_cli);
+        assert_eq!((r.unwrap().state.as_str(), source), ("Running", StatusSource::LocalApi));
+
+        // tailscaled not running: the CLI would dial the same pipe — transient error, no CLI.
+        let (r, source) = query_backend_using(|| Err(LocalApiError::NotRunning), no_cli);
+        assert_eq!(source, StatusSource::LocalApi);
+        let e = r.unwrap_err();
+        assert!(e.transient && e.msg.contains("tailscaled is not running"), "{e:?}");
+        assert!(!backend_ready(&Err(e.clone()), false), "up() keeps waiting for the daemon");
+        assert_eq!(localapi_final_error(&LocalApiError::NotRunning), Some(e));
+
+        // Anything else: the CLI once, and its answer is the result.
+        for err in [
+            LocalApiError::Busy,
+            LocalApiError::TimedOut,
+            LocalApiError::Win { op: "CreateFileW", code: 5 },
+            LocalApiError::Protocol("the reply was cut off"),
+            LocalApiError::Status { code: 401, text: "Unable to impersonate".into() },
+            LocalApiError::Parse("no JSON status object in the output".into()),
+        ] {
+            assert_eq!(localapi_final_error(&err), None, "{err:?}");
+            let calls = std::cell::Cell::new(0);
+            let cli = || {
+                calls.set(calls.get() + 1);
+                Err(QueryError { msg: "from the CLI".into(), transient: true })
+            };
+            let (r, source) = query_backend_using(|| Err(err.clone()), cli);
+            assert_eq!(calls.get(), 1, "{err:?}");
+            assert_eq!(source, StatusSource::Cli);
+            assert_eq!(r.unwrap_err().msg, "from the CLI");
+        }
+        let (r, source) = query_backend_using(|| Err(LocalApiError::TimedOut), || Ok(running()));
+        assert_eq!((r.unwrap().state.as_str(), source), ("Running", StatusSource::Cli));
+    }
+
+    #[test]
+    fn retry_interval_by_source() {
+        assert_eq!(retry_interval(StatusSource::LocalApi), Duration::from_millis(500));
+        assert_eq!(retry_interval(StatusSource::Cli), Duration::from_secs(2));
+        const { assert!(LOCALAPI_RETRY_INTERVAL.as_millis() < STATUS_RETRY_INTERVAL.as_millis()) };
+        // A LocalAPI exchange always ends long before the CLI would have been given up on.
+        const { assert!(LOCALAPI_TIMEOUT.as_secs() < STATUS_TIMEOUT.as_secs()) };
+        const { assert!(LOCALAPI_BUSY_WAIT.as_millis() < LOCALAPI_TIMEOUT.as_millis()) };
+    }
+
+    #[test]
+    fn remaining_ms_bounds() {
+        assert_eq!(remaining_ms(Instant::now()), 0);
+        assert_eq!(remaining_ms(Instant::now() - Duration::from_secs(1)), 0);
+        let ms = remaining_ms(Instant::now() + Duration::from_secs(5));
+        assert!((4_000..=5_000).contains(&ms), "{ms}");
+        let far = remaining_ms(Instant::now() + Duration::from_secs(60 * 60 * 24 * 365 * 200));
+        assert_eq!(far, u32::MAX - 1, "never INFINITE");
+    }
+
+    /// A pipe server in this process for the LocalAPI client tests (unique name, this user's
+    /// default security, synchronous server handle, byte mode like tailscaled's).
+    struct TestPipe {
+        name: String,
+        server: OwnedHandle,
+    }
+
+    fn test_pipe(label: &str, instances: u32) -> TestPipe {
+        use windows_sys::Win32::Storage::FileSystem::PIPE_ACCESS_DUPLEX;
+        use windows_sys::Win32::System::Pipes::{
+            CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
+        };
+        let name = format!(r"\\.\pipe\vigil-ts-localapi-test-{}-{label}", std::process::id());
+        let w = wide(&name);
+        // SAFETY: NUL-terminated name; null security attributes = the default DACL of this user.
+        let h = unsafe {
+            CreateNamedPipeW(
+                w.as_ptr(),
+                PIPE_ACCESS_DUPLEX,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                instances,
+                64 * 1024,
+                64 * 1024,
+                0,
+                null(),
+            )
+        };
+        assert!(h != INVALID_HANDLE_VALUE, "{}", WinError::last("CreateNamedPipeW"));
+        TestPipe { name, server: OwnedHandle(h) }
+    }
+
+    /// Serve one client on a thread: read its request head, then send `reply` in pieces of
+    /// `piece` bytes and close (`None`: never answer, hold the pipe until the client gives up).
+    /// The thread returns the request bytes it received.
+    fn serve_once(server: OwnedHandle, reply: Option<Vec<u8>>, piece: usize) -> std::thread::JoinHandle<Vec<u8>> {
+        use windows_sys::Win32::Storage::FileSystem::FlushFileBuffers;
+        use windows_sys::Win32::System::Pipes::ConnectNamedPipe;
+        std::thread::spawn(move || {
+            let h = server.raw();
+            // SAFETY: valid server handle; fails with ERROR_PIPE_CONNECTED when the client was
+            // faster, which is fine.
+            unsafe { ConnectNamedPipe(h, null_mut()) };
+            let mut request = Vec::new();
+            let mut buf = [0u8; 512];
+            let mut n = 0u32;
+            while !request.ends_with(b"\r\n\r\n") {
+                // SAFETY: synchronous read into `buf`.
+                if unsafe { ReadFile(h, buf.as_mut_ptr(), buf.len() as u32, &mut n, null_mut()) } == 0 || n == 0 {
+                    return request;
+                }
+                request.extend_from_slice(&buf[..n as usize]);
+            }
+            match reply {
+                Some(reply) => {
+                    for part in reply.chunks(piece.max(1)) {
+                        // SAFETY: synchronous write of `part`.
+                        if unsafe { WriteFile(h, part.as_ptr(), part.len() as u32, &mut n, null_mut()) } == 0 {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    // SAFETY: valid handle; returns once the client has read everything (or left).
+                    unsafe { FlushFileBuffers(h) };
+                }
+                // SAFETY: synchronous read; returns once the client closed its end.
+                None => unsafe {
+                    ReadFile(h, buf.as_mut_ptr(), buf.len() as u32, &mut n, null_mut());
+                },
+            }
+            request
+        })
+    }
+
+    #[test]
+    fn localapi_client_over_a_pipe() {
+        let soon = || Instant::now() + Duration::from_secs(5);
+        // Chunked reply arriving in many small writes, then the server closes its end.
+        let p = test_pipe("chunked", 1);
+        let server = serve_once(p.server, Some(chunked_reply(LOCALAPI_BODY)), 500);
+        let b = localapi_status_at(&p.name, soon()).unwrap();
+        assert_eq!(b, parse_status_json(LOCALAPI_BODY).unwrap());
+        assert_eq!(server.join().unwrap(), LOCALAPI_STATUS_REQUEST, "exactly the request is sent");
+
+        // Content-Length reply in one write.
+        let p = test_pipe("length", 1);
+        let server = serve_once(p.server, Some(length_reply(LOCALAPI_SMALL_BODY)), usize::MAX);
+        assert_eq!(localapi_status_at(&p.name, soon()).unwrap().state, "NoState");
+        server.join().unwrap();
+
+        // A refusal is reported with its status and text.
+        let p = test_pipe("forbidden", 1);
+        let server = serve_once(p.server, Some(LOCALAPI_403.as_bytes().to_vec()), 64);
+        assert_eq!(
+            localapi_status_at(&p.name, soon()),
+            Err(LocalApiError::Status { code: 403, text: "invalid localapi request".into() })
+        );
+        server.join().unwrap();
+
+        // The server closes in the middle of the reply: cut off, not a status.
+        let p = test_pipe("cut", 1);
+        let full = chunked_reply(LOCALAPI_BODY);
+        let server = serve_once(p.server, Some(full[..full.len() / 2].to_vec()), 700);
+        assert_eq!(localapi_status_at(&p.name, soon()), Err(LocalApiError::Protocol("the reply was cut off")));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn localapi_client_gives_up_at_the_deadline() {
+        // The server reads the request and never answers: the pending read is cancelled at the
+        // deadline (and the server thread then sees the client leave).
+        let p = test_pipe("silent", 1);
+        let server = serve_once(p.server, None, 0);
+        let start = Instant::now();
+        let r = localapi_status_at(&p.name, start + Duration::from_millis(300));
+        let took = start.elapsed();
+        assert_eq!(r, Err(LocalApiError::TimedOut));
+        assert!(took >= Duration::from_millis(290) && took < Duration::from_secs(3), "{took:?}");
+        assert_eq!(server.join().unwrap(), LOCALAPI_STATUS_REQUEST);
+
+        // A spent deadline fails at once instead of waiting.
+        let p = test_pipe("spent", 1);
+        let server = serve_once(p.server, None, 0);
+        let start = Instant::now();
+        assert_eq!(localapi_status_at(&p.name, start), Err(LocalApiError::TimedOut));
+        assert!(start.elapsed() < Duration::from_secs(1));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn localapi_client_missing_and_busy_pipe() {
+        let missing = format!(r"\\.\pipe\vigil-ts-localapi-test-{}-missing", std::process::id());
+        let start = Instant::now();
+        assert_eq!(localapi_status_at(&missing, start + Duration::from_secs(5)), Err(LocalApiError::NotRunning));
+        assert!(start.elapsed() < Duration::from_secs(1), "a missing pipe is reported at once");
+
+        // The only instance is taken by another client: one bounded wait, then Busy.
+        let p = test_pipe("busy", 1);
+        let first = open_pipe(&wide(&p.name), Instant::now() + Duration::from_secs(1)).unwrap();
+        let start = Instant::now();
+        let r = localapi_status_at(&p.name, start + Duration::from_millis(300));
+        let took = start.elapsed();
+        assert_eq!(r, Err(LocalApiError::Busy));
+        assert!(took >= Duration::from_millis(250) && took < Duration::from_secs(2), "{took:?}");
+        drop(first);
+    }
+
+    /// Against the real tailscaled (read-only: the same status request the CLI sends). Compares
+    /// the LocalAPI answer with `tailscale.exe status --json --peers=false`.
+    #[test]
+    #[ignore = "needs an installed Tailscale; starts tailscale.exe once for the comparison"]
+    fn live_localapi_status() {
+        let start = Instant::now();
+        let r = localapi_status(Instant::now() + LOCALAPI_TIMEOUT);
+        let took = start.elapsed();
+        match r {
+            Ok(b) => {
+                println!("LocalAPI status in {took:?}: state={} ipv4={:?}", b.state, b.ipv4);
+                assert!(!b.state.is_empty());
+                assert!(took < Duration::from_secs(1), "{took:?}");
+                if let Some(cli) = find_cli() {
+                    let via_cli = query_backend_cli(&cli).expect("tailscale status --json");
+                    assert_eq!((b.state, b.ipv4, b.hostname), (via_cli.state, via_cli.ipv4, via_cli.hostname));
+                }
+                let (r, source) = query_backend(&find_cli().unwrap_or_default());
+                assert!(r.is_ok() && source == StatusSource::LocalApi, "{r:?} {source:?}");
+            }
+            Err(LocalApiError::NotRunning) => println!("tailscaled is not running on this machine"),
+            Err(e) => panic!("LocalAPI status failed after {took:?}: {e}"),
+        }
     }
 }

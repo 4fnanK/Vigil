@@ -50,6 +50,20 @@ impl Signal {
         }
         *g
     }
+
+    /// Block until the generation differs from `seen`, without a timeout: for a consumer whose
+    /// every producer (including the stop flag) notifies this signal, so a periodic re-check would
+    /// only be an extra wake-up. Returns the new generation.
+    ///
+    /// Not `wait_changed(seen, Duration::MAX)`: its deadline `Instant::now() + timeout` would
+    /// overflow and panic.
+    pub fn wait_changed_forever(&self, seen: u64) -> u64 {
+        let mut g = self.generation.lock().unwrap_or_else(|e| e.into_inner());
+        while *g == seen {
+            g = self.cv.wait(g).unwrap_or_else(|e| e.into_inner());
+        }
+        *g
+    }
 }
 
 /// Process-wide stop flag. Stopping notifies every registered [`Signal`] and sets a manual-reset
@@ -166,6 +180,22 @@ mod tests {
         let ng = s.wait_changed(g, Duration::from_secs(5));
         assert_ne!(ng, g);
         t.join().unwrap();
+    }
+
+    #[test]
+    fn signal_wait_forever_returns_on_notify_only() {
+        let s = Arc::new(Signal::new());
+        let g = s.generation();
+        // an earlier notify (generation already moved on) returns at once: no lost wake-up
+        s.notify();
+        assert_eq!(s.wait_changed_forever(g), g.wrapping_add(1));
+        let g = s.generation();
+        let s2 = s.clone();
+        let t = std::thread::spawn(move || s2.wait_changed_forever(g));
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(!t.is_finished(), "returned without a notify");
+        s.notify();
+        assert_eq!(t.join().unwrap(), g.wrapping_add(1));
     }
 
     #[test]

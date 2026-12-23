@@ -12,7 +12,7 @@ use windows_sys::Win32::Security::{
     TOKEN_USER, TokenElevation, TokenUser,
 };
 use windows_sys::Win32::System::ProcessStatus::{
-    GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
+    K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
 };
 use windows_sys::Win32::System::Registry::{
     HKEY, HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RRF_RT_REG_SZ, RRF_SUBKEY_WOW6464KEY, RegGetValueW,
@@ -112,6 +112,10 @@ fn boot_unix_from(now_unix: i64, uptime_ms: u64) -> i64 {
 }
 
 /// (private bytes, working set bytes) of the current process.
+///
+/// Uses the kernel32 export `K32GetProcessMemoryInfo` rather than psapi's `GetProcessMemoryInfo`
+/// (a forwarder to the same function), so `psapi.dll` is not in the program's import table and is
+/// never mapped into the tray or the helper processes.
 pub fn process_memory() -> (u64, u64) {
     let mut c = PROCESS_MEMORY_COUNTERS_EX {
         cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32,
@@ -119,7 +123,7 @@ pub fn process_memory() -> (u64, u64) {
     };
     // SAFETY: the pseudo handle needs no closing; `c` is a PROCESS_MEMORY_COUNTERS_EX whose size is passed in `cb`.
     let ok = unsafe {
-        GetProcessMemoryInfo(
+        K32GetProcessMemoryInfo(
             GetCurrentProcess(),
             (&mut c as *mut PROCESS_MEMORY_COUNTERS_EX).cast::<PROCESS_MEMORY_COUNTERS>(),
             c.cb,

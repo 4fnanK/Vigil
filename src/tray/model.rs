@@ -1393,7 +1393,7 @@ mod tests {
         assert_eq!(MenuAction::from_id(ID_UNINSTALL), Some(MenuAction::Uninstall));
         assert_eq!(MenuAction::from_id(ID_PAIR_USER), Some(MenuAction::PairUser));
         assert_eq!(MenuAction::from_id(ID_TELEGRAM_USERS), Some(MenuAction::TelegramUsers));
-        for bad in [0, 9, 99, 110, 150, 199, 210, 300, u32::MAX] {
+        for bad in [0, 9, 99, 111, 150, 199, 211, 300, u32::MAX] {
             assert_eq!(MenuAction::from_id(bad), None, "id {bad}");
         }
     }

@@ -26,6 +26,11 @@
 //!    So an ordinary outage (ISP or DNS down while Windows still reports internet access) never
 //!    moves the service onto WinHTTP for good: the trial fails like everything else, and the
 //!    direct client carries on once the network is back.
+//!
+//! Request bodies: [`HttpClient::post`] sends any media type (`application/json` for the Bot API
+//! calls, `multipart/form-data` for screenshot uploads). A body larger than [`LARGE_BODY`] gets a
+//! send limit that grows with its size ([`send_budget`]) on both backends, so a photo on a slow
+//! uplink is not cut off by the 15 s limit that suits a JSON call.
 
 use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -68,6 +73,29 @@ impl std::fmt::Display for HttpError {
 
 impl std::error::Error for HttpError {}
 
+/// Win32 `ERROR_OPERATION_ABORTED`: the code of a request stopped by [`HttpClient::interrupt`].
+const CANCELLED_CODE: u32 = 995;
+/// Text of a request stopped by [`HttpClient::interrupt`] (one fixed string, so that
+/// [`HttpError::is_cancelled`] cannot mistake a socket failure with the same code for it).
+const CANCELLED_TEXT: &str = "request cancelled (network change, resume or stop)";
+
+impl HttpError {
+    /// A request stopped by [`HttpClient::interrupt`] before it was complete. It stays a
+    /// [`HttpError::Network`] error (code 995) so callers that only know "network error, retry"
+    /// (the poller, the sender) treat it exactly as before.
+    pub(crate) fn cancelled() -> Self {
+        HttpError::Network { code: CANCELLED_CODE, message: CANCELLED_TEXT.to_owned() }
+    }
+
+    /// The request was stopped by [`HttpClient::interrupt`]. For an [`Interruptible::UntilSent`]
+    /// request that proves it was not completely handed to the socket, so the server cannot have
+    /// acted on it and sending it again cannot duplicate it (`sendPhoto` retries once on this).
+    /// Only the direct backend can be interrupted; WinHTTP never produces it.
+    pub fn is_cancelled(&self) -> bool {
+        matches!(self, HttpError::Network { code: CANCELLED_CODE, message } if message == CANCELLED_TEXT)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct HttpResponse {
     pub status: u16,
@@ -89,6 +117,39 @@ pub enum Interruptible {
 
 /// Largest response body we accept (Telegram replies are far smaller; this bounds RAM use).
 pub const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Media type of every Bot API call except file uploads.
+pub const CONTENT_TYPE_JSON: &str = "application/json";
+
+/// Send limit of an ordinary request, and the base of [`send_budget`]. Both backends use it
+/// (capped at the caller's timeout).
+pub(crate) const SEND_BASE: Duration = Duration::from_secs(15);
+/// Bodies larger than this get a size-scaled send limit (smaller ones go out in one TLS record
+/// with the head on the direct path, where the fixed limit is plenty).
+pub(crate) const LARGE_BODY: usize = 16 * 1024;
+/// Slowest uplink a large body is given time for, in bytes per second (16 KiB/s ≈ 130 kbit/s:
+/// a weak mobile tethering link still gets a 300 KB screenshot through in about 34 s).
+const MIN_UPLOAD_RATE: u64 = 16 * 1024;
+/// Upper bound of [`send_budget`] (a 50 MB document needs about 54 minutes at the minimum rate,
+/// so the cap only bounds the worst case; a dead link is still detected much earlier by the
+/// direct backend's no-progress limit).
+pub(crate) const MAX_SEND_BUDGET: Duration = Duration::from_secs(600);
+
+/// Total time allowed for sending a body of `len` bytes: [`SEND_BASE`] plus `len` at
+/// [`MIN_UPLOAD_RATE`], at most [`MAX_SEND_BUDGET`]. 400 KB → about 40 s, 2 MB → about 143 s.
+pub(crate) fn send_budget(len: usize) -> Duration {
+    let allowance_ms = (len as u64).saturating_mul(1000) / MIN_UPLOAD_RATE;
+    SEND_BASE.saturating_add(Duration::from_millis(allowance_ms)).min(MAX_SEND_BUDGET)
+}
+
+/// The send limit of one request whose per-phase send limit is `send` (normally [`SEND_BASE`];
+/// less when the caller asked for a shorter request, e.g. during shutdown) and whose body has
+/// `len` bytes: small bodies keep `send`; a [`LARGE_BODY`] gets [`send_budget`], shortened by
+/// whatever the caller cut from the default, so a short request stays short and a long upload is
+/// not capped by the receive timeout it passed.
+pub(crate) fn send_limit(send: Duration, len: usize) -> Duration {
+    if len <= LARGE_BODY { send } else { send_budget(len).saturating_sub(SEND_BASE.saturating_sub(send)).max(send) }
+}
 
 /// `transport_name` values.
 pub const TRANSPORT_DIRECT: &str = "direct (SChannel)";
@@ -408,10 +469,36 @@ impl HttpClient {
         timeout: Duration,
         when: Interruptible,
     ) -> Result<HttpResponse, HttpError> {
+        self.post(host, path, CONTENT_TYPE_JSON, body, timeout, when)
+    }
+
+    /// HTTPS POST `body` as `content_type` to `https://{host}{path}` and read the full response.
+    ///
+    /// `timeout` bounds the wait for the response; connect and TLS handshake use 15 s each,
+    /// capped at `timeout`. The send limit is 15 s (capped the same way) for a body up to
+    /// [`LARGE_BODY`] and grows with the size of a larger one ([`send_limit`]): on the direct
+    /// backend every 64 KiB must still make progress within 15 s, so a dead link fails just as
+    /// fast. `body` is only borrowed (never copied whole) by either backend.
+    ///
+    /// `content_type` must be 1..=256 bytes of visible ASCII and spaces; anything else (a CR/LF
+    /// could inject header lines) fails locally with [`HttpError::Other`] before routing, so it
+    /// can neither reach a server nor count for or against a backend.
+    pub fn post(
+        &self,
+        host: &str,
+        path: &str,
+        content_type: &str,
+        body: &[u8],
+        timeout: Duration,
+        when: Interruptible,
+    ) -> Result<HttpResponse, HttpError> {
+        if !super::http1::valid_header_value(content_type) {
+            return Err(HttpError::Other("invalid content type".into()));
+        }
         let route = lock(&self.selector).route();
         match route {
             Route::Direct => {
-                let result = self.direct.post_classified(host, path, body, timeout, when);
+                let result = self.direct.post_classified(host, path, content_type, body, timeout, when);
                 let outcome = DirectOutcome::of(&result);
                 if outcome != DirectOutcome::Neutral {
                     // The connectivity hint is only consulted for a failure that counts.
@@ -425,7 +512,7 @@ impl HttpClient {
                 result.map_err(|e| e.error)
             }
             Route::WinHttp(mode) => {
-                let result = self.winhttp_post(mode, host, path, body, timeout);
+                let result = self.winhttp_post(mode, host, path, content_type, body, timeout);
                 let outcome = WinOutcome::of(&result);
                 let hint = if outcome == WinOutcome::NetworkFailure {
                     super::connectivity::current()
@@ -436,7 +523,7 @@ impl HttpClient {
                 result
             }
             Route::Trial(mode) => {
-                let result = self.winhttp_post(mode, host, path, body, timeout);
+                let result = self.winhttp_post(mode, host, path, content_type, body, timeout);
                 let event = lock(&self.selector).record_trial(WinOutcome::of(&result));
                 self.handle(event);
                 result
@@ -464,11 +551,12 @@ impl HttpClient {
         mode: ProxyMode,
         host: &str,
         path: &str,
+        content_type: &str,
         body: &[u8],
         timeout: Duration,
     ) -> Result<HttpResponse, HttpError> {
         catch_unwind(AssertUnwindSafe(|| {
-            self.winhttp_client(mode).and_then(|c| c.post_json(host, path, body, timeout))
+            self.winhttp_client(mode).and_then(|c| c.post(host, path, content_type, body, timeout))
         }))
         .unwrap_or_else(|_| Err(HttpError::Other("internal error in the WinHTTP client".into())))
     }
@@ -582,6 +670,71 @@ mod tests {
         }
         assert_eq!(c.transport_name(), TRANSPORT_DIRECT, "local errors never switch the backend");
         assert_eq!(lock(&c.selector).failures, 0);
+    }
+
+    #[test]
+    fn invalid_content_type_fails_locally_on_every_route() {
+        // Refused before routing: not even a pending WinHTTP trial is spent on it.
+        let c = HttpClient::with_initial("VigilTest/1.0", AUTO_DIRECT);
+        let t0 = Instant::now();
+        fail_direct(&mut lock(&c.selector), TRIAL_FIRST, C, t0, MIN);
+        for ct in ["", "application/json\r\nX-Injected: 1", "text/plain\n", "caf\u{e9}"] {
+            let e = c
+                .post(
+                    "api.telegram.org",
+                    "/bot123:SECRET/sendPhoto",
+                    ct,
+                    b"x",
+                    Duration::from_secs(1),
+                    Interruptible::UntilSent,
+                )
+                .unwrap_err();
+            assert_eq!(e, HttpError::Other("invalid content type".into()), "{ct:?}");
+        }
+        assert_eq!(lock(&c.selector).route(), Route::Trial(ProxyMode::Automatic), "the trial is still pending");
+        assert!(lock(&c.winhttp).is_none(), "WinHTTP was never loaded for it");
+    }
+
+    #[test]
+    fn cancelled_errors_are_recognised_exactly() {
+        let c = HttpError::cancelled();
+        assert!(c.is_cancelled());
+        // still an ordinary network error with code 995 for the poller and the sender
+        assert!(matches!(&c, HttpError::Network { code: 995, .. }));
+        assert_eq!(c.to_string(), "request cancelled (network change, resume or stop) (error 995)");
+        // a socket failure that happens to carry 995 is not an interrupt (it may have been sent)
+        let socket = HttpError::Network { code: 995, message: "receiving the response failed: aborted".into() };
+        assert!(!socket.is_cancelled());
+        for other in [
+            HttpError::Timeout,
+            HttpError::Other(CANCELLED_TEXT.into()),
+            HttpError::Network { code: 10054, message: CANCELLED_TEXT.into() },
+        ] {
+            assert!(!other.is_cancelled(), "{other:?}");
+        }
+    }
+
+    #[test]
+    fn send_budget_scales_with_the_body_size() {
+        assert_eq!(send_budget(0), SEND_BASE);
+        assert_eq!(send_budget(16 * 1024), Duration::from_secs(16));
+        assert_eq!(send_budget(400 * 1000), Duration::from_millis(15_000 + 24_414));
+        assert_eq!(send_budget(2 * 1000 * 1000), Duration::from_millis(15_000 + 122_070));
+        assert_eq!(send_budget(50 * 1024 * 1024), MAX_SEND_BUDGET);
+        assert_eq!(send_budget(usize::MAX), MAX_SEND_BUDGET);
+        // small bodies keep the per-phase limit, large ones get the budget
+        assert_eq!(send_limit(SEND_BASE, 0), SEND_BASE);
+        assert_eq!(send_limit(SEND_BASE, LARGE_BODY), SEND_BASE);
+        assert_eq!(send_limit(SEND_BASE, LARGE_BODY + 1), send_budget(LARGE_BODY + 1));
+        assert_eq!(send_limit(SEND_BASE, 2 * 1000 * 1000), send_budget(2 * 1000 * 1000));
+        // a caller that asked for a short request (stop-time send, 3 s) keeps it short: only the
+        // size allowance is added to its own limit
+        let short = Duration::from_secs(3);
+        assert_eq!(send_limit(short, 1000), short);
+        assert_eq!(send_limit(short, 32 * 1024), Duration::from_secs(5));
+        assert_eq!(send_limit(short, usize::MAX), MAX_SEND_BUDGET - Duration::from_secs(12));
+        // never below the per-phase limit, whatever the inputs
+        assert_eq!(send_limit(Duration::from_secs(40), 20_000), Duration::from_secs(40));
     }
 
     #[test]

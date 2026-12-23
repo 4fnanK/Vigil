@@ -12,8 +12,8 @@
 //! * Every section degrades on its own: a section that cannot be read is left out with a note.
 //! * Sources (no WMI, no kernel driver, no per-engine performance-counter enumeration):
 //!   - CPU: `GetSystemTimes` (kernel time includes idle time); process/thread/handle counts
-//!     from `GetPerformanceInfo`.
-//!   - Memory: `GlobalMemoryStatusEx`, commit charge and system cache from `GetPerformanceInfo`.
+//!     from `K32GetPerformanceInfo` (the kernel32 export; psapi.dll is not imported at all).
+//!   - Memory: `GlobalMemoryStatusEx`, commit charge and system cache from `K32GetPerformanceInfo`.
 //!   - GPUs: `D3DKMTEnumAdapters2` (every adapter, software/display-only ones skipped), name
 //!     from `KMTQAITYPE_DRIVER_DESCRIPTION` (Device Manager name), engine running times from
 //!     `D3DKMTQueryStatistics` (utilization = busiest engine, like Task Manager), memory from the
@@ -416,9 +416,9 @@ pub fn perf_helper_main() -> i32 {
 }
 
 /// This process's peak working set and peak private (pagefile-backed) memory.
-fn own_peak_memory() -> (u64, u64) {
+pub fn own_peak_memory() -> (u64, u64) {
     use windows_sys::Win32::System::ProcessStatus::{
-        GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
+        K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
     };
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let mut c = PROCESS_MEMORY_COUNTERS_EX {
@@ -427,7 +427,7 @@ fn own_peak_memory() -> (u64, u64) {
     };
     // SAFETY: pseudo handle; `c` is a PROCESS_MEMORY_COUNTERS_EX whose size is passed in `cb`.
     let ok = unsafe {
-        GetProcessMemoryInfo(
+        K32GetProcessMemoryInfo(
             GetCurrentProcess(),
             (&mut c as *mut PROCESS_MEMORY_COUNTERS_EX).cast::<PROCESS_MEMORY_COUNTERS>(),
             c.cb,
@@ -527,7 +527,8 @@ fn from_wide(buf: &[u16]) -> String {
 mod cpu {
     use super::MemoryStats;
     use windows_sys::Win32::Foundation::FILETIME;
-    use windows_sys::Win32::System::ProcessStatus::{GetPerformanceInfo, PERFORMANCE_INFORMATION};
+    // kernel32's K32 export, not psapi's forwarder: keeps psapi.dll out of the import table.
+    use windows_sys::Win32::System::ProcessStatus::{K32GetPerformanceInfo, PERFORMANCE_INFORMATION};
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     use windows_sys::Win32::System::Threading::{ALL_PROCESSOR_GROUPS, GetActiveProcessorCount, GetSystemTimes};
 
@@ -561,7 +562,7 @@ mod cpu {
         let mut p =
             PERFORMANCE_INFORMATION { cb: std::mem::size_of::<PERFORMANCE_INFORMATION>() as u32, ..Default::default() };
         // SAFETY: `p` is writable and its size is passed.
-        (unsafe { GetPerformanceInfo(&mut p, p.cb) } != 0).then_some(p)
+        (unsafe { K32GetPerformanceInfo(&mut p, p.cb) } != 0).then_some(p)
     }
 
     /// (processes, threads, handles).

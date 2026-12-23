@@ -4,21 +4,25 @@
 //! performs no I/O, so the whole UI is unit-testable. Every dynamic value goes through
 //! [`esc`] (truncate + strip control characters + HTML-escape).
 //!
-//! Style: a bold Title Case heading, `Label: value` lines, sections separated by a blank line and
-//! plain-text buttons. Emoji appear only where they carry meaning: 🟢/🔴 (online/offline, on/off),
-//! 🟡 (in between), 🔒 (locked) and one marker on alert titles.
+//! Style: `<emoji> <b>Title Case</b>` headings (the same layout as the alerts in
+//! [`crate::notify::format`]), `Label: value` lines and sections separated by a blank line. One
+//! emoji goes in front of each screen title, each section heading of the status and performance
+//! screens, and each main-menu button; nowhere else is an emoji added for decoration. Body lines
+//! use emoji only where they carry meaning: 🟢/🔴 (online/offline, on/off), 🟡 (in between) and
+//! 🔒 (locked). Other buttons (Refresh, Back, Main Menu, Confirm/Cancel …) are plain text.
 //!
 //! Callback data scheme (all ≤ 64 bytes, see [`CallbackAction`]):
-//! `nav:<screen>` · `ft:<feature index>` · `pw:<power action>` · `act:lock|logout` ·
-//! `ts:up|down` · `cf:<nonce>` (confirm) · `cx:<nonce>` (cancel) · `um:ls` (user list) ·
-//! `um:rm:<telegram user id>` (remove a user, admins only).
+//! `nav:<screen>` · `ft:<feature index>` · `pw:<power action>` ·
+//! `act:lock|logout|screenshot|shotwake` · `ts:up|down` · `cf:<nonce>` (confirm) · `cx:<nonce>`
+//! (cancel) · `um:ls` (user list) · `um:rm:<telegram user id>` (remove a user, admins only).
 
 use super::types::{InlineKeyboardButton, InlineKeyboardMarkup};
 use crate::config::{AuthorizedUser, MAX_AUTHORIZED_USERS};
 use crate::features::{Feature, FeatureSet};
-use crate::notify::format::{esc, fmt_short_datetime, fmt_time_relative};
+use crate::notify::format::{esc, fmt_event_time, fmt_short_datetime, fmt_time_relative};
 use crate::notify::{EventDetails, NotificationKind};
 use crate::sys::perf::{DiskStats, GpuKind, MediaKind, PerfReport};
+use crate::sys::screenshot::CapturedDesktop;
 use crate::sys::{
     AcStatus, BatteryInfo, ConnectionType, InternetStatus, LOCK_VERIFY_TIMEOUT, LockReport, LockState, NetworkInfo,
     PowerAction, ServiceState, SessionInfo, SystemStatus, TailscaleOpResult, TailscaleStatus,
@@ -45,6 +49,8 @@ pub const UNKNOWN_BUTTON: &str = "Unknown button. Send /menu to open a fresh men
 pub const UNKNOWN_COMMAND: &str = "Unknown command. Send /help for the list of commands.";
 /// Reply when a Tailscale up/down is already running.
 pub const TAILSCALE_BUSY: &str = "A Tailscale operation is already running.";
+/// Reply when a screenshot is requested while another one is still being taken or sent.
+pub const SCREENSHOT_BUSY: &str = "A screenshot is already being taken.";
 /// Shown instead of running a state-changing button press that Telegram delivered from its
 /// backlog (pressed while Vigil was offline / not polling).
 pub const BACKLOG_IGNORED: &str =
@@ -131,6 +137,10 @@ pub enum CallbackAction {
     Logout,
     TailscaleUp,
     TailscaleDown,
+    /// Take a screenshot and send it as a photo.
+    Screenshot,
+    /// Wake the display, then take a screenshot (offered when the screen was black).
+    ScreenshotWake,
     /// Confirm the pending power action with this nonce.
     Confirm(String),
     /// Cancel the pending power action with this nonce.
@@ -164,6 +174,8 @@ impl CallbackAction {
             CallbackAction::Logout => "act:logout".into(),
             CallbackAction::TailscaleUp => "ts:up".into(),
             CallbackAction::TailscaleDown => "ts:down".into(),
+            CallbackAction::Screenshot => "act:screenshot".into(),
+            CallbackAction::ScreenshotWake => "act:shotwake".into(),
             CallbackAction::Confirm(n) => format!("cf:{n}"),
             CallbackAction::Cancel(n) => format!("cx:{n}"),
             CallbackAction::UsersRefresh => "um:ls".into(),
@@ -189,6 +201,8 @@ impl CallbackAction {
             "act" => match rest {
                 "lock" => Some(CallbackAction::Lock),
                 "logout" => Some(CallbackAction::Logout),
+                "screenshot" => Some(CallbackAction::Screenshot),
+                "shotwake" => Some(CallbackAction::ScreenshotWake),
                 _ => None,
             },
             "ts" => match rest {
@@ -208,8 +222,9 @@ impl CallbackAction {
     }
 
     /// Whether pressing this button changes something on the PC or in the settings (or starts
-    /// doing so, like opening a power confirmation). Such presses are refused when Telegram
-    /// delivers them from its backlog. Navigation and cancelling a confirmation are harmless.
+    /// doing so, like opening a power confirmation) or takes a screenshot. Such presses are
+    /// refused when Telegram delivers them from its backlog: a picture of the screen must not be
+    /// taken hours after the press. Navigation and cancelling a confirmation are harmless.
     pub fn changes_state(&self) -> bool {
         match self {
             CallbackAction::Nav(_) | CallbackAction::Cancel(_) | CallbackAction::UsersRefresh => false,
@@ -219,6 +234,8 @@ impl CallbackAction {
             | CallbackAction::Logout
             | CallbackAction::TailscaleUp
             | CallbackAction::TailscaleDown
+            | CallbackAction::Screenshot
+            | CallbackAction::ScreenshotWake
             | CallbackAction::Confirm(_)
             | CallbackAction::RemoveUser(_) => true,
         }
@@ -304,24 +321,26 @@ pub struct MenuView {
     pub dry_run: bool,
 }
 
-/// The main menu keyboard.
+/// The main menu keyboard: one emoji in front of every button. The screens the navigation buttons
+/// open (and the screenshot caption) carry the button's emoji on their title; the power buttons
+/// open the ⚠️ confirmation.
 pub fn main_keyboard() -> InlineKeyboardMarkup {
     use CallbackAction as A;
     InlineKeyboardMarkup::new(vec![
-        vec![nav_btn("Status", Nav::Status), nav_btn("Performance", Nav::Performance)],
-        vec![nav_btn("Network", Nav::Network), nav_btn("Battery", Nav::Battery)],
-        vec![nav_btn("Login History", Nav::History), nav_btn("Features", Nav::Features)],
-        vec![btn("Shutdown", A::Power(PowerAction::Shutdown)), btn("Restart", A::Power(PowerAction::Restart))],
-        vec![btn("Sleep", A::Power(PowerAction::Sleep)), btn("Hibernate", A::Power(PowerAction::Hibernate))],
-        vec![btn("Lock", A::Lock), btn("Log Out", A::Logout)],
-        vec![nav_btn("Tailscale", Nav::Tailscale)],
-        vec![nav_btn("Help", Nav::Help)],
+        vec![nav_btn("📊 Status", Nav::Status), nav_btn("⚡ Performance", Nav::Performance)],
+        vec![nav_btn("🌐 Network", Nav::Network), nav_btn("🔋 Battery", Nav::Battery)],
+        vec![nav_btn("📜 Login History", Nav::History), nav_btn("⚙️ Features", Nav::Features)],
+        vec![btn("🔌 Shutdown", A::Power(PowerAction::Shutdown)), btn("🔄 Restart", A::Power(PowerAction::Restart))],
+        vec![btn("💤 Sleep", A::Power(PowerAction::Sleep)), btn("🌙 Hibernate", A::Power(PowerAction::Hibernate))],
+        vec![btn("🔒 Lock", A::Lock), btn("🚪 Log Out", A::Logout)],
+        vec![nav_btn("🔗 Tailscale", Nav::Tailscale), btn("📸 Screenshot", A::Screenshot)],
+        vec![nav_btn("❓ Help", Nav::Help)],
     ])
 }
 
 pub fn main_menu(v: &MenuView) -> Screen {
     let mut s = String::with_capacity(300);
-    s.push_str("<b>Vigil Remote Control</b>\n");
+    s.push_str("🖥️ <b>Vigil Remote Control</b>\n");
     s.push_str(&format!("\nComputer: <code>{}</code>", esc(&v.computer, MAX_SHORT)));
     s.push_str("\nStatus: 🟢 Online");
     s.push_str(&format!("\nState: {}", lock_state_text(v.lock_state)));
@@ -434,7 +453,7 @@ fn vigil_line(version: &str, service_start_unix: i64, now: i64) -> String {
 pub fn status_screen(v: &StatusView) -> Screen {
     let st = &v.sys;
     let mut s = String::with_capacity(2048);
-    s.push_str("<b>System Status</b>\n");
+    s.push_str("📊 <b>System Status</b>\n");
     if v.dry_run {
         s.push('\n');
         s.push_str(dry_run_banner());
@@ -450,7 +469,7 @@ pub fn status_screen(v: &StatusView) -> Screen {
     s.push_str(&format!("\nOS: {}", esc(os, MAX_MEDIUM)));
     s.push_str(&format!("\nVigil: {}", vigil_line(&v.version, st.service_start_unix, v.now_unix)));
 
-    s.push_str("\n\n<b>Sessions</b>");
+    s.push_str("\n\n👤 <b>Sessions</b>");
     if st.sessions.is_empty() {
         s.push_str("\nNo user is signed in.");
     } else {
@@ -467,7 +486,7 @@ pub fn status_screen(v: &StatusView) -> Screen {
             s.push_str("\n\n");
             s.push_str(&perf_block(p, MAX_STATUS_VOLUMES));
         }
-        Some(Err(e)) => s.push_str(&format!("\n\n<b>Performance</b>\nUnavailable: {}", esc(e, MAX_LONG))),
+        Some(Err(e)) => s.push_str(&format!("\n\n⚡ <b>Performance</b>\nUnavailable: {}", esc(e, MAX_LONG))),
         None => {}
     }
     (s, Some(refresh_back_keyboard(Nav::Status)))
@@ -548,7 +567,7 @@ pub fn perf_block(r: &PerfReport, max_volumes: usize) -> String {
     let mut sections: Vec<String> = Vec::with_capacity(6);
     if let Some(c) = &r.cpu {
         sections.push(format!(
-            "<b>CPU: {}</b>\n├ User: {}\n├ Kernel: {}\n└ Available: {}",
+            "🧠 <b>CPU: {}</b>\n├ User: {}\n├ Kernel: {}\n└ Available: {}",
             fmt_pct(c.total_pct),
             fmt_pct(c.user_pct),
             fmt_pct(c.kernel_pct),
@@ -559,7 +578,7 @@ pub fn perf_block(r: &PerfReport, max_volumes: usize) -> String {
         let n = r.gpus.len() as f64;
         let avg = r.gpus.iter().map(|g| g.utilization_pct).sum::<f64>() / n;
         let max = r.gpus.iter().map(|g| g.utilization_pct).fold(0.0, f64::max);
-        let mut s = format!("<b>GPU</b>\n├ Average: {}\n├ Maximum: {}", fmt_pct(avg), fmt_pct(max));
+        let mut s = format!("🎮 <b>GPU</b>\n├ Average: {}\n├ Maximum: {}", fmt_pct(avg), fmt_pct(max));
         for (i, g) in r.gpus.iter().enumerate() {
             let (b, cont) = branch(i + 1 == r.gpus.len());
             s.push_str(&format!("\n{b} GPU {} · {}: {}", g.index, esc(&g.name, MAX_SHORT), fmt_pct(g.utilization_pct)));
@@ -583,7 +602,7 @@ pub fn perf_block(r: &PerfReport, max_volumes: usize) -> String {
     }
     if let Some(m) = &r.memory {
         sections.push(format!(
-            "<b>Memory: {:.0}%</b>\n├ Total: {}\n├ Used: {}\n└ Available: {}",
+            "💾 <b>Memory: {:.0}%</b>\n├ Total: {}\n├ Used: {}\n└ Available: {}",
             m.used_pct(),
             fmt_bytes(m.total),
             fmt_bytes(m.used()),
@@ -602,20 +621,20 @@ pub fn perf_block(r: &PerfReport, max_volumes: usize) -> String {
         }
     }
     if sensors.is_empty() {
-        sections.push("<b>Temperature</b>\n└ <i>No temperature sensor reported by this PC</i>".into());
+        sections.push("🌡️ <b>Temperature</b>\n└ <i>No temperature sensor reported by this PC</i>".into());
     } else {
         let avg = sensors.iter().map(|(_, t)| t).sum::<f64>() / sensors.len() as f64;
         let max = sensors.iter().map(|(_, t)| *t).fold(f64::MIN, f64::max);
         let list: Vec<String> = sensors.iter().map(|(n, t)| format!("{n} {t:.0} °C")).collect();
         sections.push(format!(
-            "<b>Temperature</b>\n├ Average: {}\n├ Maximum: {}\n└ Sensors: {}",
+            "🌡️ <b>Temperature</b>\n├ Average: {}\n├ Maximum: {}\n└ Sensors: {}",
             fmt_temp(avg),
             fmt_temp(max),
             list.join(" · ")
         ));
     }
     if !r.volumes.is_empty() {
-        let mut s = String::from("<b>Storage</b>");
+        let mut s = String::from("💽 <b>Storage</b>");
         let shown = r.volumes.len().min(max_volumes);
         let more = r.volumes.len() - shown;
         // activity and speed are per physical disk: shown once, under its first volume
@@ -661,13 +680,13 @@ pub fn perf_block(r: &PerfReport, max_volumes: usize) -> String {
         let recv: f64 = r.network.iter().map(|n| n.received_bps).sum();
         let s = if r.network.len() == 1 {
             format!(
-                "<b>Network</b> · {}\n├ Sent: {}\n└ Received: {}",
+                "🌐 <b>Network</b> · {}\n├ Sent: {}\n└ Received: {}",
                 esc(&r.network[0].name, MAX_SHORT),
                 fmt_rate(sent),
                 fmt_rate(recv)
             )
         } else {
-            let mut s = format!("<b>Network</b>\n├ Sent: {}\n├ Received: {}", fmt_rate(sent), fmt_rate(recv));
+            let mut s = format!("🌐 <b>Network</b>\n├ Sent: {}\n├ Received: {}", fmt_rate(sent), fmt_rate(recv));
             for (i, n) in r.network.iter().enumerate() {
                 let (b, _) = branch(i + 1 == r.network.len());
                 s.push_str(&format!(
@@ -686,7 +705,7 @@ pub fn perf_block(r: &PerfReport, max_volumes: usize) -> String {
 
 /// `/performance`: the live snapshot.
 pub fn performance_screen(r: &Result<PerfReport, String>, computer: &str) -> Screen {
-    let mut s = format!("<b>Live Performance</b> · <code>{}</code>\n\n", esc(computer, MAX_SHORT));
+    let mut s = format!("⚡ <b>Live Performance</b> · <code>{}</code>\n\n", esc(computer, MAX_SHORT));
     match r {
         Ok(p) => s.push_str(&perf_block(p, MAX_PERF_VOLUMES)),
         Err(e) => s.push_str(&format!("Could not measure the performance: {}", esc(e, MAX_LONG))),
@@ -733,7 +752,7 @@ fn internet_label(i: InternetStatus) -> &'static str {
 }
 
 pub fn network_screen(r: &Result<NetworkInfo, String>) -> Screen {
-    let mut s = String::from("<b>Network Status</b>\n");
+    let mut s = String::from("🌐 <b>Network Status</b>\n");
     match r {
         Ok(n) => {
             s.push_str(&format!("\nConnection: {}", connection_label(&n.connection)));
@@ -766,7 +785,7 @@ fn remaining(secs: u32) -> String {
 }
 
 pub fn battery_screen(r: &Result<BatteryInfo, String>) -> Screen {
-    let mut s = String::from("<b>Battery Status</b>\n");
+    let mut s = String::from("🔋 <b>Battery Status</b>\n");
     match r {
         Ok(b) if !b.present => s.push_str("\nNo battery detected. This PC runs on AC power."),
         Ok(b) => {
@@ -834,7 +853,7 @@ pub fn history_line(e: &EventDetails) -> String {
 
 /// `entries` newest first (callers pass `LoginHistory::recent(10)`).
 pub fn history_screen(entries: &[EventDetails]) -> Screen {
-    let mut s = String::from("<b>Login History</b>\n");
+    let mut s = String::from("📜 <b>Login History</b>\n");
     if entries.is_empty() {
         s.push_str("\n<i>No login events recorded yet.</i>");
     } else {
@@ -864,7 +883,7 @@ pub fn features_keyboard(fs: &FeatureSet) -> InlineKeyboardMarkup {
 }
 
 pub fn features_screen(fs: &FeatureSet) -> Screen {
-    let mut s = String::from("<b>Features</b>\n");
+    let mut s = String::from("⚙️ <b>Features</b>\n");
     for (f, on) in fs.iter() {
         s.push_str(&format!("\n{} {}", dot(on), f.label()));
     }
@@ -1003,7 +1022,7 @@ pub fn tailscale_keyboard(st: &TailscaleStatus) -> InlineKeyboardMarkup {
 }
 
 pub fn tailscale_screen(st: &TailscaleStatus) -> Screen {
-    let mut s = String::from("<b>Tailscale</b>\n");
+    let mut s = String::from("🔗 <b>Tailscale</b>\n");
     s.push_str(&tailscale_body(st));
     (s, Some(tailscale_keyboard(st)))
 }
@@ -1018,8 +1037,8 @@ fn tailscale_op(up: bool) -> &'static str {
 }
 
 pub fn tailscale_result(up: bool, r: &TailscaleOpResult) -> Screen {
-    let outcome = if r.success { "Completed" } else { "Failed" };
-    let mut s = format!("<b>Tailscale {} {outcome}</b>\n", tailscale_op(up));
+    let (mark, outcome) = if r.success { ("✅", "Completed") } else { ("❌", "Failed") };
+    let mut s = format!("{mark} <b>Tailscale {} {outcome}</b>\n", tailscale_op(up));
     if !r.steps.is_empty() {
         for step in r.steps.iter().take(MAX_STEPS) {
             s.push_str(&format!("\n{}", esc(step, MAX_LONG)));
@@ -1040,7 +1059,7 @@ pub fn tailscale_result(up: bool, r: &TailscaleOpResult) -> Screen {
 /// Shown when the worker could not run at all.
 pub fn tailscale_failed(up: bool, error: &str) -> Screen {
     (
-        format!("<b>Tailscale {} Failed</b>\n\n{}", tailscale_op(up), esc(error, MAX_LONG)),
+        format!("❌ <b>Tailscale {} Failed</b>\n\n{}", tailscale_op(up), esc(error, MAX_LONG)),
         Some(refresh_back_keyboard(Nav::Tailscale)),
     )
 }
@@ -1080,7 +1099,7 @@ fn chat_help(clean_after: Option<u64>) -> String {
 /// Help screen; `clean_after` describes the automatic chat cleaning (see [`chat_help`]).
 pub fn help_screen_with(confirm_secs: u64, stale_secs: u64, clean_after: Option<u64>) -> Screen {
     let s = format!(
-        "<b>Help</b>\n\
+        "❓ <b>Help</b>\n\
          \n<b>Information</b>\n\
          /menu — control panel with buttons\n\
          /status — lock state, battery, sessions and live performance\n\
@@ -1089,6 +1108,10 @@ pub fn help_screen_with(confirm_secs: u64, stale_secs: u64, clean_after: Option<
          /battery — battery status\n\
          /history — last 10 login events\n\
          /features — switch features on or off\n\
+         \n<b>Screenshot</b>\n\
+         /screenshot — photo of everything the PC display shows, also the lock screen\n\
+         /screenshot file — the same picture as a file, in full resolution\n\
+         <i>Needs the {screenshot} feature.</i>\n\
          \n<b>Power</b>\n\
          /shutdown · /restart · /sleep · /hibernate\n\
          /cancel — cancel a pending confirmation\n\
@@ -1108,16 +1131,18 @@ pub fn help_screen_with(confirm_secs: u64, stale_secs: u64, clean_after: Option<
          {chat}\n\
          \n<b>Confirmation Policy</b>\n\
          Only shutdown, restart, sleep and hibernate ask for confirmation; a confirmation expires after {confirm} \
-         and can only be confirmed by the user who asked for it. Everything else (lock, logout, Tailscale, \
-         feature switches, removing a user) runs immediately.\n\
+         and can only be confirmed by the user who asked for it. Everything else (lock, logout, screenshots, \
+         Tailscale, feature switches, removing a user) runs immediately.\n\
          \n<b>Security</b>\n\
          Only paired Telegram accounts (checked by numeric user ID) can use this bot. Everyone else is \
-         refused and reported to every paired user. Commands that change something are ignored when they are \
-         older than {stale} (for example, sent while the PC was offline). Button presses that change something \
-         are ignored when Telegram delivers them late, after Vigil was offline — press them again.",
+         refused and reported to every paired user. Commands that change something or take a screenshot are \
+         ignored when they are older than {stale} (for example, sent while the PC was offline). Button presses \
+         that change something or take a screenshot are ignored when Telegram delivers them late, after Vigil \
+         was offline — press them again.",
         power = Feature::PowerManagement.label(),
         scope = POWER_MANAGEMENT_SCOPE,
         tailscale = Feature::TailscaleManagement.label(),
+        screenshot = Feature::Screenshot.label(),
         how_to_pair = HOW_TO_PAIR,
         chat = chat_help(clean_after),
         confirm = fmt_span_words(confirm_secs),
@@ -1145,7 +1170,7 @@ fn user_line(u: &AuthorizedUser, viewer: i64) -> String {
 /// one `Remove <name>` button (`um:rm:<id>`) per OTHER user; everyone gets Refresh + Back.
 pub fn users_screen(users: &[AuthorizedUser], viewer: i64) -> Screen {
     let viewer_is_admin = users.iter().any(|u| u.id == viewer && u.role.is_admin());
-    let mut s = format!("<b>Telegram Users</b> ({} of {MAX_AUTHORIZED_USERS})\n", users.len());
+    let mut s = format!("👥 <b>Telegram Users</b> ({} of {MAX_AUTHORIZED_USERS})\n", users.len());
     if users.is_empty() {
         s.push_str("\n<i>Nobody is paired.</i>");
     }
@@ -1174,7 +1199,7 @@ pub fn users_screen(users: &[AuthorizedUser], viewer: i64) -> Screen {
 /// Reply to a successful pairing.
 pub fn paired_screen(computer: &str) -> Screen {
     (
-        format!("<b>Pairing Complete</b>\nPaired with {}. Send /menu to start.", esc(computer, MAX_SHORT)),
+        format!("✅ <b>Pairing Complete</b>\nPaired with {}. Send /menu to start.", esc(computer, MAX_SHORT)),
         Some(menu_keyboard()),
     )
 }
@@ -1247,7 +1272,7 @@ pub fn power_result(
             };
             (s, None)
         }
-        Err(e) => (format!("<b>{} Failed</b>\n{}", action.label(), esc(e, MAX_LONG)), Some(menu_keyboard())),
+        Err(e) => (format!("❌ <b>{} Failed</b>\n{}", action.label(), esc(e, MAX_LONG)), Some(menu_keyboard())),
     }
 }
 
@@ -1304,7 +1329,7 @@ pub fn lock_result(r: &Result<LockReport, String>) -> Screen {
             lock_state_text(rep.state),
             esc(&rep.message, MAX_LONG)
         ),
-        Err(e) => format!("<b>Lock Failed</b>\n\n{}", esc(e, MAX_LONG)),
+        Err(e) => format!("❌ <b>Lock Failed</b>\n\n{}", esc(e, MAX_LONG)),
     };
     (s, Some(menu_keyboard()))
 }
@@ -1312,8 +1337,96 @@ pub fn lock_result(r: &Result<LockReport, String>) -> Screen {
 pub fn logout_result(r: &Result<String, String>) -> Screen {
     match r {
         Ok(msg) => (format!("<b>Log Out</b>\n{}", esc(msg, MAX_LONG)), Some(menu_keyboard())),
-        Err(e) => (format!("<b>Log Out Failed</b>\n{}", esc(e, MAX_LONG)), Some(menu_keyboard())),
+        Err(e) => (format!("❌ <b>Log Out Failed</b>\n{}", esc(e, MAX_LONG)), Some(menu_keyboard())),
     }
+}
+
+// ───────────────────────────── screenshot ─────────────────────────────
+
+/// What the caption of a screenshot shows.
+#[derive(Clone, Debug)]
+pub struct ScreenshotView {
+    pub computer: String,
+    /// Size of the picture in physical pixels (every monitor in one image).
+    pub width: u32,
+    pub height: u32,
+    pub monitors: u32,
+    /// The desktop that was showing (the lock and sign-in screens are captured too).
+    pub desktop: CapturedDesktop,
+    pub lock_state: LockState,
+    pub taken_unix: i64,
+}
+
+/// The photo caption: the heading with the computer, then `Screen:` (` · N monitors` only when
+/// there is more than one), `Showing:` (only when it is not the normal desktop), `State:` and
+/// `Taken:`.
+pub fn screenshot_caption(v: &ScreenshotView) -> String {
+    let mut s = String::with_capacity(200);
+    s.push_str("📸 <b>Screenshot</b>");
+    if !v.computer.trim().is_empty() {
+        s.push_str(&format!(" · <code>{}</code>", esc(&v.computer, MAX_SHORT)));
+    }
+    s.push_str(&format!("\n\nScreen: {} × {}", v.width, v.height));
+    if v.monitors > 1 {
+        s.push_str(&format!(" · {} monitors", v.monitors));
+    }
+    if v.desktop != CapturedDesktop::Desktop {
+        s.push_str(&format!("\nShowing: {}", v.desktop.label()));
+    }
+    s.push_str(&format!("\nState: {}", lock_state_text(v.lock_state)));
+    s.push_str(&format!("\nTaken: {}", fmt_event_time(v.taken_unix)));
+    s
+}
+
+/// `screenshot-20261223-143025.jpg` (local time): the file name shown for a screenshot sent as a
+/// file.
+pub fn screenshot_file_name(taken_unix: i64) -> String {
+    let t = crate::util::time::to_local(taken_unix);
+    format!("screenshot-{:04}{:02}{:02}-{:02}{:02}{:02}.jpg", t.year, t.month, t.day, t.hour, t.minute, t.second)
+}
+
+/// `[New Screenshot] [Main Menu]` under a screenshot.
+pub fn screenshot_keyboard() -> InlineKeyboardMarkup {
+    InlineKeyboardMarkup::new(vec![vec![
+        btn("New Screenshot", CallbackAction::Screenshot),
+        nav_btn("Main Menu", Nav::Main),
+    ]])
+}
+
+/// No screenshot was taken, or it could not be sent (`reason` is a complete sentence).
+pub fn screenshot_failed(reason: &str) -> Screen {
+    let kb = InlineKeyboardMarkup::new(vec![vec![
+        btn("Try Again", CallbackAction::Screenshot),
+        nav_btn("Main Menu", Nav::Main),
+    ]]);
+    (format!("❌ <b>Screenshot Failed</b>\n\nReason: {}", esc(reason, MAX_LONG)), Some(kb))
+}
+
+/// Every captured pixel was black (`detail` says why that can happen): offer a retry that wakes
+/// the display first. Waking is visible at the PC, so it is never done without being asked.
+pub fn screenshot_black(detail: &str) -> Screen {
+    let kb = InlineKeyboardMarkup::new(vec![
+        vec![btn("Wake Display and Retry", CallbackAction::ScreenshotWake)],
+        vec![nav_btn("Main Menu", Nav::Main)],
+    ]);
+    (
+        format!(
+            "<b>Screen Is Black</b>\n\n{}\n\n<i>Wake Display and Retry switches the display on before the \
+             capture; anyone at the PC will notice.</i>",
+            esc(detail, MAX_LONG)
+        ),
+        Some(kb),
+    )
+}
+
+/// `/screenshot` with an unknown argument.
+pub fn screenshot_usage() -> Screen {
+    (
+        "Usage: <code>/screenshot</code> for a photo, or <code>/screenshot file</code> for the picture as a file \
+         in full resolution."
+            .into(),
+        None,
+    )
 }
 
 // ───────────────────────────── misc ─────────────────────────────
@@ -1331,7 +1444,8 @@ pub fn stale_text(command: &str, sent_unix: i64, now_unix: i64, stale_secs: u64)
 /// Replaces the message of a state-changing button press that was delivered from Telegram's
 /// backlog ([`BACKLOG_IGNORED`]). The keyboard offers the same button again so the user can
 /// repeat the press: the features toggles (with their current state) for `ft:*`, the Tailscale
-/// screen for `ts:*`, the user list for `um:rm:*`, the main menu for everything else.
+/// screen for `ts:*`, the user list for `um:rm:*`, the wake-and-retry button for
+/// `act:shotwake`, the main menu (which has a Screenshot button) for everything else.
 pub fn backlog_ignored_screen(action: &CallbackAction, features: &FeatureSet) -> Screen {
     let kb = match action {
         CallbackAction::ToggleFeature(_) => features_keyboard(features),
@@ -1342,6 +1456,10 @@ pub fn backlog_ignored_screen(action: &CallbackAction, features: &FeatureSet) ->
             btn("Users", CallbackAction::UsersRefresh),
             nav_btn("Back", Nav::Main),
         ]]),
+        CallbackAction::ScreenshotWake => InlineKeyboardMarkup::new(vec![
+            vec![btn("Wake Display and Retry", CallbackAction::ScreenshotWake)],
+            vec![nav_btn("Back", Nav::Main)],
+        ]),
         _ => main_keyboard(),
     };
     (BACKLOG_IGNORED.to_string(), Some(kb))
@@ -1367,6 +1485,76 @@ mod tests {
         s.1.as_ref().map(|k| k.callback_datas()).unwrap_or_default()
     }
 
+    /// The main-menu buttons, row by row.
+    const MAIN_MENU_BUTTONS: [&str; 15] = [
+        "📊 Status",
+        "⚡ Performance",
+        "🌐 Network",
+        "🔋 Battery",
+        "📜 Login History",
+        "⚙️ Features",
+        "🔌 Shutdown",
+        "🔄 Restart",
+        "💤 Sleep",
+        "🌙 Hibernate",
+        "🔒 Lock",
+        "🚪 Log Out",
+        "🔗 Tailscale",
+        "📸 Screenshot",
+        "❓ Help",
+    ];
+
+    /// The emoji in `s` (variation selectors are not counted): the emoji blocks, the emoji among
+    /// the arrows, geometric shapes and punctuation (▶ ◀ ▪ ◻ ↔ ↩ ⤴ ‼ ⁉ 〰 〽 ㊗ ㊙ …), and any
+    /// character followed by U+FE0F. The plain arrows `↑`/`↓`, box-drawing characters and
+    /// punctuation such as `·`, `•`, `…`, `—`, `×` and `°` are not emoji.
+    fn emoji_in(s: &str) -> Vec<char> {
+        let chars: Vec<char> = s.chars().collect();
+        chars
+            .iter()
+            .enumerate()
+            .filter(|&(i, &c)| {
+                c != '\u{FE0F}'
+                    && (chars.get(i + 1) == Some(&'\u{FE0F}')
+                        || matches!(
+                            u32::from(c),
+                            0x203C
+                                | 0x2049
+                                | 0x2139
+                                | 0x2194..=0x2199
+                                | 0x21A9..=0x21AA
+                                | 0x2300..=0x23FF
+                                | 0x25AA..=0x25AB
+                                | 0x25B6
+                                | 0x25C0
+                                | 0x25FB..=0x25FE
+                                | 0x2600..=0x27BF
+                                | 0x2934..=0x2935
+                                | 0x2B00..=0x2BFF
+                                | 0x3030
+                                | 0x303D
+                                | 0x3297
+                                | 0x3299
+                                | 0x1F000..=0x1FAFF
+                        ))
+            })
+            .map(|(_, &c)| c)
+            .collect()
+    }
+
+    #[test]
+    fn emoji_in_finds_text_default_emoji() {
+        for s in ["▶️ Up", "◀️ Back", "↩️ Back", "↪️", "↔️", "▪️", "◼️", "◽", "⤴️", "‼️", "⁉️", "〰️", "〽️", "㊗️", "㊙️"]
+        {
+            assert_eq!(emoji_in(s).len(), 1, "{s:?}");
+        }
+        // a character followed by U+FE0F is shown as an emoji
+        assert_eq!(emoji_in("©\u{FE0F} 1\u{FE0F}\u{20E3}"), vec!['©', '1']);
+        for s in ["↑ 1 KB/s · ↓ 2 KB/s", "├ Used: 5 GB", "└ 45°C", "a — b … c × d • e"] {
+            assert!(emoji_in(s).is_empty(), "{s:?}");
+        }
+    }
+
     fn ts_full() -> TailscaleStatus {
         TailscaleStatus {
             installed: true,
@@ -1390,6 +1578,8 @@ mod tests {
             CallbackAction::Logout,
             CallbackAction::TailscaleUp,
             CallbackAction::TailscaleDown,
+            CallbackAction::Screenshot,
+            CallbackAction::ScreenshotWake,
             CallbackAction::Confirm("0123456789abcdef0123456789abcdef".into()),
             CallbackAction::Cancel("0123456789abcdef0123456789abcdef".into()),
             CallbackAction::UsersRefresh,
@@ -1414,13 +1604,17 @@ mod tests {
             "nav:",
             "nav:xyz",
             "ft:",
-            "ft:10",
+            "ft:11",
             "ft:99",
             "ft:-1",
             "ft:01x",
             "ft:+1",
             "pw:reboot",
             "act:shutdown",
+            "act:shot",
+            "act:SCREENSHOT",
+            "act:screenshot:x",
+            "act:wake",
             "ts:restart",
             "cf:",
             "cf:XYZ",
@@ -1462,7 +1656,7 @@ mod tests {
         let (s, kb) = main_menu(&v);
         assert_eq!(
             s,
-            "<b>Vigil Remote Control</b>\n\nComputer: <code>MY-PC</code>\nStatus: 🟢 Online\nState: 🔒 Locked\n\
+            "🖥️ <b>Vigil Remote Control</b>\n\nComputer: <code>MY-PC</code>\nStatus: 🟢 Online\nState: 🔒 Locked\n\
              Uptime: 3h 12m"
         );
         for gone in ["Login monitor", "SSH", "Queued", "━", "Service:"] {
@@ -1491,31 +1685,13 @@ mod tests {
                 vec!["pw:shutdown", "pw:restart"],
                 vec!["pw:sleep", "pw:hibernate"],
                 vec!["act:lock", "act:logout"],
-                vec!["nav:ts"],
+                vec!["nav:ts", "act:screenshot"],
                 vec!["nav:help"],
             ]
         );
-        // plain-text buttons
+        // one emoji in front of every button
         let texts: Vec<&str> = kb.inline_keyboard.iter().flatten().map(|b| b.text.as_str()).collect();
-        assert_eq!(
-            texts,
-            vec![
-                "Status",
-                "Performance",
-                "Network",
-                "Battery",
-                "Login History",
-                "Features",
-                "Shutdown",
-                "Restart",
-                "Sleep",
-                "Hibernate",
-                "Lock",
-                "Log Out",
-                "Tailscale",
-                "Help"
-            ]
-        );
+        assert_eq!(texts, MAIN_MENU_BUTTONS);
         let (s, _) = main_menu(&MenuView { dry_run: true, computer: "<x>".into(), ..v });
         assert!(s.contains("Dry-run mode"));
         assert!(s.contains("<code>&lt;x&gt;</code>"));
@@ -1533,7 +1709,7 @@ mod tests {
         let (s, kb) = network_screen(&Ok(n.clone()));
         assert_eq!(
             s,
-            "<b>Network Status</b>\n\nConnection: Wi-Fi\nSSID: MyHomeWiFi\nIP Address: 192.168.1.105\n\
+            "🌐 <b>Network Status</b>\n\nConnection: Wi-Fi\nSSID: MyHomeWiFi\nIP Address: 192.168.1.105\n\
              Internet: 🟢 Connected"
         );
         assert_eq!(kb.unwrap().callback_datas(), vec!["nav:net", "nav:main"]);
@@ -1569,7 +1745,7 @@ mod tests {
             ..Default::default()
         };
         let (s, _) = battery_screen(&Ok(b.clone()));
-        assert_eq!(s, "<b>Battery Status</b>\n\nCharge: 85%\nStatus: Charging\nPower: AC connected");
+        assert_eq!(s, "🔋 <b>Battery Status</b>\n\nCharge: 85%\nStatus: Charging\nPower: AC connected");
         let (s, _) = battery_screen(&Ok(BatteryInfo { full: true, charging: false, ..b.clone() }));
         assert!(s.contains("Status: Fully charged"));
         let dis = BatteryInfo {
@@ -1585,7 +1761,7 @@ mod tests {
             "{s}"
         );
         let (s, _) = battery_screen(&Ok(BatteryInfo { present: false, ..b }));
-        assert_eq!(s, "<b>Battery Status</b>\n\nNo battery detected. This PC runs on AC power.");
+        assert_eq!(s, "🔋 <b>Battery Status</b>\n\nNo battery detected. This PC runs on AC power.");
         let (s, _) = battery_screen(&Err("no <access>".into()));
         assert!(s.contains("\nCould not read the battery status: no &lt;access&gt;"), "{s}");
     }
@@ -1611,7 +1787,7 @@ mod tests {
         assert!(history_line(&evil).contains("&lt;b&gt;evil&amp;"));
 
         let (s, kb) = history_screen(&[]);
-        assert!(s.starts_with("<b>Login History</b>\n"), "{s}");
+        assert!(s.starts_with("📜 <b>Login History</b>\n"), "{s}");
         assert!(s.contains("No login events"));
         assert_eq!(kb.unwrap().callback_datas(), vec!["nav:hist", "nav:main"]);
         let many: Vec<EventDetails> = (0..10).map(|_| EventDetails { user: "u".repeat(500), ..base.clone() }).collect();
@@ -1623,17 +1799,24 @@ mod tests {
     fn features_layout() {
         let fs = FeatureSet::default();
         let (s, kb) = features_screen(&fs);
-        assert!(s.starts_with("<b>Features</b>\n"), "{s}");
+        assert!(s.starts_with("⚙️ <b>Features</b>\n"), "{s}");
         assert!(s.contains("\n🟢 Windows Login Monitoring"));
         assert!(s.contains("\n🔴 Failed Login Notifications"));
         let kb = kb.unwrap();
-        assert_eq!(kb.inline_keyboard.len(), 6); // 9 toggles in rows of 2 + back
-        assert!(kb.inline_keyboard[..5].iter().all(|r| r.len() <= 2));
+        assert_eq!(kb.inline_keyboard.len(), 7); // 11 toggles in rows of 2 + back
+        assert!(kb.inline_keyboard[..6].iter().all(|r| r.len() <= 2));
         assert_eq!(kb.inline_keyboard[0][0].text, "🟢 Login Monitor");
         assert_eq!(kb.inline_keyboard[1][1].text, "🔴 Failed Logins");
         assert_eq!(kb.inline_keyboard[0][0].callback_data.as_deref(), Some("ft:0"));
-        assert_eq!(kb.inline_keyboard[5][0].callback_data.as_deref(), Some("nav:main"));
-        assert_eq!(kb.inline_keyboard[5][0].text, "Back");
+        // the newest feature comes last, so the older callback indexes keep their meaning
+        assert_eq!(
+            kb.inline_keyboard[5],
+            vec![btn("🟢 Screenshot", CallbackAction::ToggleFeature(Feature::Screenshot))]
+        );
+        assert_eq!(kb.inline_keyboard[5][0].callback_data.as_deref(), Some("ft:10"));
+        assert!(s.contains("\n🟢 Screenshot\n"), "{s}");
+        assert_eq!(kb.inline_keyboard[6][0].callback_data.as_deref(), Some("nav:main"));
+        assert_eq!(kb.inline_keyboard[6][0].text, "Back");
         assert_eq!(feature_toggled_text(Feature::SshMonitoring, false), "SSH Monitoring disabled");
     }
 
@@ -1650,7 +1833,7 @@ mod tests {
     fn tailscale_screens() {
         let st = TailscaleStatus { app_running: true, ..ts_full() };
         let (s, kb) = tailscale_screen(&st);
-        assert!(s.starts_with("<b>Tailscale</b>\n\nInstalled: Yes (v1.104.6)\n"), "{s}");
+        assert!(s.starts_with("🔗 <b>Tailscale</b>\n\nInstalled: Yes (v1.104.6)\n"), "{s}");
         // the App line sits right below the Service line, above the connection line
         assert!(s.contains("\nService: Running\nApp: 🟢 Running\nConnection: 🟢 Connected"), "{s}");
         assert!(s.contains("Tailscale IP: <code>100.64.0.5</code>"));
@@ -1696,7 +1879,7 @@ mod tests {
             error: None,
         };
         let (s, kb) = tailscale_result(true, &r);
-        assert!(s.starts_with("<b>Tailscale Up Completed</b>\n"), "{s}");
+        assert!(s.starts_with("✅ <b>Tailscale Up Completed</b>\n"), "{s}");
         assert!(s.contains("\n<b>Current Status</b>\nInstalled: Yes"), "{s}");
         assert!(s.contains("\n✅ Service started\n✅ tailscale up: Success.\n"));
         assert!(s.contains("\nApp: 🟢 Running\nConnection: 🟢 Connected"), "{s}");
@@ -1718,9 +1901,9 @@ mod tests {
         );
         let failed = TailscaleOpResult { success: false, error: Some("boom".into()), ..r };
         let (s, _) = tailscale_result(false, &failed);
-        assert!(s.starts_with("<b>Tailscale Down Failed</b>"));
+        assert!(s.starts_with("❌ <b>Tailscale Down Failed</b>"));
         assert!(s.contains("\nError: boom\n"), "{s}");
-        assert_eq!(tailscale_failed(true, "no <thread>").0, "<b>Tailscale Up Failed</b>\n\nno &lt;thread&gt;");
+        assert_eq!(tailscale_failed(true, "no <thread>").0, "❌ <b>Tailscale Up Failed</b>\n\nno &lt;thread&gt;");
         assert!(tailscale_usage().0.starts_with("Usage: <code>/tailscale</code>"));
     }
 
@@ -1797,7 +1980,7 @@ mod tests {
             error: None,
         };
         let (s, _) = tailscale_result(false, &r);
-        assert!(s.starts_with("<b>Tailscale Down Completed</b>"));
+        assert!(s.starts_with("✅ <b>Tailscale Down Completed</b>"));
         assert!(s.contains("\n✅ Tailscale app closed\n"), "{s}");
         assert!(
             s.contains("\nService: Stopped\nApp: Not running\nConnection: 🔴 Disconnected (Tailscale service stopped)"),
@@ -1822,6 +2005,8 @@ mod tests {
             CallbackAction::Logout,
             CallbackAction::TailscaleUp,
             CallbackAction::TailscaleDown,
+            CallbackAction::Screenshot,
+            CallbackAction::ScreenshotWake,
             CallbackAction::Confirm(nonce.clone()),
             CallbackAction::RemoveUser(5),
         ];
@@ -1834,6 +2019,8 @@ mod tests {
         assert_eq!(CallbackAction::Confirm(nonce.clone()).log_label(), "cf:…");
         assert_eq!(CallbackAction::Cancel(nonce).log_label(), "cx:…");
         assert_eq!(CallbackAction::Lock.log_label(), "act:lock");
+        assert_eq!(CallbackAction::Screenshot.log_label(), "act:screenshot");
+        assert_eq!(CallbackAction::ScreenshotWake.log_label(), "act:shotwake");
         assert_eq!(CallbackAction::ToggleFeature(Feature::SshMonitoring).log_label(), "ft:1");
     }
 
@@ -1849,6 +2036,8 @@ mod tests {
             (CallbackAction::TailscaleUp, "nav:ts"),
             (CallbackAction::TailscaleDown, "nav:ts"),
             (CallbackAction::RemoveUser(5), "um:ls"),
+            (CallbackAction::Screenshot, "act:screenshot"),
+            (CallbackAction::ScreenshotWake, "act:shotwake"),
         ];
         for (action, retry) in cases {
             let sc = backlog_ignored_screen(&action, &fs);
@@ -1906,7 +2095,7 @@ mod tests {
     fn users_screen_lists_everyone_and_gives_admins_remove_buttons() {
         let list = users();
         let (s, kb) = users_screen(&list, 123_456_789);
-        assert!(s.starts_with("<b>Telegram Users</b> (3 of 20)\n"), "{s}");
+        assert!(s.starts_with("👥 <b>Telegram Users</b> (3 of 20)\n"), "{s}");
         let date = crate::util::time::fmt_date(T);
         assert!(
             s.contains(&format!("• <b>@alice</b> · <code>123456789</code> · Admin · added {date} <i>(you)</i>")),
@@ -1938,7 +2127,7 @@ mod tests {
     #[test]
     fn pairing_texts() {
         let (s, kb) = paired_screen("MY-PC");
-        assert_eq!(s, "<b>Pairing Complete</b>\nPaired with MY-PC. Send /menu to start.");
+        assert_eq!(s, "✅ <b>Pairing Complete</b>\nPaired with MY-PC. Send /menu to start.");
         let kb = kb.unwrap();
         assert_eq!(kb.callback_datas(), vec!["nav:main"]);
         assert_eq!(kb.inline_keyboard[0][0].text, "Main Menu");
@@ -1962,7 +2151,15 @@ mod tests {
         assert!(help.contains("<i>Needs the Tailscale Management feature.</i>"), "{help}");
         assert!(help.contains("older than 5 minutes"));
         assert!(help.contains("expires after 1 minute"));
-        assert!(help.contains("Button presses that change something are ignored when Telegram delivers them late"));
+        assert!(help.contains(
+            "Button presses that change something or take a screenshot are ignored when Telegram delivers them late"
+        ));
+        assert!(help.contains("Commands that change something or take a screenshot are ignored when they are older"));
+        // screenshots run at once, need their feature, and the command list matches bot.rs
+        assert!(help.contains("Everything else (lock, logout, screenshots, Tailscale, feature switches"), "{help}");
+        assert!(help.contains("\n<b>Screenshot</b>\n/screenshot — "), "{help}");
+        assert!(help.contains("\n/screenshot file — the same picture as a file, in full resolution\n"), "{help}");
+        assert!(help.contains("<i>Needs the Screenshot feature.</i>"), "{help}");
         let (features, _) = features_screen(&FeatureSet::default());
         assert!(features.contains("Power Management covers shutdown, restart, sleep, hibernate, lock and logout."));
         // DRY-RUN simulates power, lock, logout and Tailscale up/down (sys::RealSystem)
@@ -1999,7 +2196,7 @@ mod tests {
         );
         assert_eq!(
             power_result(PowerAction::Shutdown, "MY-PC", 5, &Err("no <privilege>".into()), false).0,
-            "<b>Shutdown Failed</b>\nno &lt;privilege&gt;"
+            "❌ <b>Shutdown Failed</b>\nno &lt;privilege&gt;"
         );
         let (s, _) = power_result(PowerAction::Restart, "P", 5, &Ok("DRY-RUN: Restart was simulated".into()), true);
         assert!(s.contains("DRY-RUN: Restart was simulated"));
@@ -2078,20 +2275,20 @@ mod tests {
         let (s, kb) = status_screen(&status_view());
         assert_eq!(
             s,
-            "<b>System Status</b>\n\
+            "📊 <b>System Status</b>\n\
              \nComputer: <code>MY-PC</code>\
              \nState: 🔒 Locked\
              \nBattery: 85% · Charging\
              \nUptime: 1h 0m\
              \nOS: Windows 11 Pro 25H2 (26200)\
              \nVigil: v1.0.0 · running for 1m 0s\
-             \n\n<b>Sessions</b>\
+             \n\n👤 <b>Sessions</b>\
              \n• alice · Console · Active · 🔒 Locked\
              \n• &lt;bob&gt; · RDP · Disconnected · from 10.0.0.2"
         );
         assert_eq!(kb.unwrap().callback_datas(), vec!["nav:status", "nav:main"]);
         let (dry, _) = status_screen(&StatusView { dry_run: true, ..status_view() });
-        assert!(dry.starts_with(&format!("<b>System Status</b>\n\n{}\n\nComputer:", dry_run_banner())), "{dry}");
+        assert!(dry.starts_with(&format!("📊 <b>System Status</b>\n\n{}\n\nComputer:", dry_run_banner())), "{dry}");
     }
 
     /// The service internals, the monitors and the alert queue are no longer on the screen.
@@ -2170,7 +2367,7 @@ mod tests {
         };
         let (s, _) = status_screen(&empty);
         assert!(s.contains("\nState: No user signed in\n"), "{s}");
-        assert!(s.contains("<b>Sessions</b>\nNo user is signed in."), "{s}");
+        assert!(s.contains("\n\n👤 <b>Sessions</b>\nNo user is signed in."), "{s}");
         // an active, unlocked session says so; an unknown lock state is left out
         let unlocked = SessionInfo {
             user: "alice".into(),
@@ -2205,6 +2402,11 @@ mod tests {
             lock_result(&Err("x".into())),
             logout_result(&Err("x".into())),
             power_cancelled(PowerAction::Sleep),
+            screenshot_failed("x"),
+            screenshot_black("x"),
+            screenshot_usage(),
+            (screenshot_caption(&shot_view()), Some(screenshot_keyboard())),
+            backlog_ignored_screen(&CallbackAction::ScreenshotWake, &FeatureSet::default()),
         ];
         for sc in &screens {
             for d in datas(sc) {
@@ -2303,28 +2505,28 @@ mod tests {
     #[test]
     fn performance_screen_layout() {
         let (s, kb) = performance_screen(&Ok(sample_perf()), "MY-PC");
-        assert!(s.starts_with("<b>Live Performance</b> · <code>MY-PC</code>\n\n<b>CPU: 16.5%</b>\n"), "{s}");
+        assert!(s.starts_with("⚡ <b>Live Performance</b> · <code>MY-PC</code>\n\n🧠 <b>CPU: 16.5%</b>\n"), "{s}");
         for line in [
-            "<b>CPU: 16.5%</b>",
+            "🧠 <b>CPU: 16.5%</b>",
             "├ User: 9.6%",
             "├ Kernel: 6.9%",
             "└ Available: 83.5%",
-            "<b>GPU</b>",
+            "🎮 <b>GPU</b>",
             "├ Average: 1.6%",
             "├ Maximum: 3.2%",
             "├ GPU 0 · Example &lt;iGPU&gt;: 3.2% (3D)",
             "│  └ Shared memory in use: 256.0 MB",
             "└ GPU 1 · Example dGPU: 0.0% · 49 °C",
             "   └ Dedicated memory: 512.0 MB / 6.00 GB",
-            "<b>Memory: 44%</b>",
+            "💾 <b>Memory: 44%</b>",
             "├ Total: 32.00 GB",
             "├ Used: 14.00 GB",
             "└ Available: 18.00 GB",
-            "<b>Temperature</b>",
+            "🌡️ <b>Temperature</b>",
             "├ Average: 62.0 °C (143.6 °F)",
             "├ Maximum: 75.0 °C (167.0 °F)",
             "└ Sensors: Thermal zone 75 °C · GPU 1 49 °C",
-            "<b>Storage</b>",
+            "💽 <b>Storage</b>",
             "├ <b>C:</b> System · 86.2%",
             "│  ├ Used: 862 B",
             "│  ├ Available: 138 B",
@@ -2333,22 +2535,34 @@ mod tests {
             "└ <b>D:</b> · 74.5%",
             "   ├ Used: 745 B",
             "   └ Available: 255 B",
-            "<b>Network</b> · Wi-Fi",
+            "🌐 <b>Network</b> · Wi-Fi",
             "├ Sent: 16.4 KB/s",
             "└ Received: 645 B/s",
         ] {
             assert!(s.lines().any(|l| l == line), "missing line {line:?} in\n{s}");
         }
         // sections are separated by one blank line; nothing follows the network section
-        assert!(s.contains("└ Available: 83.5%\n\n<b>GPU</b>\n"), "{s}");
-        assert!(s.contains("\n\n<b>Memory: 44%</b>\n"), "{s}");
+        assert!(s.contains("└ Available: 83.5%\n\n🎮 <b>GPU</b>\n"), "{s}");
+        assert!(s.contains("\n\n💾 <b>Memory: 44%</b>\n"), "{s}");
         assert!(s.ends_with("└ Received: 645 B/s"), "{s}");
-        // no measurement footnote and no decorative emoji
-        for gone in
-            ["⏱", "Measured over", "sampler", "now closed", "service ", "🧠", "🎮", "🧮", "🌡", "💽", "🌐", "📈", "━"]
-        {
+        // no measurement footnote and no rules
+        for gone in ["⏱", "Measured over", "sampler", "now closed", "service ", "📈", "━"] {
             assert!(!s.contains(gone), "{gone:?} in\n{s}");
         }
+        // one emoji on the title and on each section heading, none anywhere else
+        let with_emoji: Vec<&str> = s.lines().filter(|l| !emoji_in(l).is_empty()).collect();
+        assert_eq!(
+            with_emoji,
+            vec![
+                "⚡ <b>Live Performance</b> · <code>MY-PC</code>",
+                "🧠 <b>CPU: 16.5%</b>",
+                "🎮 <b>GPU</b>",
+                "💾 <b>Memory: 44%</b>",
+                "🌡️ <b>Temperature</b>",
+                "💽 <b>Storage</b>",
+                "🌐 <b>Network</b> · Wi-Fi",
+            ]
+        );
         assert!(s.len() < 4096);
         let kb = kb.unwrap();
         let data: Vec<&str> = kb.inline_keyboard.iter().flatten().filter_map(|b| b.callback_data.as_deref()).collect();
@@ -2361,7 +2575,7 @@ mod tests {
     fn performance_degrades_per_section() {
         // nothing measurable: only the temperature line explains itself; sampler notes are not shown
         let s = perf_block(&PerfReport { notes: vec!["GPU: no adapters".into()], ..Default::default() }, 10);
-        assert_eq!(s, "<b>Temperature</b>\n└ <i>No temperature sensor reported by this PC</i>");
+        assert_eq!(s, "🌡️ <b>Temperature</b>\n└ <i>No temperature sensor reported by this PC</i>");
         // many drives: the list is capped and the rest counted
         let mut r = sample_perf();
         r.volumes = (0..12)
@@ -2377,7 +2591,7 @@ mod tests {
         // several network adapters: totals plus one line each
         r.network.push(crate::sys::perf::NetStats { name: "Ethernet".into(), sent_bps: 1024.0, ..Default::default() });
         let s = perf_block(&r, 6);
-        assert!(s.ends_with("\n\n<b>Network</b>\n├ Sent: 17.4 KB/s\n├ Received: 645 B/s\n├ Wi-Fi: ↑ 16.4 KB/s · ↓ 645 B/s\n└ Ethernet: ↑ 1.00 KB/s · ↓ 0 B/s"), "{s}");
+        assert!(s.ends_with("\n\n🌐 <b>Network</b>\n├ Sent: 17.4 KB/s\n├ Received: 645 B/s\n├ Wi-Fi: ↑ 16.4 KB/s · ↓ 645 B/s\n└ Ethernet: ↑ 1.00 KB/s · ↓ 0 B/s"), "{s}");
     }
 
     #[test]
@@ -2385,14 +2599,14 @@ mod tests {
         let base = StatusView { performance: Some(Ok(sample_perf())), ..status_view() };
         let (s, _) = status_screen(&base);
         let state = s.find("\nState: 🔒 Locked").expect("state line");
-        let sessions = s.find("<b>Sessions</b>").unwrap();
-        let cpu = s.find("\n\n<b>CPU: 16.5%</b>\n").expect("performance block");
+        let sessions = s.find("\n\n👤 <b>Sessions</b>\n").unwrap();
+        let cpu = s.find("\n\n🧠 <b>CPU: 16.5%</b>\n").expect("performance block");
         assert!(state < sessions && sessions < cpu, "state, sessions, then live performance:\n{s}");
         assert!(s.chars().count() < 4096);
         let (off, _) = status_screen(&StatusView { performance: None, ..base.clone() });
         assert!(!off.contains("CPU:"), "feature off: no block");
         let (err, _) = status_screen(&StatusView { performance: Some(Err("timeout <x>".into())), ..base });
-        assert!(err.ends_with("\n\n<b>Performance</b>\nUnavailable: timeout &lt;x&gt;"), "{err}");
+        assert!(err.ends_with("\n\n⚡ <b>Performance</b>\nUnavailable: timeout &lt;x&gt;"), "{err}");
     }
 
     #[test]
@@ -2426,71 +2640,301 @@ mod tests {
              <i>DRY-RUN: would lock 1 active session(s).</i>"
         );
         let (s, _) = lock_result(&Err("No user is logged in — nothing to <lock>.".into()));
-        assert_eq!(s, "<b>Lock Failed</b>\n\nNo user is logged in — nothing to &lt;lock&gt;.");
+        assert_eq!(s, "❌ <b>Lock Failed</b>\n\nNo user is logged in — nothing to &lt;lock&gt;.");
         assert_eq!(
             logout_result(&Ok("Logged off alice (session 1).".into())).0,
             "<b>Log Out</b>\nLogged off alice (session 1)."
         );
-        assert_eq!(logout_result(&Err("x".into())).0, "<b>Log Out Failed</b>\nx");
+        assert_eq!(logout_result(&Err("x".into())).0, "❌ <b>Log Out Failed</b>\nx");
     }
 
-    /// The help and every screen are plain: no "(immediate)" / "(asks for confirmation)" notes,
-    /// no decorative emoji on headings or buttons, no ━ rules.
+    fn shot_view() -> ScreenshotView {
+        ScreenshotView {
+            computer: "MY-PC".into(),
+            width: 1920,
+            height: 1080,
+            monitors: 1,
+            desktop: CapturedDesktop::Desktop,
+            lock_state: LockState::Unlocked,
+            taken_unix: T,
+        }
+    }
+
     #[test]
-    fn screens_are_plain() {
-        let (help, _) = help_screen_with(60, 300, Some(600));
-        assert!(!help.contains("(immediate)") && !help.contains("(asks for confirmation)"), "{help}");
-        assert!(help.starts_with("<b>Help</b>\n"), "{help}");
-        assert!(help.contains("\n<b>Power</b>\n/shutdown · /restart · /sleep · /hibernate\n"), "{help}");
-        assert!(help.contains("\n<b>Session</b>\n/lock — lock the PC\n"), "{help}");
-        let screens = vec![
-            main_menu(&MenuView::default()),
-            status_screen(&status_view()),
-            status_screen(&StatusView { performance: Some(Ok(sample_perf())), ..status_view() }),
-            performance_screen(&Ok(sample_perf()), "PC"),
-            network_screen(&Ok(NetworkInfo::default())),
-            battery_screen(&Ok(BatteryInfo { present: true, ..Default::default() })),
-            history_screen(&[]),
-            features_screen(&FeatureSet::default()),
-            tailscale_screen(&ts_full()),
-            help_screen_with(60, 300, Some(600)),
-            help_screen(60, 300),
-            users_screen(&users(), 123_456_789),
-            paired_screen("PC"),
-            already_paired_screen(),
-            confirm_screen(PowerAction::Shutdown, "PC", 60, "abc"),
-            power_result(PowerAction::Hibernate, "PC", 5, &Ok("x".into()), false),
-            disabled_screen(Feature::NetworkInfo),
-            lock_result(&Ok(LockReport { message: "m".into(), state: LockState::Unlocked, simulated: false })),
-            logout_result(&Ok("m".into())),
-            plain_text_hint(),
-            clear_disabled(),
+    fn screenshot_caption_layout() {
+        let when = fmt_event_time(T);
+        assert_eq!(
+            screenshot_caption(&shot_view()),
+            format!("📸 <b>Screenshot</b> · <code>MY-PC</code>\n\nScreen: 1920 × 1080\nState: Unlocked\nTaken: {when}")
+        );
+        // several monitors, the lock screen, locked
+        let locked = ScreenshotView {
+            width: 3840,
+            monitors: 2,
+            desktop: CapturedDesktop::SecureDesktop,
+            lock_state: LockState::Locked,
+            ..shot_view()
+        };
+        assert_eq!(
+            screenshot_caption(&locked),
+            format!(
+                "📸 <b>Screenshot</b> · <code>MY-PC</code>\n\nScreen: 3840 × 1080 · 2 monitors\nShowing: Lock or sign-in \
+                 screen\nState: 🔒 Locked\nTaken: {when}"
+            )
+        );
+        let saver = screenshot_caption(&ScreenshotView { desktop: CapturedDesktop::ScreenSaver, ..shot_view() });
+        assert!(saver.contains("\nShowing: Screen saver\n"), "{saver}");
+        // the computer name is escaped and bounded; no name, no code block
+        let evil = screenshot_caption(&ScreenshotView { computer: format!("<b>{}", "x".repeat(500)), ..shot_view() });
+        assert!(evil.starts_with("📸 <b>Screenshot</b> · <code>&lt;b&gt;x"), "{evil}");
+        assert!(evil.chars().count() < MAX_CAPTION_CHARS, "{evil}");
+        let anon = screenshot_caption(&ScreenshotView { computer: " ".into(), ..shot_view() });
+        assert!(anon.starts_with("📸 <b>Screenshot</b>\n\nScreen: "), "{anon}");
+    }
+
+    /// Telegram's caption limit (the upload shortens longer captions, but ours never get there).
+    const MAX_CAPTION_CHARS: usize = crate::telegram::upload::MAX_CAPTION_LEN;
+
+    #[test]
+    fn screenshot_file_names() {
+        let t = crate::util::time::to_local(T);
+        let name = screenshot_file_name(T);
+        assert_eq!(
+            name,
+            format!(
+                "screenshot-{:04}{:02}{:02}-{:02}{:02}{:02}.jpg",
+                t.year, t.month, t.day, t.hour, t.minute, t.second
+            )
+        );
+        assert_eq!(name.len(), "screenshot-20261223-143025.jpg".len());
+        // what an upload accepts as a file name
+        assert!(name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.'), "{name}");
+    }
+
+    #[test]
+    fn screenshot_screens() {
+        assert_eq!(screenshot_keyboard().callback_datas(), vec!["act:screenshot", "nav:main"]);
+        assert_eq!(screenshot_keyboard().inline_keyboard[0][0].text, "New Screenshot");
+        assert_eq!(screenshot_keyboard().inline_keyboard[0][1].text, "Main Menu");
+
+        let (s, kb) = screenshot_failed("Windows is switching users, try again in a few <seconds>.");
+        assert_eq!(
+            s,
+            "❌ <b>Screenshot Failed</b>\n\nReason: Windows is switching users, try again in a few &lt;seconds&gt;."
+        );
+        let kb = kb.unwrap();
+        assert_eq!(kb.callback_datas(), vec!["act:screenshot", "nav:main"]);
+        assert_eq!(kb.inline_keyboard[0][0].text, "Try Again");
+
+        let (s, kb) = screenshot_black("The screen is completely black.");
+        assert!(s.starts_with("<b>Screen Is Black</b>\n\nThe screen is completely black.\n\n<i>"), "{s}");
+        assert!(s.contains("anyone at the PC will notice"), "{s}");
+        let kb = kb.unwrap();
+        assert_eq!(kb.callback_datas(), vec!["act:shotwake", "nav:main"]);
+        assert_eq!(kb.inline_keyboard[0][0].text, "Wake Display and Retry");
+
+        let (s, kb) = screenshot_usage();
+        assert!(s.starts_with("Usage: <code>/screenshot</code>") && s.contains("<code>/screenshot file</code>"));
+        assert!(kb.is_none());
+        assert_eq!(SCREENSHOT_BUSY, "A screenshot is already being taken.");
+    }
+
+    /// The emoji design, the same `<emoji> <b>Title</b>` layout as the alerts: exactly one emoji in
+    /// front of every screen title, every section heading of the status and performance screens and
+    /// every main-menu button. A navigation button (and Screenshot) has the emoji of the screen it
+    /// opens; the power buttons open the ⚠️ confirmation. Body lines carry no emoji except the
+    /// 🟢/🔴/🟡/🔒 state markers; the other buttons (feature toggles aside, which lead with 🟢/🔴),
+    /// the help and Tailscale sections and the fixed notices have none. No "(immediate)" notes, no
+    /// ━ rules.
+    #[test]
+    fn screens_follow_the_emoji_design() {
+        const STATE_MARKERS: [char; 4] = ['🟢', '🔴', '🟡', '🔒'];
+        // the section headings of the status and performance screens
+        const SECTIONS: [&str; 8] = [
+            "👤 <b>Sessions</b>",
+            "⚡ <b>Performance</b>",
+            "🧠 <b>CPU: ",
+            "🎮 <b>GPU</b>",
+            "💾 <b>Memory: ",
+            "🌡️ <b>Temperature</b>",
+            "💽 <b>Storage</b>",
+            "🌐 <b>Network</b>",
         ];
-        let decorative = [
-            "━", "🖥", "📊", "📈", "🌐", "🔋", "📜", "⚙️", "⏻", "💤", "🌙", "🚪", "🛡", "❓", "🔄", "⬅️", "🏠", "🧪",
-            "⏱", "🔐", "📬", "🪟", "💾", "🧮", "📡", "🔑", "📋", "👥", "🧠", "🎮", "🌡", "💽", "❌", "✅", "❗", "🔗",
-            "⏳", "⌛", "🗑", "👑", "👤", "🧹", "ℹ️", "🚫", "⛔", "⚪", "▶️", "⏹",
-        ];
-        for (text, kb) in &screens {
-            for e in decorative {
-                assert!(!text.contains(e), "{e} in\n{text}");
-                if let Some(kb) = kb {
-                    for b in kb.inline_keyboard.iter().flatten() {
-                        assert!(!b.text.contains(e), "{e} on button {:?}", b.text);
-                    }
+        let decoration =
+            |s: &str| -> Vec<char> { emoji_in(s).into_iter().filter(|c| !STATE_MARKERS.contains(c)).collect() };
+        let main = main_keyboard();
+        // buttons off the main menu: no emoji, except a feature toggle, which leads with its 🟢/🔴
+        let plain_buttons = |kb: &Option<InlineKeyboardMarkup>| {
+            for b in kb.iter().filter(|k| **k != main).flat_map(|k| k.inline_keyboard.iter().flatten()) {
+                let toggle = matches!(
+                    CallbackAction::parse(b.callback_data.as_deref().unwrap_or_default()),
+                    Some(CallbackAction::ToggleFeature(_))
+                );
+                let label = match b.text.split_once(' ') {
+                    Some((dot, label)) if toggle && (dot == "🟢" || dot == "🔴") => label,
+                    _ => b.text.as_str(),
+                };
+                assert!(emoji_in(label).is_empty(), "emoji on button {:?}", b.text);
+            }
+        };
+
+        // main menu: exactly these buttons, one emoji each; a navigation button (and Screenshot)
+        // has the same emoji as the screen it opens
+        let texts: Vec<&str> = main.inline_keyboard.iter().flatten().map(|b| b.text.as_str()).collect();
+        assert_eq!(texts, MAIN_MENU_BUTTONS);
+        let title_of = |nav: Nav| -> String {
+            match nav {
+                Nav::Main => main_menu(&MenuView::default()).0,
+                Nav::Status => status_screen(&status_view()).0,
+                Nav::Performance => performance_screen(&Ok(sample_perf()), "PC").0,
+                Nav::Network => network_screen(&Ok(NetworkInfo::default())).0,
+                Nav::Battery => battery_screen(&Ok(BatteryInfo::default())).0,
+                Nav::History => history_screen(&[]).0,
+                Nav::Features => features_screen(&FeatureSet::default()).0,
+                Nav::Tailscale => tailscale_screen(&ts_full()).0,
+                Nav::Help => help_screen(60, 300).0,
+            }
+        };
+        for b in main.inline_keyboard.iter().flatten() {
+            let (mark, label) = b.text.split_once(' ').expect("emoji, space, label");
+            assert_eq!(emoji_in(mark).len(), 1, "{:?}", b.text);
+            assert!(emoji_in(label).is_empty(), "{:?}", b.text);
+            let opens = match CallbackAction::parse(b.callback_data.as_deref().unwrap_or_default()) {
+                Some(CallbackAction::Nav(nav)) => Some(title_of(nav)),
+                Some(CallbackAction::Screenshot) => Some(screenshot_caption(&shot_view())),
+                Some(CallbackAction::Power(action)) => {
+                    let (confirm, _) = confirm_screen(action, "PC", 60, "abc");
+                    assert!(confirm.starts_with("⚠️ <b>Confirm "), "{:?} opens\n{confirm}", b.text);
+                    None
                 }
+                _ => None,
+            };
+            if let Some(screen) = opens {
+                assert!(screen.starts_with(&format!("{mark} <b>")), "{:?} opens\n{screen}", b.text);
             }
         }
+
+        // screens with one emoji on the title: (title, screen, has status/performance sections)
+        let op = |success: bool| TailscaleOpResult { success, steps: vec![], status: ts_full(), error: None };
+        let lock_report =
+            |state: LockState, simulated: bool| lock_result(&Ok(LockReport { message: "m".into(), state, simulated }));
+        let with_perf = StatusView { performance: Some(Ok(sample_perf())), dry_run: true, ..status_view() };
+        let perf_failed = StatusView { performance: Some(Err("x".into())), ..status_view() };
+        let titled: Vec<(&str, Screen, bool)> = vec![
+            ("🖥️ <b>Vigil Remote Control</b>", main_menu(&MenuView { dry_run: true, ..Default::default() }), false),
+            ("📊 <b>System Status</b>", status_screen(&status_view()), true),
+            ("📊 <b>System Status</b>", status_screen(&with_perf), true),
+            ("📊 <b>System Status</b>", status_screen(&perf_failed), true),
+            ("⚡ <b>Live Performance</b>", performance_screen(&Ok(sample_perf()), "PC"), true),
+            ("🌐 <b>Network Status</b>", network_screen(&Ok(NetworkInfo::default())), false),
+            (
+                "🔋 <b>Battery Status</b>",
+                battery_screen(&Ok(BatteryInfo { present: true, ..Default::default() })),
+                false,
+            ),
+            ("📜 <b>Login History</b>", history_screen(&[]), false),
+            ("⚙️ <b>Features</b>", features_screen(&FeatureSet::default()), false),
+            ("🔗 <b>Tailscale</b>", tailscale_screen(&ts_full()), false),
+            ("❓ <b>Help</b>", help_screen_with(60, 300, Some(600)), false),
+            ("❓ <b>Help</b>", help_screen(60, 300), false),
+            ("👥 <b>Telegram Users</b>", users_screen(&users(), 123_456_789), false),
+            ("📸 <b>Screenshot</b>", (screenshot_caption(&shot_view()), Some(screenshot_keyboard())), false),
+            ("⚠️ <b>Confirm Shutdown</b>", confirm_screen(PowerAction::Shutdown, "PC", 60, "abc"), false),
+            ("✅ <b>Pairing Complete</b>", paired_screen("PC"), false),
+            ("✅ <b>Tailscale Up Completed</b>", tailscale_result(true, &op(true)), false),
+            ("❌ <b>Tailscale Down Failed</b>", tailscale_result(false, &op(false)), false),
+            ("❌ <b>Tailscale Up Failed</b>", tailscale_failed(true, "x"), false),
+            ("❌ <b>Shutdown Failed</b>", power_result(PowerAction::Shutdown, "PC", 5, &Err("x".into()), false), false),
+            ("🔒 <b>PC Locked</b>", lock_report(LockState::Locked, false), false),
+            ("🟡 <b>Lock Not Confirmed</b>", lock_report(LockState::Unlocked, false), false),
+            ("❌ <b>Lock Failed</b>", lock_result(&Err("x".into())), false),
+            ("❌ <b>Log Out Failed</b>", logout_result(&Err("x".into())), false),
+            ("❌ <b>Screenshot Failed</b>", screenshot_failed("The screen capture helper failed."), false),
+        ];
+        for (title, (text, kb), sections) in &titled {
+            assert!(!text.contains('━'), "{text}");
+            let mut lines = text.lines();
+            let first = lines.next().unwrap_or_default();
+            assert!(first.starts_with(title), "title {title:?} expected in\n{text}");
+            assert_eq!(emoji_in(first).len(), 1, "one emoji on the title: {first:?}");
+            for line in lines {
+                if *sections {
+                    assert!(!line.starts_with("<b>"), "section heading without its emoji: {line:?}");
+                    if !decoration(line).is_empty() {
+                        assert!(SECTIONS.iter().any(|h| line.starts_with(h)), "emoji on a body line: {line:?}");
+                        assert_eq!(emoji_in(line).len(), 1, "one emoji on a heading: {line:?}");
+                    }
+                } else {
+                    assert!(decoration(line).is_empty(), "emoji on a body line: {line:?} in\n{text}");
+                }
+            }
+            plain_buttons(kb);
+        }
+        // every section of the status screen is there, each with its emoji
+        let (status, _) = status_screen(&with_perf);
+        for heading in SECTIONS.iter().filter(|h| !h.contains("Performance")) {
+            assert!(status.lines().any(|l| l.starts_with(heading)), "{heading:?} missing in\n{status}");
+        }
+        assert!(status_screen(&perf_failed).0.ends_with("\n\n⚡ <b>Performance</b>\nUnavailable: x"));
+        // help and Tailscale sections stay plain
+        let (help, _) = help_screen_with(60, 300, Some(600));
+        assert!(!help.contains("(immediate)") && !help.contains("(asks for confirmation)"), "{help}");
+        assert!(help.contains("\n<b>Power</b>\n/shutdown · /restart · /sleep · /hibernate\n"), "{help}");
+        assert!(help.contains("\n<b>Session</b>\n/lock — lock the PC\n"), "{help}");
+        assert!(tailscale_screen(&ts_full()).0.contains("\n\n<b>Health Warnings</b>\n"));
+        assert!(tailscale_result(true, &op(true)).0.contains("\n<b>Current Status</b>\n"));
+
+        // progress, notice and neutral result screens: no emoji at all (state markers aside)
+        let fs = FeatureSet::default();
+        let plain: Vec<Screen> = vec![
+            power_result(PowerAction::Hibernate, "PC", 5, &Ok("x".into()), false),
+            power_result(PowerAction::Restart, "PC", 5, &Ok("x".into()), true),
+            power_unavailable(PowerAction::Hibernate, "x"),
+            power_progress(PowerAction::Shutdown),
+            power_expired(PowerAction::Shutdown),
+            power_cancelled(PowerAction::Shutdown),
+            superseded(PowerAction::Sleep),
+            nothing_to_cancel(),
+            disabled_screen(Feature::NetworkInfo),
+            lock_report(LockState::Unlocked, true),
+            logout_result(&Ok("m".into())),
+            screenshot_black("The screen is completely black."),
+            screenshot_usage(),
+            tailscale_progress(true),
+            tailscale_usage(),
+            already_paired_screen(),
+            plain_text_hint(),
+            clear_disabled(),
+            unknown_command(),
+            backlog_ignored_screen(&CallbackAction::ToggleFeature(Feature::SshMonitoring), &fs),
+            backlog_ignored_screen(&CallbackAction::TailscaleUp, &fs),
+            backlog_ignored_screen(&CallbackAction::RemoveUser(5), &fs),
+            backlog_ignored_screen(&CallbackAction::ScreenshotWake, &fs),
+            backlog_ignored_screen(&CallbackAction::Lock, &fs),
+        ];
+        for (text, kb) in &plain {
+            assert!(decoration(text).is_empty(), "emoji in\n{text}");
+            plain_buttons(kb);
+        }
+
+        // fixed notices and answers are plain sentences
         for constant in [
             ACCESS_DENIED,
             NOT_AUTHORIZED,
+            CONFIRMATION_INVALID,
             UNKNOWN_BUTTON,
             UNKNOWN_COMMAND,
             TAILSCALE_BUSY,
+            SCREENSHOT_BUSY,
             BACKLOG_IGNORED,
+            POWER_MANAGEMENT_SCOPE,
             ALREADY_PAIRED,
+            ONLY_ADMINS,
+            CANNOT_REMOVE_SELF,
+            HOW_TO_PAIR,
         ] {
             assert!(constant.chars().next().is_some_and(|c| c.is_ascii_alphabetic()), "{constant}");
+            assert!(emoji_in(constant).is_empty(), "{constant}");
         }
     }
 }

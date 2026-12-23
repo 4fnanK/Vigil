@@ -16,6 +16,7 @@ use crate::sys::{
 };
 use crate::telegram::api::TelegramApi;
 use crate::telegram::types::InlineKeyboardMarkup;
+use crate::telegram::upload::{ImageUpload, SentImage};
 use crate::telegram::{Telegram, TgError};
 
 struct Current {
@@ -98,6 +99,23 @@ impl TelegramSlot {
     }
 }
 
+/// `1920x1080, 312 KB` for the console echo of an upload.
+fn image_label(image: &ImageUpload) -> String {
+    let len = image.len();
+    let size = if len < 1024 {
+        format!("{len} bytes")
+    } else if len < 1024 * 1024 {
+        format!("{} KB", (len + 512) / 1024)
+    } else {
+        format!("{:.1} MB", len as f64 / (1024.0 * 1024.0))
+    };
+    format!("{}x{}, {size}", image.width(), image.height())
+}
+
+fn upload_method(as_document: bool) -> &'static str {
+    if as_document { "sendDocument" } else { "sendPhoto" }
+}
+
 impl Telegram for TelegramSlot {
     fn send_message(&self, chat_id: i64, html: &str, keyboard: Option<&InlineKeyboardMarkup>) -> Result<i64, TgError> {
         match self.api() {
@@ -166,6 +184,54 @@ impl Telegram for TelegramSlot {
         }
         match self.api() {
             Some(api) => api.leave_chat(chat_id),
+            None if self.echo => Ok(()),
+            None => Err(Self::not_configured()),
+        }
+    }
+
+    fn send_image(
+        &self,
+        chat_id: i64,
+        image: &mut ImageUpload,
+        caption_html: &str,
+        keyboard: Option<&InlineKeyboardMarkup>,
+    ) -> Result<SentImage, TgError> {
+        match self.api() {
+            Some(api) => {
+                let r = api.send_image(chat_id, image, caption_html, keyboard);
+                if self.echo {
+                    let what = match &r {
+                        Ok(sent) => format!(
+                            "{} → message {} ({})",
+                            upload_method(sent.as_document),
+                            sent.message_id,
+                            image_label(image)
+                        ),
+                        Err(e) => {
+                            format!("{} FAILED ({}): {e}", upload_method(image.wants_document()), image_label(image))
+                        }
+                    };
+                    self.print(&what, chat_id, Some(caption_html), keyboard);
+                }
+                r
+            }
+            None if self.echo => {
+                let id = self.fake_ids.fetch_add(1, Ordering::Relaxed);
+                let as_document = image.wants_document();
+                let what = format!("{} (simulated, message {id}, {})", upload_method(as_document), image_label(image));
+                self.print(&what, chat_id, Some(caption_html), keyboard);
+                Ok(SentImage { message_id: id, as_document })
+            }
+            None => Err(Self::not_configured()),
+        }
+    }
+
+    fn send_chat_action(&self, chat_id: i64, action: &str) -> Result<(), TgError> {
+        if self.echo {
+            println!("[bot → chat {chat_id}] sendChatAction {action}");
+        }
+        match self.api() {
+            Some(api) => api.send_chat_action(chat_id, action),
             None if self.echo => Ok(()),
             None => Err(Self::not_configured()),
         }
@@ -242,8 +308,17 @@ impl SystemActions for ObservedSystem {
     fn battery(&self) -> Result<BatteryInfo, String> {
         self.inner.battery()
     }
+    fn performance_for(&self, view: crate::sys::PerfView) -> Result<crate::sys::perf::PerfReport, String> {
+        self.inner.performance_for(view)
+    }
     fn performance(&self) -> Result<crate::sys::perf::PerfReport, String> {
         self.inner.performance()
+    }
+    fn screenshot(
+        &self,
+        wake: bool,
+    ) -> Result<crate::sys::screenshot::ScreenCapture, crate::sys::screenshot::ScreenshotError> {
+        self.inner.screenshot(wake)
     }
     fn tailscale_status(&self) -> TailscaleStatus {
         let s = self.inner.tailscale_status();
@@ -329,6 +404,36 @@ mod tests {
         assert_ne!(a, b);
         assert!(echo.edit_message(1, a, "edit", None).is_ok());
         assert_ne!(token_fingerprint("a:b"), token_fingerprint("a:c"));
+    }
+
+    #[test]
+    fn slot_forwards_uploads_and_chat_actions() {
+        use crate::telegram::upload::tests::upload;
+        // without a token: a retryable failure, like every other call
+        let slot = TelegramSlot::new(false);
+        let e = slot.send_image(1, &mut upload(2000, 1920, 1080), "<b>shot</b>", None).unwrap_err();
+        assert!(e.is_retryable(), "{e:?}");
+        assert!(slot.send_chat_action(1, "upload_photo").unwrap_err().is_retryable());
+        // console mode simulates them (photo or document as the real call would choose)
+        let echo = TelegramSlot::new(true);
+        let a = echo.send_image(1, &mut upload(2000, 1920, 1080), "<b>shot</b>", None).unwrap();
+        assert!(!a.as_document);
+        let b = echo.send_image(1, &mut upload(2000, 12_000, 300), "wide", None).unwrap();
+        assert!(b.as_document, "outside the photo limits");
+        let mut forced = upload(2000, 1920, 1080);
+        forced.set_force_document(true);
+        assert!(echo.send_image(1, &mut forced, "", None).unwrap().as_document);
+        assert_ne!(a.message_id, b.message_id);
+        assert_eq!(echo.send_chat_action(1, "upload_photo"), Ok(()));
+    }
+
+    #[test]
+    fn upload_echo_labels() {
+        use crate::telegram::upload::tests::upload;
+        assert_eq!(image_label(&upload(300, 1, 2)), "1x2, 300 bytes");
+        assert_eq!(image_label(&upload(312 * 1024 + 100, 1920, 1080)), "1920x1080, 312 KB");
+        assert_eq!(image_label(&upload(3 * 1024 * 1024 / 2, 3840, 2160)), "3840x2160, 1.5 MB");
+        assert_eq!((upload_method(false), upload_method(true)), ("sendPhoto", "sendDocument"));
     }
 
     #[test]

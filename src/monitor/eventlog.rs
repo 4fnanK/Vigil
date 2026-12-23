@@ -86,8 +86,16 @@ pub fn fetch_status(ok: bool, returned: u32, err: u32) -> Result<Fetch, u32> {
 }
 /// Upper bound of one rendered event/bookmark (UTF-16 units) — far above real events (~3 K).
 const MAX_RENDER_CHARS: usize = 1 << 20;
-/// Render buffers above this size are released after use.
-const KEEP_RENDER_CHARS: usize = 16 * 1024;
+/// Render buffers above this size are released after use; smaller ones are kept for the next
+/// render. Real events are far below it (Security ~2.5–3.5 K units, OpenSSH ~1 K, a bookmark
+/// 512), so the three per-channel buffers keep at most 16 KB each instead of 32 KB, and only an
+/// unusually large event costs one extra allocation.
+const KEEP_RENDER_CHARS: usize = 8 * 1024;
+
+/// Whether a render buffer of `len` UTF-16 units is kept for the next render.
+fn keep_render_buffer(len: usize) -> bool {
+    len <= KEEP_RENDER_CHARS
+}
 
 /// RPC errors seen while the EventLog service stops/restarts (`Win32::System::Rpc`, as u32).
 const RPC_S_SERVER_UNAVAILABLE: u32 = 1722;
@@ -176,7 +184,7 @@ impl Renderer {
             if ok != 0 {
                 let n = (used as usize / 2).min(self.buf.len());
                 let s = from_wide(&self.buf[..n]);
-                if self.buf.len() > KEEP_RENDER_CHARS {
+                if !keep_render_buffer(self.buf.len()) {
                     self.buf = Vec::new();
                 }
                 return Ok(s);
@@ -504,6 +512,16 @@ mod tests {
         assert_eq!(bookmark_record_id("garbage"), None);
         assert_eq!(bookmark_record_id("<Bookmark RecordId='x'/>"), None);
         assert_eq!(bookmark_record_id("<Bookmark RecordId='12"), None);
+    }
+
+    #[test]
+    fn render_buffer_retention() {
+        assert_eq!(KEEP_RENDER_CHARS, 8 * 1024);
+        assert!(keep_render_buffer(0));
+        assert!(keep_render_buffer(4 * 1024), "a typical Security event (~3.5 K units) keeps its buffer");
+        assert!(keep_render_buffer(KEEP_RENDER_CHARS));
+        assert!(!keep_render_buffer(KEEP_RENDER_CHARS + 1), "an unusually large event's buffer is released");
+        assert!(!keep_render_buffer(MAX_RENDER_CHARS));
     }
 
     #[test]

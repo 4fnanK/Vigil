@@ -359,6 +359,11 @@ impl Shared {
         if self.sys.cached_tailscale(TAILSCALE_ACTIVITY_SECS).is_some() {
             self.note_activity();
         }
+        // A screenshot worker holds the JPEG while it uploads: no trim in the middle of it, and
+        // the after-burst trim runs once it is done.
+        if self.bot.screenshot_busy() {
+            self.note_activity();
+        }
         let now = self.clock_ms();
         let kind = policy.decide(now, self.last_activity_ms())?;
         policy.record(now);

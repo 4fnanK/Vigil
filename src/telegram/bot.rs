@@ -12,16 +12,20 @@
 //!   never logged (pairing attempts are logged with the code hidden).
 //! * `/users` lists the accounts; admins can remove other users (immediately, no confirmation).
 //!   A removed user loses access with the next update.
-//! * State-changing commands older than `stale_command_secs` are not executed.
+//! * Commands that change something or take a screenshot are not executed when they are older
+//!   than `stale_command_secs`.
 //! * A button press carries no timestamp, so state-changing presses (lock, logout, Tailscale
-//!   up/down, feature toggles, power requests and confirmations, removing a user) are not
-//!   executed when the poller marks them as backlog — delivered in the first batch after a start
-//!   or an outage ([`Bot::handle_update_with`]). Read-only navigation still works.
+//!   up/down, feature toggles, power requests and confirmations, removing a user) and screenshot
+//!   presses are not executed when the poller marks them as backlog — delivered in the first
+//!   batch after a start or an outage ([`Bot::handle_update_with`]). Read-only navigation still
+//!   works.
 //! * Only shutdown/restart/sleep/hibernate need a confirmation. Every user has at most one
 //!   pending confirmation (per chat): only that user can confirm or cancel it. It is *taken*
 //!   atomically when confirmed, so it can execute at most once, and it expires after
 //!   `confirm_timeout_secs`.
-//! * Tailscale up/down run on a short-lived worker thread (one at a time) so polling continues.
+//! * Tailscale up/down and screenshots run on short-lived worker threads (one of each at a time)
+//!   so polling continues. A screenshot is sent once, to the user who asked for it, and is never
+//!   logged or written to disk.
 //!
 //! Chat cleanup (see [`super::janitor`]), per chat: every reply the bot sends and every message
 //! a user sends is short-lived. When the user sends something new, the earlier ones in that chat
@@ -39,12 +43,14 @@ use std::time::{Duration, Instant};
 use super::janitor::{self, TrackedMessage};
 use super::types::{CallbackQuery, Chat, ChatMemberUpdated, Message, Update, User};
 use super::ui::{self, CallbackAction, Nav, Screen};
+use super::upload::ImageUpload;
 use super::{Telegram, TgError};
 use crate::config::{AddUserOutcome, AuthorizedUser, MAX_AUTHORIZED_USERS};
 use crate::context::AppContext;
 use crate::features::Feature;
 use crate::notify::NotificationKind;
-use crate::sys::{LockState, PowerAction, SystemActions};
+use crate::sys::screenshot::{ScreenCapture, ScreenshotError};
+use crate::sys::{LockState, PerfView, PowerAction, SystemActions};
 use crate::util::time::now_unix;
 use crate::util::truncate_chars;
 
@@ -60,6 +66,13 @@ const MAX_PENDING: usize = MAX_AUTHORIZED_USERS;
 const HISTORY_ITEMS: usize = 10;
 /// Telegram limit for callback answer texts.
 const MAX_CALLBACK_ANSWER: usize = 200;
+/// Stack of the screenshot worker (it waits for the capture helper and the upload).
+const SCREENSHOT_STACK: usize = 256 * 1024;
+/// A rate-limited screenshot upload waits at most this long (`retry_after`) and is retried once.
+const SCREENSHOT_MAX_RETRY_WAIT_SECS: u64 = 30;
+/// Telegram shows a chat action ("sending photo…") for about 5 s: it is sent again before the
+/// upload when the capture took at least this long.
+const CHAT_ACTION_REFRESH: Duration = Duration::from_secs(4);
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -82,6 +95,12 @@ enum Command {
     TailscaleDown,
     /// `/tailscale <something unknown>`.
     TailscaleUsage,
+    /// `/screenshot` (a photo) or `/screenshot file` (the picture as a file, full resolution).
+    Screenshot {
+        as_document: bool,
+    },
+    /// `/screenshot <something unknown>`.
+    ScreenshotUsage,
     /// `/users`: the authorized Telegram accounts.
     Users,
     /// `/pair` from an account that is already paired (strangers' pairing attempts are handled
@@ -91,7 +110,9 @@ enum Command {
 }
 
 impl Command {
-    /// The display form (e.g. `/lock`) of commands that change state; `None` for read-only ones.
+    /// The display form (e.g. `/lock`) of commands that change state or take a screenshot (both
+    /// are refused when stale: a picture of the screen must not be taken hours after it was asked
+    /// for); `None` for read-only ones.
     fn state_changing_label(self) -> Option<String> {
         match self {
             Command::Power(a) => Some(format!("/{}", a.key())),
@@ -99,10 +120,13 @@ impl Command {
             Command::Logout => Some("/logout".into()),
             Command::TailscaleUp => Some("/tailscale up".into()),
             Command::TailscaleDown => Some("/tailscale down".into()),
+            Command::Screenshot { as_document: false } => Some("/screenshot".into()),
+            Command::Screenshot { as_document: true } => Some("/screenshot file".into()),
             Command::Show(_)
             | Command::Cancel
             | Command::Clear
             | Command::TailscaleUsage
+            | Command::ScreenshotUsage
             | Command::Users
             | Command::Pair
             | Command::Unknown => None,
@@ -145,6 +169,14 @@ fn classify(name: &str, args: &str) -> Command {
                 "up" => Command::TailscaleUp,
                 "down" => Command::TailscaleDown,
                 _ => Command::TailscaleUsage,
+            }
+        }
+        "screenshot" => {
+            let sub = args.split_whitespace().next().unwrap_or_default().to_ascii_lowercase();
+            match sub.as_str() {
+                "" => Command::Screenshot { as_document: false },
+                "file" | "document" => Command::Screenshot { as_document: true },
+                _ => Command::ScreenshotUsage,
             }
         }
         other => PowerAction::from_key(other).map(Command::Power).unwrap_or(Command::Unknown),
@@ -280,7 +312,7 @@ enum Ack {
     Done,
 }
 
-/// Clears the Tailscale busy flag when dropped (also during unwinding).
+/// Clears a busy flag (Tailscale, screenshot) when dropped (also during unwinding).
 struct BusyGuard<'a>(&'a AtomicBool);
 
 impl Drop for BusyGuard<'_> {
@@ -299,6 +331,8 @@ struct Inner {
     pending: Mutex<HashMap<i64, Pending>>,
     denied: Mutex<DeniedLimiter>,
     ts_busy: AtomicBool,
+    /// A screenshot is being taken or sent (one at a time, which also bounds the memory it uses).
+    shot_busy: AtomicBool,
     /// Worker threads started in tests, so they can be joined deterministically.
     #[cfg(test)]
     workers: Mutex<Vec<JoinHandle<()>>>,
@@ -320,6 +354,7 @@ impl Bot {
                 pending: Mutex::new(HashMap::new()),
                 denied: Mutex::new(DeniedLimiter::default()),
                 ts_busy: AtomicBool::new(false),
+                shot_busy: AtomicBool::new(false),
                 #[cfg(test)]
                 workers: Mutex::new(Vec::new()),
             }),
@@ -327,18 +362,18 @@ impl Bot {
     }
 
     /// Process one update. Never panics outward; every failure is logged and, where possible,
-    /// reported to the user. Slow operations (Tailscale up/down) run on a short-lived worker
-    /// thread so polling continues. Same as `handle_update_with(update, false)`.
+    /// reported to the user. Slow operations (Tailscale up/down, screenshots) run on a
+    /// short-lived worker thread so polling continues. Same as `handle_update_with(update, false)`.
     pub fn handle_update(&self, update: &Update) {
         self.handle_update_with(update, false);
     }
 
     /// Process one update. `from_backlog` marks an update that Telegram had queued while
     /// Vigil was not polling (the first `getUpdates` batch after a start or an outage): its
-    /// state-changing button presses (`act:*`, `ts:*`, `ft:*`, `pw:*`, `cf:*`) are then NOT
-    /// executed — a callback has no press time, so it could otherwise run hours late — and the
-    /// user is told to press again. Read-only buttons and `cx:*` work as usual; messages keep
-    /// their own `message.date` staleness rule either way.
+    /// state-changing and screenshot button presses (`act:*`, `ts:*`, `ft:*`, `pw:*`, `cf:*`,
+    /// `um:rm:*`) are then NOT executed — a callback has no press time, so it could otherwise run
+    /// hours late — and the user is told to press again. Read-only buttons and `cx:*` work as
+    /// usual; messages keep their own `message.date` staleness rule either way.
     pub fn handle_update_with(&self, update: &Update, from_backlog: bool) {
         if catch_unwind(AssertUnwindSafe(|| self.dispatch(update, from_backlog))).is_err() {
             crate::log_error!("telegram: internal error (panic) while handling update {}", update.update_id);
@@ -351,6 +386,7 @@ impl Bot {
             ("menu", "Open the control panel"),
             ("status", "Lock state, battery and live performance"),
             ("performance", "Live CPU, GPU, memory, disk and network"),
+            ("screenshot", "Photo of the PC screen"),
             ("network", "Network information"),
             ("battery", "Battery status"),
             ("history", "Recent logins"),
@@ -678,6 +714,16 @@ impl Bot {
             Command::TailscaleUsage => {
                 self.send(chat, &ui::tailscale_usage());
             }
+            Command::Screenshot { as_document } => {
+                if let Some(sc) = self.gate(Feature::Screenshot) {
+                    self.send(chat, &sc);
+                } else if !self.start_screenshot(chat, false, as_document, None) {
+                    self.send(chat, &(ui::SCREENSHOT_BUSY.to_string(), None));
+                }
+            }
+            Command::ScreenshotUsage => {
+                self.send(chat, &ui::screenshot_usage());
+            }
             Command::Users => {
                 let sc = self.users_screen(chat);
                 self.send(chat, &sc);
@@ -812,6 +858,20 @@ impl Bot {
                     Ack::Silent
                 } else {
                     Ack::Alert(ui::TAILSCALE_BUSY.to_string())
+                }
+            }
+            CallbackAction::Screenshot | CallbackAction::ScreenshotWake => {
+                let wake = action == CallbackAction::ScreenshotWake;
+                if let Some(sc) = self.gate(Feature::Screenshot) {
+                    self.edit_or_send(chat, message_id, &sc);
+                    return Ack::Silent;
+                }
+                // the photo arrives as a new message: the press is answered at once
+                let toast = if wake { "Waking the display…" } else { "Taking a screenshot…" };
+                if self.start_screenshot(chat, wake, false, Some((callback_id, toast))) {
+                    Ack::Done
+                } else {
+                    Ack::Alert(ui::SCREENSHOT_BUSY.to_string())
                 }
             }
             CallbackAction::Confirm(nonce) => self.confirm(callback_id, chat, &nonce),
@@ -1009,9 +1069,9 @@ impl Bot {
             Nav::Tailscale => {
                 self.gate(Feature::TailscaleManagement).unwrap_or_else(|| ui::tailscale_screen(&sys.tailscale_status()))
             }
-            Nav::Performance => self
-                .gate(Feature::PerformanceInfo)
-                .unwrap_or_else(|| ui::performance_screen(&sys.performance(), &ctx.computer_name)),
+            Nav::Performance => self.gate(Feature::PerformanceInfo).unwrap_or_else(|| {
+                ui::performance_screen(&sys.performance_for(PerfView::Performance), &ctx.computer_name)
+            }),
             Nav::Help => {
                 let s = ctx.settings.get();
                 ui::help_screen_with(s.confirm_timeout_secs, s.stale_command_secs, ctx.auto_clean_after())
@@ -1049,7 +1109,10 @@ impl Bot {
             dry_run: self.inner.sys.is_dry_run(),
             now_unix: now_unix(),
             version: crate::VERSION.to_string(),
-            performance: ctx.settings.feature(Feature::PerformanceInfo).then(|| self.inner.sys.performance()),
+            performance: ctx
+                .settings
+                .feature(Feature::PerformanceInfo)
+                .then(|| self.inner.sys.performance_for(PerfView::Status)),
         })
     }
 
@@ -1271,6 +1334,165 @@ impl Bot {
         }
     }
 
+    // ───────────── screenshot worker ─────────────
+
+    /// Whether a screenshot is being taken or sent right now (the runtime counts that as
+    /// activity, so it never trims the working set in the middle of an upload).
+    pub(crate) fn screenshot_busy(&self) -> bool {
+        self.inner.shot_busy.load(Ordering::Acquire)
+    }
+
+    /// Take a screenshot on a worker thread and send it to `chat` (`wake`: wake the display
+    /// first; `as_document`: send the file itself, never recompressed by Telegram). `toast`
+    /// (callback id, text) answers the button press once the request is accepted, before any
+    /// work starts. Returns `false` when another screenshot is still being taken or sent: nothing
+    /// was started and the press was not answered.
+    fn start_screenshot(&self, chat: i64, wake: bool, as_document: bool, toast: Option<(&str, &str)>) -> bool {
+        if self.inner.shot_busy.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
+            return false;
+        }
+        if let Some((callback_id, text)) = toast {
+            self.answer(callback_id, Some(text), false);
+        }
+        let waking = if wake { " (waking the display first)" } else { "" };
+        crate::logging::security(&format!("screenshot requested via Telegram by user {chat}{waking}"));
+        let bot = self.clone();
+        let spawned = std::thread::Builder::new()
+            .name("screenshot".into())
+            .stack_size(SCREENSHOT_STACK)
+            .spawn(move || bot.screenshot_worker(chat, wake, as_document));
+        match spawned {
+            Ok(handle) => self.track_worker(handle),
+            Err(e) => {
+                self.inner.shot_busy.store(false, Ordering::Release);
+                crate::log_error!("could not start the screenshot worker: {e}");
+                self.send(chat, &ui::screenshot_failed(&format!("Could not start a worker thread: {e}")));
+            }
+        }
+        true
+    }
+
+    fn screenshot_worker(&self, chat: i64, wake: bool, as_document: bool) {
+        // Held until the picture is sent and its buffer freed: one screenshot at a time bounds the
+        // memory, and the runtime sees the activity (see `screenshot_busy`).
+        let _busy = BusyGuard(&self.inner.shot_busy);
+        if catch_unwind(AssertUnwindSafe(|| self.take_and_send_screenshot(chat, wake, as_document))).is_err() {
+            crate::log_error!("screenshot worker panicked");
+            let sc = ui::screenshot_failed("internal error — see the service log");
+            if catch_unwind(AssertUnwindSafe(|| self.send(chat, &sc))).is_err() {
+                crate::log_error!("screenshot worker: panic while reporting the failure");
+            }
+        }
+        // The JPEG buffer is freed by now; the heap gives its cached free blocks back as well.
+        crate::util::win::release_heap_caches();
+    }
+
+    /// Capture, caption, upload, report. Every failure is reported in the chat; the picture is
+    /// never logged or written to disk.
+    fn take_and_send_screenshot(&self, chat: i64, wake: bool, as_document: bool) {
+        let ctx = &self.inner.ctx;
+        if ctx.stop.is_stopped() {
+            crate::log_info!("screenshot for user {chat} not taken: the service is stopping");
+            return;
+        }
+        // "sending photo…" in the chat while the helper runs (best effort)
+        let action = if as_document { "upload_document" } else { "upload_photo" };
+        let chat_action = || {
+            if let Err(e) = self.inner.tg.send_chat_action(chat, action) {
+                crate::log_debug!("telegram: sendChatAction failed: {e}");
+            }
+        };
+        chat_action();
+        let started = Instant::now();
+        let shot = match self.inner.sys.screenshot(wake) {
+            Ok(shot) => shot,
+            Err(e) => {
+                crate::log_warn!("screenshot for user {chat} failed: {e}");
+                let sc = match &e {
+                    ScreenshotError::Black => ui::screenshot_black(&e.to_string()),
+                    ScreenshotError::Failed(reason) => ui::screenshot_failed(reason),
+                };
+                self.send(chat, &sc);
+                return;
+            }
+        };
+        let capture_ms = started.elapsed().as_millis();
+        if ctx.stop.is_stopped() {
+            crate::log_info!("screenshot for user {chat} not sent: the service is stopping");
+            return;
+        }
+        let taken = now_unix();
+        let caption = ui::screenshot_caption(&ui::ScreenshotView {
+            computer: ctx.computer_name.clone(),
+            width: shot.width,
+            height: shot.height,
+            monitors: shot.monitors,
+            desktop: shot.desktop,
+            lock_state: self.inner.sys.lock_state(),
+            taken_unix: taken,
+        });
+        let ScreenCapture {
+            buf,
+            jpeg,
+            width,
+            height,
+            monitors,
+            desktop,
+            session_id,
+            helper_ms,
+            helper_peak_private,
+            helper_peak_working_set,
+        } = shot;
+        let bytes = jpeg.len();
+        // takes over the buffer: the multipart request is framed around the JPEG in place
+        let mut upload = match ImageUpload::new(buf, jpeg, width, height, ui::screenshot_file_name(taken)) {
+            Ok(upload) => upload,
+            Err(e) => {
+                crate::log_warn!("screenshot for user {chat} could not be sent: {e}");
+                self.send(chat, &ui::screenshot_failed(&format!("The photo could not be sent: {e}")));
+                return;
+            }
+        };
+        upload.set_force_document(as_document);
+        if started.elapsed() >= CHAT_ACTION_REFRESH {
+            chat_action();
+        }
+        let keyboard = ui::screenshot_keyboard();
+        let upload_started = Instant::now();
+        let mut sent = self.inner.tg.send_image(chat, &mut upload, &caption, Some(&keyboard));
+        if let Err(TgError::RateLimited(secs)) = &sent
+            && *secs <= SCREENSHOT_MAX_RETRY_WAIT_SECS
+        {
+            crate::log_info!("telegram: screenshot upload rate limited, sending again in {secs} s");
+            if ctx.stop.sleep(Duration::from_secs(*secs)) {
+                return;
+            }
+            sent = self.inner.tg.send_image(chat, &mut upload, &caption, Some(&keyboard));
+        }
+        let upload_ms = upload_started.elapsed().as_millis();
+        drop(upload); // the JPEG is not needed any more, whatever happened
+        match sent {
+            Ok(img) => {
+                // short-lived like every reply: deleted by the chat cleanup
+                ctx.track_chat_message(chat, img.message_id, now_unix());
+                crate::log_info!(
+                    "screenshot sent to user {chat} as a {}: {width}x{height}, {monitors} monitor(s), {} KB, desktop: \
+                     {}, session {session_id}, capture {capture_ms} ms (helper {helper_ms} ms), helper peak private {} / \
+                     working set {}, upload {upload_ms} ms",
+                    if img.as_document { "file" } else { "photo" },
+                    bytes.div_ceil(1024),
+                    desktop.label(),
+                    ui::fmt_bytes(helper_peak_private),
+                    ui::fmt_bytes(helper_peak_working_set),
+                );
+            }
+            Err(e) => {
+                crate::log_warn!("screenshot for user {chat} could not be sent: {e}");
+                self.send(chat, &ui::screenshot_failed(&format!("The photo could not be sent: {e}")));
+            }
+        }
+    }
+
     #[cfg(not(test))]
     fn track_worker(&self, handle: JoinHandle<()>) {
         drop(handle); // detached: the worker reports its own result and exits
@@ -1322,12 +1544,14 @@ fn outcome(r: &Result<String, String>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sys::screenshot::{CapturedDesktop, HEAD_ROOM, TAIL_ROOM};
     use crate::sys::{
         AcStatus, BatteryInfo, ConnectionType, InternetStatus, NetworkInfo, ServiceState, SessionInfo, SystemStatus,
         TailscaleOpResult, TailscaleStatus,
     };
     use crate::telegram::types::InlineKeyboardMarkup;
-    use std::sync::atomic::AtomicI64;
+    use crate::telegram::upload::SentImage;
+    use std::sync::atomic::{AtomicI64, AtomicUsize};
     use std::sync::mpsc;
 
     use crate::config::UserRole;
@@ -1347,6 +1571,7 @@ mod tests {
         Edit { chat: i64, msg: i64, html: String, kb: Option<InlineKeyboardMarkup> },
         Answer { text: Option<String>, alert: bool },
         Leave { chat: i64 },
+        Photo { chat: i64, id: i64, caption: String, kb: Option<InlineKeyboardMarkup>, len: usize, file: bool },
     }
 
     #[derive(Default)]
@@ -1356,6 +1581,12 @@ mod tests {
         deletes: Mutex<Vec<(i64, Vec<i64>)>>,
         next_id: AtomicI64,
         fail_edits: AtomicBool,
+        /// `send_chat_action` calls (chat, action), kept apart from `calls` like the deletes.
+        actions: Mutex<Vec<(i64, String)>>,
+        /// Errors the next `send_image` calls return, in order, before uploads succeed again.
+        image_errors: Mutex<Vec<TgError>>,
+        /// Every `send_image` call, failed ones included.
+        image_attempts: AtomicUsize,
     }
 
     impl Telegram for MockTg {
@@ -1398,6 +1629,36 @@ mod tests {
         }
         fn delete_messages(&self, chat_id: i64, message_ids: &[i64]) -> Result<(), TgError> {
             lock(&self.deletes).push((chat_id, message_ids.to_vec()));
+            Ok(())
+        }
+        fn send_image(
+            &self,
+            chat_id: i64,
+            image: &mut ImageUpload,
+            caption_html: &str,
+            keyboard: Option<&InlineKeyboardMarkup>,
+        ) -> Result<SentImage, TgError> {
+            self.image_attempts.fetch_add(1, Ordering::SeqCst);
+            {
+                let mut errors = lock(&self.image_errors);
+                if !errors.is_empty() {
+                    return Err(errors.remove(0));
+                }
+            }
+            let id = 500 + self.next_id.fetch_add(1, Ordering::SeqCst);
+            let as_document = image.wants_document();
+            lock(&self.calls).push(Call::Photo {
+                chat: chat_id,
+                id,
+                caption: caption_html.into(),
+                kb: keyboard.cloned(),
+                len: image.len(),
+                file: as_document,
+            });
+            Ok(SentImage { message_id: id, as_document })
+        }
+        fn send_chat_action(&self, chat_id: i64, action: &str) -> Result<(), TgError> {
+            lock(&self.actions).push((chat_id, action.into()));
             Ok(())
         }
     }
@@ -1495,10 +1756,23 @@ mod tests {
             self.calls()
                 .into_iter()
                 .filter_map(|c| match c {
-                    Call::Send { kb, .. } | Call::Edit { kb, .. } => kb,
+                    Call::Send { kb, .. } | Call::Edit { kb, .. } | Call::Photo { kb, .. } => kb,
                     _ => None,
                 })
                 .collect()
+        }
+        /// Every image sent: (chat, message id, caption, as a file).
+        fn photos(&self) -> Vec<(i64, i64, String, bool)> {
+            self.calls()
+                .into_iter()
+                .filter_map(|c| match c {
+                    Call::Photo { chat, id, caption, file, .. } => Some((chat, id, caption, file)),
+                    _ => None,
+                })
+                .collect()
+        }
+        fn actions(&self) -> Vec<(i64, String)> {
+            lock(&self.actions).clone()
         }
         /// (nonce, message id) of the most recent confirmation dialog in `chat_id`.
         fn last_confirmation_in(&self, chat_id: i64) -> (String, i64) {
@@ -1544,6 +1818,8 @@ mod tests {
         calls: Mutex<Vec<String>>,
         check_err: Mutex<Option<String>>,
         gate: Mutex<Option<mpsc::Receiver<()>>>,
+        /// What `screenshot` fails with (`None`: a picture).
+        shot_err: Mutex<Option<ScreenshotError>>,
         dry_run: bool,
     }
 
@@ -1554,7 +1830,27 @@ mod tests {
         fn count(&self, name: &str) -> usize {
             lock(&self.calls).iter().filter(|c| c.as_str() == name).count()
         }
-        /// Number of calls that change system state.
+        /// What the capture side hands over: `[HEAD_ROOM spare][FF D8 .. FF D9]` with TAIL_ROOM
+        /// spare capacity behind the (tiny) JPEG.
+        fn capture() -> ScreenCapture {
+            let jpeg = [0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0xFF, 0xD9];
+            let mut buf = Vec::with_capacity(HEAD_ROOM + jpeg.len() + TAIL_ROOM);
+            buf.resize(HEAD_ROOM, 0);
+            buf.extend_from_slice(&jpeg);
+            ScreenCapture {
+                buf,
+                jpeg: HEAD_ROOM..HEAD_ROOM + jpeg.len(),
+                width: 1920,
+                height: 1080,
+                monitors: 1,
+                desktop: CapturedDesktop::Desktop,
+                session_id: 1,
+                helper_ms: 120,
+                helper_peak_private: 3 << 20,
+                helper_peak_working_set: 20 << 20,
+            }
+        }
+        /// Number of calls that change system state (a screenshot changes nothing).
         fn executed(&self) -> usize {
             lock(&self.calls)
                 .iter()
@@ -1650,6 +1946,14 @@ mod tests {
         fn tailscale_status(&self) -> TailscaleStatus {
             self.record("tailscale_status".into());
             Self::ts_status()
+        }
+        fn screenshot(&self, wake: bool) -> Result<ScreenCapture, ScreenshotError> {
+            self.record(if wake { "screenshot_wake" } else { "screenshot" }.into());
+            self.wait_gate();
+            match lock(&self.shot_err).clone() {
+                Some(e) => Err(e),
+                None => Ok(Self::capture()),
+            }
         }
         fn tailscale_up(&self) -> TailscaleOpResult {
             self.record("tailscale_up".into());
@@ -1875,11 +2179,22 @@ mod tests {
         assert_eq!(classify("tailscale", "up"), Command::TailscaleUp);
         assert_eq!(classify("tailscale", "DOWN"), Command::TailscaleDown);
         assert_eq!(classify("tailscale", "logout"), Command::TailscaleUsage);
+        assert_eq!(classify("screenshot", ""), Command::Screenshot { as_document: false });
+        assert_eq!(classify("screenshot", "file"), Command::Screenshot { as_document: true });
+        assert_eq!(classify("screenshot", "Document now"), Command::Screenshot { as_document: true });
+        assert_eq!(classify("screenshot", "photo"), Command::ScreenshotUsage);
         assert_eq!(classify("rm", "-rf"), Command::Unknown);
         assert_eq!(classify("", ""), Command::Unknown);
         assert_eq!(Command::Lock.state_changing_label().as_deref(), Some("/lock"));
         assert_eq!(Command::Show(Nav::Status).state_changing_label(), None);
         assert_eq!(Command::Cancel.state_changing_label(), None);
+        // a screenshot must not be taken hours late either
+        assert_eq!(Command::Screenshot { as_document: false }.state_changing_label().as_deref(), Some("/screenshot"));
+        assert_eq!(
+            Command::Screenshot { as_document: true }.state_changing_label().as_deref(),
+            Some("/screenshot file")
+        );
+        assert_eq!(Command::ScreenshotUsage.state_changing_label(), None);
     }
 
     #[test]
@@ -2112,17 +2427,19 @@ mod tests {
         assert!(t.starts_with("Ignored /lock sent at "), "{t}");
         assert!(t.contains("older than 5 minutes"));
 
-        for cmd in ["/logout", "/shutdown", "/tailscale up", "/tailscale down"] {
+        for cmd in ["/logout", "/shutdown", "/tailscale up", "/tailscale down", "/screenshot", "/screenshot file"] {
             h.cmd_at(cmd, old);
-            assert!(h.tg.last_text().contains(&format!("Ignored {cmd}")), "{cmd}");
+            assert!(h.tg.last_text().contains(&format!("Ignored {cmd} sent at ")), "{cmd}");
         }
         assert_eq!(h.sys.executed(), 0);
         assert!(h.bot.pending_nonce().is_none());
+        assert_eq!(h.sys.count("screenshot"), 0, "a stale /screenshot takes no picture");
+        assert!(h.tg.photos().is_empty() && h.tg.actions().is_empty());
 
         h.cmd_at("/status", old);
-        assert!(h.tg.last_text().contains("<b>System Status</b>"));
+        assert!(h.tg.last_text().starts_with("📊 <b>System Status</b>"));
         h.cmd_at("/network", old);
-        assert!(h.tg.last_text().contains("<b>Network Status</b>"));
+        assert!(h.tg.last_text().starts_with("🌐 <b>Network Status</b>"));
     }
 
     // ───────────── backlogged button presses ─────────────
@@ -2132,6 +2449,8 @@ mod tests {
         let buttons = [
             "act:lock",
             "act:logout",
+            "act:screenshot",
+            "act:shotwake",
             "ts:up",
             "ts:down",
             "ft:0",
@@ -2156,6 +2475,7 @@ mod tests {
             assert_eq!(h.tg.answers(), vec![(None, false)], "{b}");
             assert_eq!(h.tg.edits(), vec![(MENU_MSG, ui::BACKLOG_IGNORED.to_string())], "{b}");
             assert!(h.tg.sends().is_empty(), "{b}");
+            assert!(h.tg.photos().is_empty() && !h.bot.screenshot_busy(), "{b}");
             assert_no_confirmation(&h.tg);
         }
     }
@@ -2196,22 +2516,22 @@ mod tests {
     fn backlog_read_only_buttons_still_work() {
         let h = harness();
         let expected = [
-            (Nav::Main, "<b>Vigil Remote Control</b>"),
-            (Nav::Status, "<b>System Status</b>"),
-            (Nav::Network, "<b>Network Status</b>"),
-            (Nav::Battery, "<b>Battery Status</b>"),
-            (Nav::History, "<b>Login History</b>"),
-            (Nav::Features, "<b>Features</b>"),
-            (Nav::Tailscale, "<b>Tailscale</b>"),
-            (Nav::Help, "<b>Help</b>"),
-            (Nav::Performance, "<b>Live Performance</b>"),
+            (Nav::Main, "🖥️ <b>Vigil Remote Control</b>"),
+            (Nav::Status, "📊 <b>System Status</b>"),
+            (Nav::Network, "🌐 <b>Network Status</b>"),
+            (Nav::Battery, "🔋 <b>Battery Status</b>"),
+            (Nav::History, "📜 <b>Login History</b>"),
+            (Nav::Features, "⚙️ <b>Features</b>"),
+            (Nav::Tailscale, "🔗 <b>Tailscale</b>"),
+            (Nav::Help, "❓ <b>Help</b>"),
+            (Nav::Performance, "⚡ <b>Live Performance</b>"),
         ];
         assert_eq!(expected.len(), Nav::ALL.len());
         for (nav, needle) in expected {
             h.tg.clear();
             h.press_backlog(nav.data());
             let t = h.tg.last_text();
-            assert!(t.contains(needle), "{}: {t}", nav.data());
+            assert!(t.starts_with(needle), "{}: {t}", nav.data());
             assert_ne!(t, ui::BACKLOG_IGNORED);
             assert_eq!(h.tg.answers().len(), 1, "{}", nav.data());
         }
@@ -2387,7 +2707,7 @@ mod tests {
         let h = harness();
         h.cmd("/status");
         let t = h.tg.last_text();
-        assert!(t.starts_with("<b>System Status</b>\n"), "{t}");
+        assert!(t.starts_with("📊 <b>System Status</b>\n"), "{t}");
         for needle in ["\nComputer: <code>", "\nState: Unlocked\n", "\nBattery: 80% · Charging\n", "\nUptime: 1h 0m\n"]
         {
             assert!(t.contains(needle), "missing {needle:?} in {t}");
@@ -2414,7 +2734,7 @@ mod tests {
         // the menu header: computer, online, state, uptime
         h.cmd("/menu");
         let t = h.tg.last_text();
-        assert!(t.starts_with("<b>Vigil Remote Control</b>\n\nComputer: <code>"), "{t}");
+        assert!(t.starts_with("🖥️ <b>Vigil Remote Control</b>\n\nComputer: <code>"), "{t}");
         assert!(t.contains("\nStatus: 🟢 Online\nState: Unlocked\nUptime: 1h 0m"), "{t}");
         assert!(!t.contains("Queued") && !t.contains("Login monitor"), "{t}");
     }
@@ -2424,6 +2744,8 @@ mod tests {
         for (c, d) in Bot::command_list() {
             assert!(!d.contains("(immediate)") && !d.contains("(asks for confirmation)"), "/{c}: {d}");
             assert!(!d.contains('('), "/{c}: {d}");
+            // plain text, no emoji
+            assert!(d.chars().all(|ch| ch.is_ascii_alphanumeric() || " ,'".contains(ch)), "/{c}: {d}");
         }
         let list: HashMap<&str, &str> = Bot::command_list().into_iter().collect();
         assert_eq!(list["lock"], "Lock the PC");
@@ -2528,6 +2850,264 @@ mod tests {
         assert!(h.ctx.settings.feature(Feature::SshMonitoring));
         assert!(h.tg.answers().contains(&(Some("SSH Monitoring enabled".to_string()), false)));
         assert_no_confirmation(&h.tg);
+    }
+
+    // ───────────── screenshots ─────────────
+
+    /// `/screenshot`: a photo with the caption and buttons, no extra text message; the photo is
+    /// short-lived like every reply (tracked, deleted by the next command).
+    #[test]
+    fn screenshot_command_sends_a_photo_tracked_for_cleanup() {
+        let h = harness();
+        h.say("/screenshot", 20);
+        assert_eq!(h.sys.count("screenshot"), 1);
+        assert_eq!(h.sys.executed(), 0, "a screenshot changes nothing");
+        let photos = h.tg.photos();
+        assert_eq!(photos.len(), 1);
+        let (chat, id, caption, as_document) = photos[0].clone();
+        assert_eq!((chat, as_document), (OWNER, false));
+        assert!(
+            caption.starts_with("📸 <b>Screenshot</b> · <code>TESTPC</code>\n\nScreen: 1920 × 1080\n"),
+            "{caption}"
+        );
+        assert!(caption.contains("\nState: Unlocked\nTaken: "), "{caption}");
+        assert!(!caption.contains("Showing:") && !caption.contains("monitors"), "{caption}");
+        match h.tg.calls().last() {
+            Some(Call::Photo { kb: Some(kb), len, .. }) => {
+                assert_eq!(kb.callback_datas(), vec!["act:screenshot", "nav:main"]);
+                assert_eq!(*len, 8, "the JPEG itself, not the head room");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        assert!(h.tg.sends().is_empty(), "no text message besides the photo");
+        assert_eq!(h.tg.actions(), vec![(OWNER, "upload_photo".to_string())]);
+        assert!(h.tracked(20) && h.tracked(id));
+        assert!(!h.bot.screenshot_busy());
+        // the next command cleans the photo and the command away
+        h.say("/status", 21);
+        assert!(h.tg.deleted().contains(&20) && h.tg.deleted().contains(&id), "{:?}", h.tg.deleted());
+        // listed in Telegram's command menu
+        assert!(Bot::command_list().contains(&("screenshot", "Photo of the PC screen")));
+    }
+
+    /// `/screenshot file` (or `document`) always goes out as a file; anything else gets the usage.
+    #[test]
+    fn screenshot_file_is_sent_as_a_document() {
+        let h = harness();
+        h.cmd("/screenshot file");
+        h.cmd("/screenshot@ExampleBot DOCUMENT");
+        assert_eq!(h.tg.photos().iter().map(|p| p.3).collect::<Vec<_>>(), vec![true, true]);
+        assert_eq!(h.tg.actions().iter().filter(|a| a.1 == "upload_document").count(), 2);
+        h.cmd("/screenshot now");
+        assert!(h.tg.last_text().starts_with("Usage: <code>/screenshot</code>"), "{}", h.tg.last_text());
+        assert_eq!(h.sys.count("screenshot"), 2);
+        assert_eq!(h.tg.photos().len(), 2);
+    }
+
+    /// The button is answered at once with a toast, then the photo arrives as a new message; the
+    /// menu it was pressed on stays as it is.
+    #[test]
+    fn screenshot_button_toasts_then_sends_the_photo() {
+        let h = harness();
+        h.press("act:screenshot");
+        assert_eq!(h.tg.answers(), vec![(Some("Taking a screenshot…".to_string()), false)]);
+        let calls = h.tg.calls();
+        let answered = calls.iter().position(|c| matches!(c, Call::Answer { .. })).unwrap();
+        let photo = calls.iter().position(|c| matches!(c, Call::Photo { .. })).expect("photo");
+        assert!(answered < photo, "{calls:?}");
+        assert!(h.tg.edits().is_empty() && h.tg.sends().is_empty());
+        assert_eq!(h.sys.count("screenshot"), 1);
+        assert!(h.tracked(h.tg.photos()[0].1));
+        // a press on the photo's own button works the same way
+        h.press_on("act:screenshot", h.tg.photos()[0].1);
+        assert_eq!(h.tg.photos().len(), 2);
+    }
+
+    /// One screenshot at a time: a second request while one is running is refused (command: a
+    /// reply, button: an alert), and the next one runs once it is done.
+    #[test]
+    fn screenshot_busy_guard() {
+        let (tx, rx) = mpsc::channel();
+        let sys = MockSys::default();
+        *lock(&sys.gate) = Some(rx);
+        let h = harness_with(sys);
+        // the worker blocks inside the capture
+        h.bot.handle_update(&msg_update(message(
+            user(OWNER, "owner"),
+            chat(OWNER, "private"),
+            "/screenshot",
+            now_unix(),
+        )));
+        assert!(h.bot.screenshot_busy());
+        h.bot.handle_update(&msg_update(message(
+            user(OWNER, "owner"),
+            chat(OWNER, "private"),
+            "/screenshot file",
+            now_unix(),
+        )));
+        assert_eq!(h.tg.last_text(), ui::SCREENSHOT_BUSY);
+        h.bot.handle_update(&cb_update(user(OWNER, "owner"), chat(OWNER, "private"), "act:screenshot", MENU_MSG));
+        assert_eq!(h.tg.answers(), vec![(Some(ui::SCREENSHOT_BUSY.to_string()), true)]);
+        tx.send(()).unwrap();
+        h.bot.join_workers();
+        assert!(!h.bot.screenshot_busy());
+        assert_eq!(h.sys.count("screenshot"), 1);
+        assert_eq!(h.tg.photos().len(), 1);
+        h.cmd("/screenshot");
+        assert_eq!(h.tg.photos().len(), 2);
+    }
+
+    /// A black screen offers "Wake Display and Retry", which captures with `wake`.
+    #[test]
+    fn black_screen_offers_wake_and_retry() {
+        let h = harness();
+        *lock(&h.sys.shot_err) = Some(ScreenshotError::Black);
+        h.cmd("/screenshot");
+        let t = h.tg.last_text();
+        assert!(t.starts_with(&format!("<b>Screen Is Black</b>\n\n{}\n\n", ScreenshotError::Black)), "{t}");
+        assert_eq!(h.tg.last_keyboard_in(OWNER).unwrap().callback_datas(), vec!["act:shotwake", "nav:main"]);
+        assert!(h.tg.photos().is_empty());
+        let black = h.tg.last_sent_id();
+        assert!(h.tracked(black), "the failure reply is short-lived too");
+        *lock(&h.sys.shot_err) = None;
+        h.tg.clear();
+        h.press_on("act:shotwake", black);
+        assert_eq!(h.tg.answers(), vec![(Some("Waking the display…".to_string()), false)]);
+        assert_eq!((h.sys.count("screenshot"), h.sys.count("screenshot_wake")), (1, 1));
+        assert_eq!(h.tg.photos().len(), 1);
+    }
+
+    #[test]
+    fn helper_error_shows_the_failure_screen() {
+        let h = harness();
+        *lock(&h.sys.shot_err) =
+            Some(ScreenshotError::Failed("Windows is switching users, try again in a few seconds.".into()));
+        h.cmd("/screenshot");
+        assert_eq!(
+            h.tg.last_text(),
+            "❌ <b>Screenshot Failed</b>\n\nReason: Windows is switching users, try again in a few seconds."
+        );
+        assert_eq!(h.tg.last_keyboard_in(OWNER).unwrap().callback_datas(), vec!["act:screenshot", "nav:main"]);
+        assert!(h.tg.photos().is_empty());
+        assert_eq!(h.tg.image_attempts.load(Ordering::SeqCst), 0, "nothing to upload");
+        assert!(!h.bot.screenshot_busy());
+    }
+
+    /// A failed upload is reported; a short rate limit is waited out once; a long one is not.
+    #[test]
+    fn upload_errors_and_rate_limits() {
+        let h = harness();
+        lock(&h.tg.image_errors).push(TgError::Network("timeout".into()));
+        h.cmd("/screenshot");
+        assert_eq!(
+            h.tg.last_text(),
+            "❌ <b>Screenshot Failed</b>\n\nReason: The photo could not be sent: network error: timeout"
+        );
+        assert!(h.tg.photos().is_empty());
+        assert_eq!(h.tg.image_attempts.load(Ordering::SeqCst), 1, "never resent after a network error");
+        assert!(!h.bot.screenshot_busy());
+
+        let h = harness();
+        lock(&h.tg.image_errors).push(TgError::RateLimited(0));
+        h.cmd("/screenshot");
+        assert_eq!(h.tg.image_attempts.load(Ordering::SeqCst), 2);
+        assert_eq!(h.tg.photos().len(), 1);
+        assert!(h.tg.sends().is_empty());
+
+        let h = harness();
+        lock(&h.tg.image_errors).extend([TgError::RateLimited(0), TgError::RateLimited(0)]);
+        h.cmd("/screenshot");
+        assert_eq!(h.tg.image_attempts.load(Ordering::SeqCst), 2, "retried once only");
+        assert!(h.tg.last_text().contains("The photo could not be sent: rate limited"), "{}", h.tg.last_text());
+
+        let h = harness();
+        lock(&h.tg.image_errors).push(TgError::RateLimited(SCREENSHOT_MAX_RETRY_WAIT_SECS + 1));
+        h.cmd("/screenshot");
+        assert_eq!(h.tg.image_attempts.load(Ordering::SeqCst), 1, "too long to wait");
+        assert!(h.tg.last_text().contains("The photo could not be sent: rate limited, retry after 31s"));
+    }
+
+    /// Stopping: nothing is captured or sent any more.
+    #[test]
+    fn screenshot_is_skipped_while_stopping() {
+        let h = harness();
+        h.ctx.stop.stop();
+        h.cmd("/screenshot");
+        assert_eq!(h.sys.count("screenshot"), 0);
+        assert!(h.tg.photos().is_empty() && h.tg.sends().is_empty() && h.tg.actions().is_empty());
+        assert!(!h.bot.screenshot_busy());
+    }
+
+    /// Dry-run simulates what changes the PC; a screenshot changes nothing and is real.
+    #[test]
+    fn screenshot_in_dry_run_still_captures() {
+        let h = harness_with(MockSys { dry_run: true, ..Default::default() });
+        h.cmd("/screenshot");
+        h.press("act:screenshot");
+        assert_eq!(h.sys.count("screenshot"), 2);
+        assert_eq!(h.tg.photos().len(), 2);
+    }
+
+    /// The caption names the lock screen and the lock state.
+    #[test]
+    fn screenshot_of_the_lock_screen() {
+        struct LockScreen(MockSys);
+        impl SystemActions for LockScreen {
+            fn check_power(&self, a: PowerAction) -> Result<(), String> {
+                self.0.check_power(a)
+            }
+            fn execute_power(&self, a: PowerAction) -> Result<String, String> {
+                self.0.execute_power(a)
+            }
+            fn lock(&self) -> Result<String, String> {
+                self.0.lock()
+            }
+            fn lock_state(&self) -> LockState {
+                LockState::Locked
+            }
+            fn logout(&self) -> Result<String, String> {
+                self.0.logout()
+            }
+            fn network(&self) -> Result<NetworkInfo, String> {
+                self.0.network()
+            }
+            fn battery(&self) -> Result<BatteryInfo, String> {
+                self.0.battery()
+            }
+            fn screenshot(&self, _: bool) -> Result<ScreenCapture, ScreenshotError> {
+                Ok(ScreenCapture {
+                    width: 3840,
+                    monitors: 2,
+                    desktop: CapturedDesktop::SecureDesktop,
+                    ..MockSys::capture()
+                })
+            }
+            fn tailscale_status(&self) -> TailscaleStatus {
+                self.0.tailscale_status()
+            }
+            fn tailscale_up(&self) -> TailscaleOpResult {
+                self.0.tailscale_up()
+            }
+            fn tailscale_down(&self) -> TailscaleOpResult {
+                self.0.tailscale_down()
+            }
+            fn system_status(&self) -> SystemStatus {
+                self.0.system_status()
+            }
+            fn is_dry_run(&self) -> bool {
+                false
+            }
+        }
+        let ctx = AppContext::for_tests();
+        let tg = Arc::new(MockTg::default());
+        let bot = Bot::new(ctx, tg.clone(), Arc::new(LockScreen(MockSys::default())));
+        bot.handle_update(&msg_update(message(user(OWNER, "o"), chat(OWNER, "private"), "/screenshot", now_unix())));
+        bot.join_workers();
+        let caption = tg.photos().pop().expect("photo").2;
+        assert!(
+            caption.contains("\nScreen: 3840 × 1080 · 2 monitors\nShowing: Lock or sign-in screen\nState: 🔒 Locked\n"),
+            "{caption}"
+        );
     }
 
     // ───────────── confirmations ─────────────
@@ -2686,6 +3266,7 @@ mod tests {
                 vec!["/shutdown", "/restart", "/sleep", "/hibernate", "/lock", "/logout"],
                 vec!["pw:shutdown", "pw:restart", "pw:sleep", "pw:hibernate", "act:lock", "act:logout"],
             ),
+            (Feature::Screenshot, vec!["/screenshot", "/screenshot file"], vec!["act:screenshot", "act:shotwake"]),
         ];
         for (feature, commands, buttons) in cases {
             let expected = format!("<b>{} is disabled</b>\nEnable it in /features.", feature.label());
@@ -2705,8 +3286,15 @@ mod tests {
                 assert_eq!(h.tg.last_text(), expected, "{b}");
                 assert_eq!(h.sys.executed(), 0, "{b}");
                 assert!(h.bot.pending_nonce().is_none());
+                assert_eq!(h.tg.answers().len(), 1, "{b}");
             }
         }
+        // nothing was captured or uploaded while Screenshot was off
+        let h = harness();
+        h.disable(Feature::Screenshot);
+        h.cmd("/screenshot");
+        h.press("act:screenshot");
+        assert_eq!((h.sys.count("screenshot"), h.tg.photos().len(), h.tg.actions().len()), (0, 0, 0));
     }
 
     /// `/performance`, `/perf` and the button measure once each and show the live snapshot;
@@ -2716,10 +3304,14 @@ mod tests {
         let h = harness();
         h.cmd("/performance");
         let text = h.tg.last_text();
-        assert!(text.starts_with("<b>Live Performance</b>"), "{text}");
-        for needle in
-            ["<b>CPU: 12.5%</b>", "├ User: 8.0%", "└ Available: 87.5%", "<b>Memory: 50%</b>", "55.0 °C (131.0 °F)"]
-        {
+        assert!(text.starts_with("⚡ <b>Live Performance</b>"), "{text}");
+        for needle in [
+            "🧠 <b>CPU: 12.5%</b>",
+            "├ User: 8.0%",
+            "└ Available: 87.5%",
+            "💾 <b>Memory: 50%</b>",
+            "55.0 °C (131.0 °F)",
+        ] {
             assert!(text.contains(needle), "missing {needle:?} in {text}");
         }
         assert_eq!(h.sys.count("performance"), 1);
@@ -2732,7 +3324,7 @@ mod tests {
         h.cmd("/status");
         let text = h.tg.last_text();
         assert_eq!(h.sys.count("performance"), 4);
-        let cpu = text.find("<b>CPU: 12.5%</b>").expect("live block in /status");
+        let cpu = text.find("\n\n🧠 <b>CPU: 12.5%</b>\n").expect("live block in /status");
         assert!(cpu > text.find("\nState: ").unwrap(), "{text}");
         // switched off: /status no longer measures, /performance is refused
         h.disable(Feature::PerformanceInfo);
@@ -2813,14 +3405,20 @@ mod tests {
             ui::users_screen(&listed, OWNER),
             ui::paired_screen("MY-PC"),
             ui::already_paired_screen(),
+            ui::screenshot_failed("x"),
+            ui::screenshot_black("x"),
+            ui::backlog_ignored_screen(&CallbackAction::ScreenshotWake, &FeatureSet::default()),
         ];
+        kbs.push(ui::screenshot_keyboard());
         kbs.extend(screens.into_iter().filter_map(|s| s.1));
         // ... plus every keyboard the bot itself produced while navigating everywhere
         let h = harness();
         for nav in Nav::ALL {
             h.press(nav.data());
         }
-        for cmd in ["/menu", "/shutdown", "/lock", "/tailscale up", "/cancel", "hello", "/users", "/pair"] {
+        for cmd in
+            ["/menu", "/shutdown", "/lock", "/tailscale up", "/cancel", "hello", "/users", "/pair", "/screenshot"]
+        {
             h.cmd(cmd);
         }
         kbs.extend(h.tg.keyboards());
@@ -2828,8 +3426,8 @@ mod tests {
         let mut datas: Vec<String> = kbs.iter().flat_map(InlineKeyboardMarkup::callback_datas).collect();
         datas.sort();
         datas.dedup();
-        // 8 nav + 9 ft + 4 pw + 2 act + 2 ts + two cf/cx pairs + um:ls + um:rm
-        assert!(datas.len() >= 31, "only {} distinct buttons", datas.len());
+        // 9 nav + 11 ft + 4 pw + 4 act + 2 ts + two cf/cx pairs + um:ls + um:rm
+        assert!(datas.len() >= 36, "only {} distinct buttons", datas.len());
         for d in datas {
             assert!(d.len() <= ui::MAX_CALLBACK_DATA, "{d} too long");
             let h = harness();
@@ -3234,6 +3832,9 @@ mod tests {
             fn system_status(&self) -> SystemStatus {
                 panic!("boom")
             }
+            fn screenshot(&self, _: bool) -> Result<ScreenCapture, ScreenshotError> {
+                panic!("boom")
+            }
             fn is_dry_run(&self) -> bool {
                 false
             }
@@ -3253,6 +3854,19 @@ mod tests {
         send("/tailscale down");
         bot.join_workers();
         assert!(tg.last_text().contains("Tailscale Down Failed"));
+        // the screenshot worker too: failure screen, flag released, the next request runs again
+        for _ in 0..2 {
+            send("/screenshot");
+            bot.join_workers();
+            assert_eq!(
+                tg.last_text(),
+                "❌ <b>Screenshot Failed</b>\n\nReason: internal error — see the service log",
+                "{}",
+                tg.all_text()
+            );
+            assert!(!bot.screenshot_busy());
+        }
+        assert!(!tg.all_text().contains(ui::SCREENSHOT_BUSY));
     }
 
     // ───────────── multiple users / pairing ─────────────
@@ -3276,7 +3890,7 @@ mod tests {
             assert!(added.added_unix > 0);
             assert_eq!(
                 h.tg.sends(),
-                vec![(STRANGER, "<b>Pairing Complete</b>\nPaired with TESTPC. Send /menu to start.".to_string())]
+                vec![(STRANGER, "✅ <b>Pairing Complete</b>\nPaired with TESTPC. Send /menu to start.".to_string())]
             );
             // the notice goes to every OTHER user (the new one is pre-excluded)
             assert_eq!(h.ctx.queue.len(), 1);
@@ -3411,7 +4025,7 @@ mod tests {
         assert!(h.ctx.pairing.status(now_unix()).active, "malformed input is no guess");
         h.say_as(STRANGER, &format!("/pair {}", code.display()), 60);
         assert!(h.ctx.settings.is_authorized(STRANGER));
-        assert_eq!(h.last_sent_to(STRANGER), "<b>Pairing Complete</b>\nPaired with TESTPC. Send /menu to start.");
+        assert_eq!(h.last_sent_to(STRANGER), "✅ <b>Pairing Complete</b>\nPaired with TESTPC. Send /menu to start.");
     }
 
     /// A valid code redeemed while every slot is taken: the generic denial, nobody is added and
@@ -3458,15 +4072,15 @@ mod tests {
         let h = harness();
         h.add_second();
         for (cmd, needle) in [
-            ("/menu", "<b>Vigil Remote Control</b>"),
-            ("/status", "<b>System Status</b>"),
-            ("/network", "<b>Network Status</b>"),
-            ("/battery", "<b>Battery Status</b>"),
-            ("/history", "<b>Login History</b>"),
-            ("/features", "<b>Features</b>"),
-            ("/tailscale", "<b>Tailscale</b>"),
-            ("/help", "<b>Help</b>"),
-            ("/users", "<b>Telegram Users</b>"),
+            ("/menu", "🖥️ <b>Vigil Remote Control</b>"),
+            ("/status", "📊 <b>System Status</b>"),
+            ("/network", "🌐 <b>Network Status</b>"),
+            ("/battery", "🔋 <b>Battery Status</b>"),
+            ("/history", "📜 <b>Login History</b>"),
+            ("/features", "⚙️ <b>Features</b>"),
+            ("/tailscale", "🔗 <b>Tailscale</b>"),
+            ("/help", "❓ <b>Help</b>"),
+            ("/users", "👥 <b>Telegram Users</b>"),
             ("/cancel", "Nothing to cancel"),
         ] {
             h.say_as(SECOND, cmd, 60);
@@ -3476,6 +4090,10 @@ mod tests {
         h.say_as(SECOND, "/logout", 62);
         h.say_as(SECOND, "/tailscale up", 63);
         assert_eq!((h.sys.count("lock"), h.sys.count("logout"), h.sys.count("tailscale_up")), (1, 1, 1));
+        // a screenshot goes to the user who asked for it, and only to them
+        h.say_as(SECOND, "/screenshot", 65);
+        assert_eq!(h.tg.photos().iter().map(|p| p.0).collect::<Vec<_>>(), vec![SECOND]);
+        assert!(h.ctx.janitor.contains(SECOND, h.tg.photos()[0].1));
         h.say_as(SECOND, "/shutdown", 64);
         let (nonce, msg) = h.tg.last_confirmation_in(SECOND);
         assert_eq!(h.bot.pending_nonce_for(SECOND).as_deref(), Some(nonce.as_str()));
@@ -3486,13 +4104,15 @@ mod tests {
         assert!(!h.ctx.settings.feature(Feature::SshMonitoring));
         h.press_as(SECOND, "act:lock", MENU_MSG);
         h.press_as(SECOND, "nav:status", MENU_MSG);
+        h.press_as(SECOND, "act:screenshot", MENU_MSG);
         assert_eq!(h.sys.count("lock"), 2);
+        assert_eq!(h.sys.count("screenshot"), 2);
         // everything happened in the second user's chat
         let chats: Vec<i64> =
             h.tg.calls()
                 .into_iter()
                 .filter_map(|c| match c {
-                    Call::Send { chat, .. } | Call::Edit { chat, .. } => Some(chat),
+                    Call::Send { chat, .. } | Call::Edit { chat, .. } | Call::Photo { chat, .. } => Some(chat),
                     _ => None,
                 })
                 .collect();

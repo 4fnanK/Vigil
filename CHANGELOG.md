@@ -5,6 +5,85 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.1.0] - 2026-12-23
+
+### Added
+
+- **`/screenshot`** (also the **Screenshot** button in the main menu): a picture of everything the
+  PC's display shows, all monitors as one image. It also captures the lock screen, the sign-in
+  screen and Windows security prompts (UAC), so you can see what the PC shows even when nobody is
+  signed in. It works while the display is switched off and never wakes it; the picture then
+  takes a few seconds longer. When the picture would be completely black (laptop lid closed,
+  monitor unplugged, or protected content on the screen), Vigil sends an explanation instead,
+  with a **Wake Display and Retry** button.
+- **`/screenshot file`** sends the same picture as a JPEG file: full resolution, not recompressed
+  by Telegram. A picture beyond Telegram's photo limits is sent as a file automatically.
+- How a screenshot is handled:
+  - It is taken by a short-lived helper process (`Vigil.exe --screenshot`, the same program file)
+    in the session the display shows. The helper peaks at about 2.7 MB of private memory at
+    1920×1080 and exits after the capture; the idle service does not grow.
+  - The picture exists only in memory and is never written to disk. The photo in the chat is
+    deleted by the chat auto-clean like any other reply.
+  - Every request is recorded in `security.log`.
+  - A `/screenshot` older than 5 minutes, or a Screenshot button press that Telegram kept while
+    Vigil was offline, is not carried out.
+- New feature switch **Screenshot** (`screenshot`, on by default). There are now eleven feature
+  switches.
+- `Vigil.exe screenshot [--wake] [--out FILE]`: takes a screenshot exactly the way `/screenshot`
+  does and prints the screen size, the captured desktop, the time and the helper's peak memory.
+  `--out` saves the JPEG; nothing else ever writes a screenshot to disk.
+
+### Changed
+
+- **Telegram screens:** a small set of emoji on titles, sections and the main menu, one each, in
+  the same layout as the alerts (for example **📊 System Status**, **🧠 CPU** and **[🔌 Shutdown]**).
+- **New icon:** a white paper plane with a dashed trail climbs over a sky-blue shield: Vigil
+  watches the PC and reports to Telegram. While the service is not running, the tray shows a grey
+  shield with the plane struck through. The 16, 20, 24 and 32 px frames are tuned by hand, so the
+  plane stays sharp in the notification area.
+- **Helper processes start without a console.** Vigil's own helpers (lock, Wi-Fi name,
+  performance, screenshot) and the Tailscale command-line tool no longer get a hidden console
+  each. That saves a `conhost.exe` process of about 1.3 MB private memory per run.
+- **Tailscale status without `tailscale.exe`.** The status is read from the Tailscale service's
+  own local interface (a named pipe) in a few milliseconds. `tailscale.exe`, a process of about
+  50 MB peak commit plus a console, is only started for Up and Down, or once when that read fails.
+  During `/tailscale up` the status is checked every half second instead of every 2 seconds.
+- **Lighter tray icon.**
+  - About 0.3 MB less private memory, 10 fewer DLLs and one thread fewer. The tray no longer
+    loads the network, TLS and event-log libraries that only the service needs, nor the Windows
+    image codecs: the icon frames up to 48 px are now stored as plain bitmaps.
+  - It runs with EcoQoS, except while a menu or dialog is open, and gives freed heap memory back
+    after menus and refreshes.
+  - **Open Dashboard** opens the browser through a separate, short-lived `explorer.exe`. Opening
+    the link inside the tray loaded about 2.5 MB and 30 DLLs into it for the rest of the session.
+- **Quieter, smaller service.**
+  - One permanent thread fewer: the thread that starts the service now exits once the service
+    runs. Service controls (stop, sleep, resume, sign-ins) are handled on a short-lived thread.
+  - The notification sender no longer wakes up every hour while the queue is empty.
+  - Without OpenSSH Server, its missing event logs are looked for once an hour and when the
+    settings change, instead of six times an hour.
+  - During a burst of events (a password-guessing attempt, for example) the login history file
+    is written at most every 30 seconds instead of every 5. A single sign-in is still written at
+    once.
+  - **Status → Performance → Status** within 10 seconds reuses the measurement instead of starting
+    the performance helper again (about one second and 2 MB saved). **Refresh** always measures
+    again.
+  - Fewer libraries at start: the network, TLS, random-number and event-log libraries are
+    delay-loaded, so the tray icon never loads them, and `psapi.dll` is no longer used.
+    The data folder's permissions are checked without loading `ntmarta.dll`.
+  - Smaller steady costs: the 10-minute audit-policy check no longer adjusts the process token
+    every time, the buffers kept for reading events are half as large, and each event reads only
+    the feature switches it needs instead of a copy of all settings.
+- **Uploads.** Requests to Telegram can now carry files. A large body is sent straight from
+  memory without a copy, with a time limit that grows with its size: 15 seconds plus one second
+  per 16 KiB, at most 10 minutes. On the direct connection an upload that makes no progress for
+  15 seconds is stopped.
+
+### Fixed
+
+- The first `/network` after a boot could lose the Wi-Fi name: loading the Wi-Fi libraries from
+  disk was measured at 8 seconds, exactly the helper's time limit. The limit is now 15 seconds.
+
 ## [2.0.0] - 2026-12-22
 
 ### Added
@@ -165,6 +244,7 @@ First public release (as Predator Remote Controller).
 - **Build and release tooling.** `scripts/build.ps1`, `scripts/test.ps1` and `scripts/measure.ps1`,
   CI on GitHub Actions, and tag-triggered releases with SHA-256 checksums.
 
+[2.1.0]: https://github.com/4fnanK/Vigil/releases/tag/v2.1.0
 [2.0.0]: https://github.com/4fnanK/Vigil/releases/tag/v2.0.0
 [1.1.0]: https://github.com/4fnanK/Vigil/releases/tag/v1.1.0
 [1.0.2]: https://github.com/4fnanK/Vigil/releases/tag/v1.0.2

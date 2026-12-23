@@ -1,6 +1,6 @@
 [package]
 name = "vigil"
-version = "2.0.0"
+version = "2.1.0"
 edition = "2024"
 rust-version = "1.88"
 description = "Vigil - lightweight Windows remote control and login monitor via Telegram"
@@ -75,12 +75,15 @@ features = [
     "Win32_System_Time",
     "Win32_System_WindowsProgramming",
     "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ]
 
-# COM/WinRT projection, used ONLY for the Wi-Fi SSID lookup that works without
-# location permission (WlanConnectionProfileDetails.GetConnectedSsid / NLM).
+# COM/WinRT projection, used ONLY in short-lived helper processes, never by the service itself:
+# the Wi-Fi SSID lookup that works without location permission
+# (WlanConnectionProfileDetails.GetConnectedSsid / NLM, `ssid-helper`) and the WIC JPEG encoder of
+# the screenshot helper (`--screenshot`: Imaging, IStream, IPropertyBag2, VARIANT).
 [dependencies.windows]
 version = "0.62"
 default-features = false
@@ -89,10 +92,21 @@ features = [
     "Foundation",
     "Foundation_Collections",
     "Networking_Connectivity",
+    "Win32_Graphics_Imaging",
     "Win32_Networking_NetworkListManager",
     "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Ole",
+    "Win32_System_Variant",
     "Win32_System_WinRT",
 ]
+
+# Not a new crate: `windows` is built on it already. The screenshot helper's COM stream uses the
+# `#[implement]` macro (re-exported as `windows::core::implement`), whose expansion names
+# `::windows_core`, so the crate must also be a direct dependency.
+[dependencies.windows-core]
+version = "0.62"
+default-features = false
 
 [dev-dependencies]
 # Only used by examples/icongen.rs to compress PNG icon frames. Not linked into release binaries.

@@ -7,6 +7,7 @@
 //! 0 is restored as `POLICY_AUDIT_EVENT_NONE` (4).
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::{Deserialize, Serialize};
 use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_PRIVILEGE_NOT_HELD};
@@ -111,14 +112,38 @@ fn audit_error(op: &str, code: u32) -> String {
     }
 }
 
+/// SeSecurityPrivilege was enabled in the process token (see [`enable_security_privilege`]).
+static SECURITY_PRIVILEGE_ENABLED: AtomicBool = AtomicBool::new(false);
+
 /// Enable SeSecurityPrivilege in the process token. Failure is not fatal (the API may still be
 /// allowed through AUDIT_QUERY/SET_SYSTEM_POLICY access); the error text is returned for context.
+///
+/// A success is remembered for the life of the process: nothing in Vigil ever disables the
+/// privilege again (only `SeShutdownPrivilege` is enabled elsewhere), so the periodic audit
+/// re-check skips the token round trip (LookupPrivilegeValue, an LSA call, plus OpenProcessToken
+/// and AdjustTokenPrivileges). A failure is retried on the next call.
 fn enable_security_privilege() -> Option<String> {
-    let r = std::panic::catch_unwind(|| crate::sys::privilege::enable_privilege("SeSecurityPrivilege"));
-    match r {
-        Ok(Ok(())) => None,
-        Ok(Err(e)) => Some(e.to_string()),
-        Err(_) => Some("privilege helper failed".to_string()),
+    enable_once(&SECURITY_PRIVILEGE_ENABLED, || {
+        match std::panic::catch_unwind(|| crate::sys::privilege::enable_privilege("SeSecurityPrivilege")) {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) => Err(e.to_string()),
+            Err(_) => Err("privilege helper failed".to_string()),
+        }
+    })
+}
+
+/// Run `enable` unless `done` says it already succeeded; remember a success. Returns the error
+/// text of a failed attempt.
+fn enable_once(done: &AtomicBool, enable: impl FnOnce() -> Result<(), String>) -> Option<String> {
+    if done.load(Ordering::Acquire) {
+        return None;
+    }
+    match enable() {
+        Ok(()) => {
+            done.store(true, Ordering::Release);
+            None
+        }
+        Err(e) => Some(e),
     }
 }
 
@@ -354,6 +379,37 @@ fn retry_plan(wrong: &[Mismatch]) -> (PolicyChanges, PolicyChanges) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn privilege_is_enabled_once_and_failures_are_retried() {
+        let done = AtomicBool::new(false);
+        let mut calls = 0;
+        assert_eq!(
+            enable_once(&done, || {
+                calls += 1;
+                Err("not held".into())
+            }),
+            Some("not held".into())
+        );
+        assert!(!done.load(Ordering::Acquire), "a failure is not remembered");
+        assert_eq!(
+            enable_once(&done, || {
+                calls += 1;
+                Ok(())
+            }),
+            None
+        );
+        assert!(done.load(Ordering::Acquire));
+        // later calls skip the token work entirely
+        assert_eq!(
+            enable_once(&done, || {
+                calls += 1;
+                Err("must not run".into())
+            }),
+            None
+        );
+        assert_eq!(calls, 2);
+    }
 
     #[test]
     fn guids_match_auditpol() {

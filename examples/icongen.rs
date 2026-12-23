@@ -4,22 +4,38 @@
 //! shapes, 8x8 supersampling per pixel, premultiplied compositing) and writes:
 //!
 //! * `assets/vigil.ico` — normal icon, frames 16, 20, 24, 32, 40, 48, 64, 128, 256 px
-//! * `assets/vigil-off.ico` — "service stopped" variant (grey shield, closed eye), 16–48 px
+//! * `assets/vigil-off.ico` — "service stopped" variant (grey shield, plane struck through), 16–48 px
 //! * `assets/vigil-256.png`, `assets/vigil-off-48.png` — previews for the README and the bot
-//! * `assets/preview-sizes.png` — contact sheet: the 16/24/32 px frames at 8x zoom plus every
+//! * `assets/preview-sizes.png` — contact sheet: the 16/20/24/32 px frames at 8x zoom plus every
 //!   frame of both icons at 1:1, on the dark and the light Windows taskbar colour
 //!
-//! Artwork: a watchful eye on a heater shield. The shield is a blue diagonal gradient with a soft
-//! top-left light, a thin light edge (so it stays visible on a dark taskbar) and, from 48 px, an
-//! engraved inner outline. The eye is a white almond with an amber iris, a deep navy pupil and a
-//! catchlight. The stopped variant is the same shield in grey with the eye closed (lid line and
-//! lashes). It is drawn from code only — no external art, fonts or third-party logos. The 16–32 px
-//! frames use hand-hinted geometry (shield edges on the pixel grid, a larger eye) so they stay
-//! crisp in the notification area.
+//! Artwork: a paper plane climbing over a heater shield — Vigil keeps watch and reports to
+//! Telegram. The shield is a diagonal gradient from sky blue to royal blue with a soft top-left
+//! light, a thin light edge (so it stays visible on a dark taskbar) and, from 48 px, an engraved
+//! inner outline and a darker right half. The plane flies to the top right: a white upper wing, a
+//! pale blue lower wing with the fold between them and, from 40 px, a soft drop shadow. Behind it a
+//! dashed trail curves up out of the bottom left into its line of flight: three dashes from 128 px,
+//! two at 48 and 64 px, one hand-placed dash at 20–40 px and none at 16 px. The stopped variant is
+//! the shield in grey with the plane greyed out, no trail, and a white slash through it. It is
+//! drawn from code only — no external art, fonts or third-party logos; the plane is a generic
+//! paper plane, not Telegram's logo. The 16–32 px frames use hand-hinted geometry (shield edges on
+//! the pixel grid, a plane that fills the shield) so they stay crisp in the notification area.
 //!
-//! Every frame is a 32-bit RGBA PNG. The PNG container (chunks, CRC-32, row filters) and the zlib
-//! wrapper (header + Adler-32) are written here; only the DEFLATE step uses `miniz_oxide` (a
-//! dev-dependency, never linked into the release binaries).
+//! Frames of 48 px and smaller are stored as uncompressed 32-bit DIBs (`BITMAPINFOHEADER`, BGRA
+//! with straight alpha, plus the 1-bit AND mask); the 64, 128 and 256 px frames are 32-bit RGBA
+//! PNGs. The split is about memory, not file size: user32 decodes a PNG icon frame through WIC,
+//! which maps `windowscodecs.dll` and `iconcodecservice.dll` into the calling process for good.
+//! The tray loads its notification-area icons (`SM_CXSMICON`: 16–48 px up to 300 % scaling) at
+//! start, so PNG frames there cost it about 0.3 MB private memory and 2 MB working set for its
+//! whole life; a DIB frame is decoded by user32 itself. The large frames are drawn by Explorer
+//! (file icon, in its own process) and reach the tray only above 300 % scaling, so they stay PNG
+//! to keep the executable small. Both encodings carry the same pixels, and the AND mask is set
+//! exactly where alpha is 0, which is the mask user32 derives from a PNG frame, so the icon
+//! handles are the same as with PNG frames.
+//!
+//! The PNG container (chunks, CRC-32, row filters) and the zlib wrapper (header + Adler-32) are
+//! written here; only the DEFLATE step uses `miniz_oxide` (a dev-dependency, never linked into the
+//! release binaries).
 //!
 //! The `.res` writer in `build.rs` is compiled into this example's test target too, so the
 //! generated icons are verified against the code that embeds them (`cargo test --example icongen`).
@@ -37,6 +53,8 @@ type AppResult<T> = Result<T, Box<dyn Error>>;
 const NORMAL_SIZES: [u32; 9] = [16, 20, 24, 32, 40, 48, 64, 128, 256];
 /// Frames of `vigil-off.ico` (tray only).
 const OFF_SIZES: [u32; 6] = [16, 20, 24, 32, 40, 48];
+/// Largest frame written as an uncompressed DIB; larger frames are PNG (see the module docs).
+const DIB_MAX_SIZE: u32 = 48;
 /// Supersampling grid per pixel axis (8x8 = 64 coverage samples per pixel).
 const SUPERSAMPLE: u32 = 8;
 
@@ -152,6 +170,8 @@ enum Shape {
         b: P2,
         hw: f32,
     },
+    /// Closed simple polygon (convex or not), vertices in order.
+    Polygon(Vec<P2>),
     Union(Vec<Shape>),
     Intersect(Vec<Shape>),
     Subtract(Box<Shape>, Box<Shape>),
@@ -205,12 +225,40 @@ impl Shape {
                 let t = if len2 > 0.0 { (pa.dot(ba) / len2).clamp(0.0, 1.0) } else { 0.0 };
                 (pa - ba * t).len() - hw
             }
+            Shape::Polygon(v) => sd_polygon(v, p),
             Shape::Union(shapes) => shapes.iter().map(|s| s.sd(p)).fold(f32::INFINITY, f32::min),
             Shape::Intersect(shapes) => shapes.iter().map(|s| s.sd(p)).fold(f32::NEG_INFINITY, f32::max),
             Shape::Subtract(a, b) => a.sd(p).max(-b.sd(p)),
             Shape::Offset(a, d) => a.sd(p) - d,
         }
     }
+}
+
+/// Exact signed distance to a simple polygon: the distance to the nearest edge, negative inside
+/// (a ray from `p` towards +x crosses an odd number of edges).
+fn sd_polygon(v: &[P2], p: P2) -> f32 {
+    let n = v.len();
+    if n < 3 {
+        return f32::INFINITY;
+    }
+    let mut d = (p - v[0]).dot(p - v[0]);
+    let mut s = 1.0f32;
+    let mut j = n - 1;
+    for i in 0..n {
+        let e = v[j] - v[i];
+        let w = p - v[i];
+        let t = if e.dot(e) > 0.0 { (w.dot(e) / e.dot(e)).clamp(0.0, 1.0) } else { 0.0 };
+        let b = w - e * t;
+        d = d.min(b.dot(b));
+        let c0 = p.y >= v[i].y;
+        let c1 = p.y < v[j].y;
+        let c2 = e.x * w.y > e.y * w.x;
+        if (c0 && c1 && c2) || (!c0 && !c1 && !c2) {
+            s = -s;
+        }
+        j = i;
+    }
+    s * d.sqrt()
 }
 
 /// Wraps an angle into (-PI, PI].
@@ -455,13 +503,13 @@ fn render(size: u32, layers: &[Layer]) -> Image {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Variant {
-    /// Service running: blue shield, open eye with an amber iris.
+    /// Service running: blue shield, white paper plane with its trail.
     Normal,
-    /// Service stopped: grey shield, closed eye.
+    /// Service stopped: grey shield, the plane greyed out and struck through.
     Stopped,
 }
 
-/// Logo geometry for one frame size, in pixels.
+/// Shield geometry for one frame size, in pixels.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Geom {
     size: f32,
@@ -475,16 +523,6 @@ struct Geom {
     corner: f32,
     /// Radius that rounds off the bottom tip of the shield.
     tip_radius: f32,
-    /// Centre of the eye.
-    eye: P2,
-    /// Width and height of the almond-shaped eye.
-    eye_w: f32,
-    eye_h: f32,
-    /// Iris and pupil radius.
-    iris_r: f32,
-    pupil_r: f32,
-    /// Half thickness of the closed-eye stroke (stopped variant).
-    lid_hw: f32,
 }
 
 /// Master design on a 256 px grid; 40, 48 px and the large frames are scaled from it, the
@@ -498,20 +536,13 @@ const MASTER: Geom = Geom {
     tip: 250.0,
     corner: 46.0,
     tip_radius: 18.0,
-    eye: p2(128.0, 112.0),
-    eye_w: 160.0,
-    eye_h: 94.0,
-    iris_r: 41.0,
-    pupil_r: 18.0,
-    lid_hw: 9.0,
 };
 
 impl Geom {
     fn for_size(size: u32) -> Geom {
         let s = size as f32;
-        // [left, right, top, shoulder, tip], corner, tip radius, eye centre,
-        // [eye width, eye height, iris, pupil, lid half thickness].
-        let hinted = |x: [f32; 5], corner, tip_radius, eye: (f32, f32), e: [f32; 5]| Geom {
+        // [left, right, top, shoulder, tip], corner, tip radius.
+        let hinted = |x: [f32; 5], corner, tip_radius| Geom {
             size: s,
             left: x[0],
             right: x[1],
@@ -520,18 +551,12 @@ impl Geom {
             tip: x[4],
             corner,
             tip_radius,
-            eye: p2(eye.0, eye.1),
-            eye_w: e[0],
-            eye_h: e[1],
-            iris_r: e[2],
-            pupil_r: e[3],
-            lid_hw: e[4],
         };
         match size {
-            16 => hinted([1.0, 15.0, 0.0, 6.0, 16.0], 2.5, 1.0, (8.0, 7.0), [12.6, 7.0, 2.6, 1.15, 1.0]),
-            20 => hinted([1.0, 19.0, 0.0, 8.0, 20.0], 3.5, 1.3, (10.0, 9.0), [15.6, 9.0, 3.3, 1.45, 1.0]),
-            24 => hinted([2.0, 22.0, 1.0, 9.0, 24.0], 4.0, 1.6, (12.0, 10.5), [17.4, 10.0, 3.6, 1.6, 1.15]),
-            32 => hinted([2.0, 30.0, 1.0, 12.0, 32.0], 5.5, 2.2, (16.0, 14.0), [23.0, 13.0, 5.0, 2.1, 1.35]),
+            16 => hinted([1.0, 15.0, 0.0, 6.0, 16.0], 2.5, 1.0),
+            20 => hinted([1.0, 19.0, 0.0, 8.0, 20.0], 3.5, 1.3),
+            24 => hinted([2.0, 22.0, 1.0, 9.0, 24.0], 4.0, 1.6),
+            32 => hinted([2.0, 30.0, 1.0, 12.0, 32.0], 5.5, 2.2),
             _ => Self::scaled(size),
         }
     }
@@ -549,12 +574,6 @@ impl Geom {
             tip: snap(MASTER.tip),
             corner: MASTER.corner * k,
             tip_radius: MASTER.tip_radius * k,
-            eye: MASTER.eye * k,
-            eye_w: MASTER.eye_w * k,
-            eye_h: MASTER.eye_h * k,
-            iris_r: MASTER.iris_r * k,
-            pupil_r: MASTER.pupil_r * k,
-            lid_hw: (MASTER.lid_hw * k).max(1.0),
         }
     }
 
@@ -584,43 +603,162 @@ impl Geom {
         Shape::Union(vec![upper, lower, Shape::circle(p2(cx, yc), rt)])
     }
 
-    /// Almond-shaped eye: the lens where two equal circles overlap.
-    fn almond(&self) -> Shape {
-        let (w, h) = (self.eye_w, self.eye_h);
-        let rho = (w * w / (2.0 * h) + h * 0.5) * 0.5;
-        let k = rho - h * 0.5;
-        Shape::Intersect(vec![Shape::circle(self.eye + p2(0.0, k), rho), Shape::circle(self.eye - p2(0.0, k), rho)])
+    /// The shield shrunk by its light edge: trail dashes and the plane's shadow stay inside it.
+    fn inside(&self) -> Shape {
+        Shape::offset(self.shield(), -(self.size / 64.0).max(1.0))
+    }
+}
+
+/// The paper plane, seen from above and flying to the top right. `n` is the nose; the upper wing
+/// is the triangle `n, l, fu` and the lower wing is `n, fl, b`. Where `fu` and `fl` differ, a thin
+/// wedge of shield shows between the two wings: the fold.
+#[derive(Clone, Copy, Debug)]
+struct Plane {
+    n: P2,
+    l: P2,
+    fu: P2,
+    fl: P2,
+    b: P2,
+}
+
+impl Plane {
+    const fn new(n: (f32, f32), l: (f32, f32), fu: (f32, f32), fl: (f32, f32), b: (f32, f32)) -> Plane {
+        Plane { n: p2(n.0, n.1), l: p2(l.0, l.1), fu: p2(fu.0, fu.1), fl: p2(fl.0, fl.1), b: p2(b.0, b.1) }
     }
 
-    /// Closed eye of the stopped variant: a lid line sagging downwards, plus lashes from 20 px up.
-    fn closed_eye(&self) -> Shape {
-        let half_chord = self.eye_w * 0.43;
-        let sag = self.eye_h * 0.34;
-        let rho = (half_chord * half_chord + sag * sag) / (2.0 * sag);
-        let lowest = self.eye.y + sag * 0.5;
-        let c = p2(self.eye.x, lowest - rho);
-        let half = (half_chord / rho).asin();
-        let down = PI * 0.5;
-        let hw = self.lid_hw;
-        let mut parts = vec![Shape::Arc { c, r: rho, hw, a0: down - half, a1: down + half }];
-        if self.size >= 20.0 {
-            let len = (self.eye_h * 0.26).max(2.0);
-            for t in [-0.62f32, 0.0, 0.62] {
-                let a = down + t * half;
-                let dir = p2(a.cos(), a.sin());
-                parts.push(Shape::Segment { a: c + dir * rho, b: c + dir * (rho + len), hw: hw * 0.85 });
-            }
+    fn map(&self, f: impl Fn(P2) -> P2) -> Plane {
+        Plane { n: f(self.n), l: f(self.l), fu: f(self.fu), fl: f(self.fl), b: f(self.b) }
+    }
+
+    fn upper(&self) -> Shape {
+        Shape::Polygon(vec![self.n, self.l, self.fu])
+    }
+
+    fn lower(&self) -> Shape {
+        Shape::Polygon(vec![self.n, self.fl, self.b])
+    }
+
+    fn outline(&self) -> Shape {
+        Shape::Union(vec![self.upper(), self.lower()])
+    }
+}
+
+/// The plane drawing on the 256 px grid, before it is scaled and placed.
+const DRAWING: Plane = Plane::new((212.0, 60.0), (40.0, 118.0), (104.0, 141.0), (115.0, 151.0), (127.0, 196.0));
+
+/// 128 px and up: the drawing at this scale leaves room for the three-dash trail, and the plane
+/// and the trail stay at least 10 px (on the 256 px grid) clear of the engraved inner outline.
+const LARGE_SCALE: f32 = 0.74;
+/// 48 and 64 px draw only two dashes, which need less room: the plane is a little larger there,
+/// so it does not shrink from the 40 px frame and the shield does not look empty.
+const MID_SCALE: f32 = 0.80;
+
+/// The drawing scaled by `k` about its nose, with the nose at (203, 65) on the 256 px grid.
+fn plane_at(k: f32) -> Plane {
+    let nose = p2(203.0, 65.0);
+    DRAWING.map(|q| nose + (q - DRAWING.n) * k)
+}
+
+/// The bold plane that fills the shield where there is no full trail to make room for (the 40 px
+/// frame, and the stopped icon from 40 px): the drawing scaled 0.88 about the shield's centre,
+/// with the wing tip moved 3.5 px towards the nose and the tail on the centre line.
+fn bold_plane() -> Plane {
+    let c = p2(126.0, 134.0);
+    let mut m = DRAWING.map(|q| c + (q - c) * 0.88 + p2(2.0, 4.0));
+    let top = m.n - m.l;
+    m.l = m.l + top * (3.5 / top.len());
+    m.b.x = 128.0;
+    m
+}
+
+/// The plane of one frame. 16–32 px are hand-hinted (the plane fills the shield, its vertices on
+/// half or quarter pixels); 40 px is the bold plane, 48–64 px the mid-size and 128 px and up the large one.
+fn plane_for(size: u32) -> Plane {
+    match size {
+        16 => Plane::new((14.0, 2.0), (2.0, 8.0), (7.5, 9.5), (7.5, 9.5), (8.5, 13.0)),
+        20 => Plane::new((16.5, 3.5), (2.5, 10.5), (8.5, 12.25), (9.25, 13.0), (10.0, 16.5)),
+        24 => Plane::new((20.0, 4.5), (3.5, 12.75), (11.0, 15.0), (12.0, 15.75), (12.5, 19.5)),
+        32 => Plane::new((26.5, 6.5), (4.0, 15.5), (14.0, 19.0), (15.25, 20.0), (17.0, 25.5)),
+        40 => bold_plane().map(|p| p * (40.0 / 256.0)),
+        41..128 => plane_at(MID_SCALE).map(|p| p * (size as f32 / 256.0)),
+        _ => plane_at(LARGE_SCALE).map(|p| p * (size as f32 / 256.0)),
+    }
+}
+
+/// The trail follows a circle of this radius (256 px grid) that ends [`TRAIL_GAP`] behind the
+/// plane's notch, tangent to its line of flight, and bends so that it rises out of the bottom
+/// left of the shield.
+const TRAIL_RADIUS: f32 = 75.0;
+const TRAIL_GAP: f32 = 8.0;
+/// Trail dashes from the plane backwards: (length, gap before it, half width), 256 px grid.
+const TRAIL_DASHES: [(f32, f32, f32); 3] = [(24.0, 0.0, 5.2), (18.0, 8.0, 4.6), (12.0, 8.0, 4.0)];
+const TRAIL: Rgba = rgba(0xFFFFFF, 0.95);
+
+/// The first `count` trail dashes behind plane `p`, scaled by `k`, never thinner than 2 px.
+fn trail_dashes(p: &Plane, k: f32, count: usize) -> Vec<Shape> {
+    let notch = (p.fu + p.fl) * 0.5;
+    let axis = p.n - notch;
+    let d = axis * (1.0 / axis.len());
+    let end = notch - d * (TRAIL_GAP * k);
+    // Centre on the right of the heading (y down): the path turns clockwise into the plane.
+    let r = TRAIL_RADIUS * k;
+    let c = end + p2(-d.y, d.x) * r;
+    let a_end = (end.y - c.y).atan2(end.x - c.x);
+    let mut s = 0.0;
+    let mut out = Vec::new();
+    for &(len, gap, hw) in TRAIL_DASHES.iter().take(count) {
+        let (len, gap, hw) = (len * k, gap * k, (hw * k).max(1.0));
+        s += gap;
+        // Round caps add `hw` at both ends of the arc.
+        out.push(Shape::Arc { c, r, hw, a0: a_end - (s + len - hw) / r, a1: a_end - (s + hw) / r });
+        s += len;
+    }
+    out
+}
+
+/// The trail of one frame, nearest the plane first. 20–40 px have room for one hand-placed dash in
+/// the free corner under the wing, aimed along the curve into the notch; 16 px has none.
+fn trail_for(size: u32) -> Vec<Shape> {
+    let tray_dash = |a, b, hw| vec![Shape::Segment { a, b, hw }];
+    match size {
+        20 => tray_dash(p2(5.5, 15.5), p2(7.5, 13.5), 0.55),
+        24 => tray_dash(p2(6.5, 18.5), p2(8.5, 17.0), 0.7),
+        32 => tray_dash(p2(8.0, 24.5), p2(11.0, 22.5), 0.9),
+        40 => tray_dash(p2(10.5, 30.0), p2(14.0, 27.5), 1.1),
+        0..48 => Vec::new(),
+        48..128 => trail_dashes(&plane_for(size), size as f32 / 256.0, 2),
+        _ => trail_dashes(&plane_for(size), size as f32 / 256.0, 3),
+    }
+}
+
+/// Stopped: a white slash from the top left to the bottom right, and the half width of the channel
+/// it cuts into the plane on each side.
+fn slash_for(size: u32) -> (Shape, f32) {
+    let (a, b, hw, gap) = match size {
+        16 => (p2(3.0, 3.0), p2(11.5, 11.5), 1.0, 0.8),
+        20 => (p2(4.0, 4.0), p2(14.0, 14.0), 1.0, 0.9),
+        24 => (p2(5.0, 5.0), p2(17.0, 17.0), 1.15, 1.0),
+        32 => (p2(7.0, 7.0), p2(23.0, 23.0), 1.4, 1.3),
+        _ => {
+            let k = size as f32 / 256.0;
+            (p2(62.0, 58.0) * k, p2(190.0, 186.0) * k, 10.0 * k, 11.0 * k)
         }
-        Shape::Union(parts)
-    }
+    };
+    (Shape::Segment { a, b, hw }, gap)
+}
 
-    /// Small white highlight on the iris (32 px and up).
-    fn catchlight(&self) -> Option<Shape> {
-        (self.size >= 32.0).then(|| {
-            let off = self.iris_r * 0.38;
-            Shape::circle(self.eye + p2(off, -off), (self.iris_r * 0.24).max(0.9))
-        })
+/// The stopped plane: with no trail to make room for, the bold plane fills the shield from 40 px;
+/// 16–32 px keep the hand-hinted planes, which already fill it, and from 24 px down it is one flat
+/// silhouette (fold closed).
+fn stopped_plane(size: u32) -> Plane {
+    let mut p = match size {
+        0..40 => plane_for(size),
+        _ => bold_plane().map(|q| q * (size as f32 / 256.0)),
+    };
+    if size <= 24 {
+        p.fl = p.fu;
     }
+    p
 }
 
 struct Palette {
@@ -629,22 +767,21 @@ struct Palette {
     gloss: Rgba,
     edge: Rgba,
     inset_line: Rgba,
-    /// Eye colour under the upper lid (large frames) and elsewhere.
-    eye_shade: Rgba,
-    eye: Rgba,
-    eye_glow: Rgba,
 }
 
+/// Sky blue at the top left into royal blue at the tip.
 const NORMAL_PALETTE: Palette = Palette {
-    shield_light: rgb(0x4C8EFF),
-    shield_dark: rgb(0x2639C7),
+    shield_light: rgb(0x2E95EE),
+    shield_dark: rgb(0x2447D0),
     gloss: rgba(0xFFFFFF, 0.20),
-    edge: rgba(0xA9C8FF, 0.55),
-    inset_line: rgba(0xFFFFFF, 0.22),
-    eye_shade: rgb(0xC9D8F6),
-    eye: rgb(0xFFFFFF),
-    eye_glow: rgba(0x9EC2FF, 0.55),
+    edge: rgba(0xB0E0FF, 0.60),
+    inset_line: rgba(0xFFFFFF, 0.24),
 };
+
+/// 32 px and below: less gloss and a softer edge, so the white plane keeps about 3:1 contrast
+/// against the shield and the rim does not fade into the light taskbar.
+const NORMAL_PALETTE_SMALL: Palette =
+    Palette { gloss: rgba(0xFFFFFF, 0.12), edge: rgba(0x9CCBFF, 0.45), ..NORMAL_PALETTE };
 
 const STOPPED_PALETTE: Palette = Palette {
     shield_light: rgb(0x9097A1),
@@ -652,24 +789,54 @@ const STOPPED_PALETTE: Palette = Palette {
     gloss: rgba(0xFFFFFF, 0.16),
     edge: rgba(0xD5D9DF, 0.50),
     inset_line: rgba(0xFFFFFF, 0.20),
-    eye_shade: rgb(0xE6E8EC),
-    eye: rgb(0xFFFFFF),
-    eye_glow: rgba(0x000000, 0.0),
 };
 
-const IRIS_TOP: Rgba = rgb(0xE97800);
-const IRIS_BOTTOM: Rgba = rgb(0xFFCB45);
-const IRIS_RING: Rgba = rgba(0xB4530A, 0.85);
-const PUPIL: Rgba = rgb(0x0B1638);
-const CATCHLIGHT: Rgba = rgba(0xFFFFFF, 0.95);
+/// Plane colours: the wings get vertical / diagonal gradients from 48 px and flat fills below.
+struct Tones {
+    upper_top: Rgba,
+    upper_bottom: Rgba,
+    lower_top: Rgba,
+    lower_bottom: Rgba,
+    lower_flat: Rgba,
+    /// Drop shadow from 40 px (transparent: none).
+    shadow: Rgba,
+}
 
-/// All layers of one frame, back to front.
-fn logo_layers(size: u32, variant: Variant) -> Vec<Layer> {
-    let g = Geom::for_size(size);
-    let pal = match variant {
-        Variant::Normal => &NORMAL_PALETTE,
-        Variant::Stopped => &STOPPED_PALETTE,
-    };
+const NORMAL_TONES: Tones = Tones {
+    upper_top: rgb(0xFFFFFF),
+    upper_bottom: rgb(0xEEF7FF),
+    lower_top: rgb(0xD2ECFF),
+    lower_bottom: rgb(0xA2CBF5),
+    lower_flat: rgb(0x93C8F8),
+    shadow: rgba(0x0A2A7A, 0.30),
+};
+
+/// Stopped, 32 px and up: the plane greyed out (a little lighter than the shield, no shadow) so the
+/// white slash is the brightest element.
+const STOPPED_TONES: Tones = Tones {
+    upper_top: rgb(0xC3C8CF),
+    upper_bottom: rgb(0xB8BDC5),
+    lower_top: rgb(0xA6ACB4),
+    lower_bottom: rgb(0x979DA6),
+    lower_flat: rgb(0xA1A7AF),
+    shadow: rgba(0x1E2228, 0.0),
+};
+
+/// Stopped, 16–24 px: one flat grey at about 1.4:1 against the shield, so only the slash is bright.
+const STOPPED_TONES_SMALL: Tones = Tones {
+    upper_top: rgb(0xA6ACB4),
+    upper_bottom: rgb(0xA6ACB4),
+    lower_top: rgb(0xA6ACB4),
+    lower_bottom: rgb(0xA6ACB4),
+    lower_flat: rgb(0xA6ACB4),
+    shadow: rgba(0x1E2228, 0.0),
+};
+
+const SLASH: Rgba = rgb(0xFFFFFF);
+
+/// Shield body, top-left light, light edge and, from 48 px, the engraved inner outline and the
+/// darker right half.
+fn shield_layers(g: &Geom, pal: &Palette) -> Vec<Layer> {
     let s = g.size;
     let shield = g.shield();
     let body =
@@ -688,54 +855,68 @@ fn logo_layers(size: u32, variant: Variant) -> Vec<Layer> {
     let edge_w = (s / 64.0).max(1.0);
     let edge = Shape::subtract(shield.clone(), Shape::offset(shield.clone(), -edge_w));
     layers.push(Layer::fill(edge, Paint::vertical(g.top, g.tip, pal.edge, pal.edge.with_alpha(pal.edge.a * 0.25))));
-    if size >= 48 {
+    if s >= 48.0 {
         // Engraved inner outline, as on a badge.
         let inset = s * 0.055;
         let line = (s / 96.0).max(1.0);
         let ring = Shape::subtract(Shape::offset(shield.clone(), -inset), Shape::offset(shield.clone(), -inset - line));
         let fade = pal.inset_line.with_alpha(pal.inset_line.a * 0.3);
         layers.push(Layer::fill(ring, Paint::vertical(g.top, g.tip, pal.inset_line, fade)));
-    }
-
-    if size >= 48 {
         // Right half a shade darker: a faceted, slightly three-dimensional shield.
         let cx = (g.left + g.right) * 0.5;
         let right_half = Shape::Intersect(vec![shield.clone(), Shape::rect(cx, 0.0, s, s)]);
         layers.push(Layer::fill(right_half, Paint::Solid(rgba(0x000000, 0.07))));
     }
+    layers
+}
 
-    let eye_paint = if size >= 48 {
-        Paint::vertical(g.eye.y - g.eye_h * 0.5, g.eye.y - g.eye_h * 0.1, pal.eye_shade, pal.eye)
-    } else {
-        Paint::Solid(pal.eye)
+/// The plane's shadow (from 40 px) and its two wings, with the slash channel cut out if given.
+fn push_plane(layers: &mut Vec<Layer>, p: &Plane, t: &Tones, g: &Geom, slash: Option<&(Shape, f32)>) {
+    let s = g.size;
+    let cut = |shape: Shape| match slash {
+        Some((line, gap)) => Shape::subtract(shape, Shape::offset(line.clone(), *gap)),
+        None => shape,
     };
+    if s >= 40.0 && t.shadow.a > 0.0 {
+        let off = p2(s * 0.014, s * 0.024);
+        layers.push(Layer::glow(cut(p.map(|q| q + off).outline()), t.shadow, s * 0.03, g.inside()));
+    }
+    let (lower_paint, upper_paint) = if s >= 48.0 {
+        (
+            Paint::Linear { from: p.n, to: p.b, c0: t.lower_top, c1: t.lower_bottom },
+            Paint::vertical(p.n.y, p.fu.y, t.upper_top, t.upper_bottom),
+        )
+    } else {
+        (Paint::Solid(t.lower_flat), Paint::Solid(t.upper_top))
+    };
+    layers.push(Layer::fill(cut(p.lower()), lower_paint));
+    layers.push(Layer::fill(cut(p.upper()), upper_paint));
+}
+
+/// All layers of one frame, back to front.
+fn logo_layers(size: u32, variant: Variant) -> Vec<Layer> {
+    let g = Geom::for_size(size);
     match variant {
         Variant::Normal => {
-            let almond = g.almond();
-            if size >= 64 {
-                layers.push(Layer::glow(
-                    almond.clone(),
-                    pal.eye_glow,
-                    s * 0.07,
-                    Shape::offset(shield.clone(), -s * 0.03),
-                ));
+            let pal = if size <= 32 { &NORMAL_PALETTE_SMALL } else { &NORMAL_PALETTE };
+            let mut layers = shield_layers(&g, pal);
+            for (i, dash) in trail_for(size).into_iter().enumerate() {
+                // Fainter further from the plane.
+                let fill = Layer::fill(dash, Paint::Solid(TRAIL.with_alpha(TRAIL.a * (1.0 - 0.15 * i as f32))));
+                layers.push(fill.clipped(g.inside()));
             }
-            layers.push(Layer::fill(almond.clone(), eye_paint));
-            let iris = Shape::circle(g.eye, g.iris_r);
-            let iris_paint = Paint::vertical(g.eye.y - g.iris_r, g.eye.y + g.iris_r, IRIS_TOP, IRIS_BOTTOM);
-            layers.push(Layer::fill(iris.clone(), iris_paint).clipped(almond.clone()));
-            if size >= 48 {
-                let ring = Shape::subtract(iris, Shape::circle(g.eye, g.iris_r - s / 96.0 * 1.5));
-                layers.push(Layer::fill(ring, Paint::Solid(IRIS_RING)).clipped(almond.clone()));
-            }
-            layers.push(Layer::fill(Shape::circle(g.eye, g.pupil_r), Paint::Solid(PUPIL)).clipped(almond));
-            if let Some(light) = g.catchlight() {
-                layers.push(Layer::fill(light, Paint::Solid(CATCHLIGHT)));
-            }
+            push_plane(&mut layers, &plane_for(size), &NORMAL_TONES, &g, None);
+            layers
         }
-        Variant::Stopped => layers.push(Layer::fill(g.closed_eye(), eye_paint)),
+        Variant::Stopped => {
+            let tones = if size <= 24 { &STOPPED_TONES_SMALL } else { &STOPPED_TONES };
+            let mut layers = shield_layers(&g, &STOPPED_PALETTE);
+            let slash = slash_for(size);
+            push_plane(&mut layers, &stopped_plane(size), tones, &g, Some(&slash));
+            layers.push(Layer::fill(slash.0, Paint::Solid(SLASH)));
+            layers
+        }
     }
-    layers
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -782,7 +963,7 @@ fn contact_sheet(normal: &[Image], off: &[Image]) -> AppResult<Image> {
 }
 
 // ---------------------------------------------------------------------------------------------
-// PNG / zlib / ICO encoding.
+// PNG / zlib / DIB / ICO encoding.
 // ---------------------------------------------------------------------------------------------
 
 const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
@@ -915,29 +1096,85 @@ fn write_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
     out.extend_from_slice(&crc32(&[kind, data]).to_be_bytes());
 }
 
-/// Builds an `.ico` file whose frames are PNG images (supported by Windows Vista and later).
+/// `BITMAPINFOHEADER.biSize`. A DIB icon frame starts with it, which is how `res::parse_ico` in
+/// `build.rs` tells it from a PNG frame.
+const BITMAPINFOHEADER_LEN: u32 = 40;
+/// `BITMAPINFOHEADER.biCompression` for uncompressed pixels.
+const BI_RGB: u32 = 0;
+
+/// Bytes per row of the 1-bit AND mask: one bit per pixel, rows padded to a DWORD.
+fn and_mask_stride(width: u32) -> usize {
+    (width as usize).div_ceil(32) * 4
+}
+
+/// Encodes an RGBA8 image as an icon DIB: a `BITMAPINFOHEADER` (32 bpp, `BI_RGB`, `biHeight`
+/// twice the image height because the AND mask follows the colour rows), the colour (XOR) bitmap
+/// as bottom-up BGRA rows with straight alpha, then the AND mask, also bottom-up, MSB = leftmost
+/// pixel. A mask bit is set exactly where alpha is 0: user32 ignores the mask when it draws an icon
+/// with an alpha channel, but it is what the icon handle carries, and this is the mask user32
+/// builds itself when it loads the same pixels from a PNG frame (measured with
+/// `CreateIconFromResourceEx` + `GetIconInfo`), so code that draws through the mask sees no change.
+fn encode_dib(img: &Image) -> Vec<u8> {
+    let stride = img.width as usize * 4;
+    let mask_stride = and_mask_stride(img.width);
+    let pixels_len = stride * img.height as usize + mask_stride * img.height as usize;
+    let mut out = Vec::with_capacity(BITMAPINFOHEADER_LEN as usize + pixels_len);
+    // Frames are at most 256 px (checked by `encode_ico`), so none of these casts can truncate.
+    out.extend_from_slice(&BITMAPINFOHEADER_LEN.to_le_bytes()); // biSize
+    out.extend_from_slice(&(img.width as i32).to_le_bytes()); // biWidth
+    out.extend_from_slice(&(2 * img.height as i32).to_le_bytes()); // biHeight: XOR + AND bitmap
+    out.extend_from_slice(&1u16.to_le_bytes()); // biPlanes
+    out.extend_from_slice(&32u16.to_le_bytes()); // biBitCount
+    out.extend_from_slice(&BI_RGB.to_le_bytes()); // biCompression
+    out.extend_from_slice(&(pixels_len as u32).to_le_bytes()); // biSizeImage
+    out.extend_from_slice(&[0; 16]); // biXPelsPerMeter, biYPelsPerMeter, biClrUsed, biClrImportant
+    let rows_bottom_up = || img.rgba.chunks_exact(stride.max(1)).rev();
+    for row in rows_bottom_up() {
+        for &[r, g, b, a] in row.as_chunks::<4>().0 {
+            out.extend_from_slice(&[b, g, r, a]);
+        }
+    }
+    for row in rows_bottom_up() {
+        let mut mask = vec![0u8; mask_stride];
+        for (x, &[.., alpha]) in row.as_chunks::<4>().0.iter().enumerate() {
+            if alpha == 0 {
+                mask[x / 8] |= 0x80 >> (x % 8);
+            }
+        }
+        out.extend_from_slice(&mask);
+    }
+    out
+}
+
+/// One frame's image data: an uncompressed DIB up to [`DIB_MAX_SIZE`], PNG above (module docs).
+fn encode_frame(img: &Image) -> Vec<u8> {
+    if img.width <= DIB_MAX_SIZE { encode_dib(img) } else { encode_png(img) }
+}
+
+/// Builds an `.ico` file: DIB frames up to [`DIB_MAX_SIZE`], PNG frames above it (Windows Vista
+/// and later read both kinds from one file).
 fn encode_ico(frames: &[Image]) -> AppResult<Vec<u8>> {
     let count = u16::try_from(frames.len()).map_err(|_| "too many icon frames")?;
-    let pngs: Vec<Vec<u8>> = frames.iter().map(encode_png).collect();
+    if let Some(img) = frames.iter().find(|i| i.width != i.height || i.width == 0 || i.width > 256) {
+        return Err(format!("invalid icon frame {}x{}", img.width, img.height).into());
+    }
+    let encoded: Vec<Vec<u8>> = frames.iter().map(encode_frame).collect();
     let mut out = Vec::new();
     out.extend_from_slice(&0u16.to_le_bytes()); // reserved
     out.extend_from_slice(&1u16.to_le_bytes()); // type: icon
     out.extend_from_slice(&count.to_le_bytes());
     let mut offset = 6 + 16 * frames.len();
-    for (img, png) in frames.iter().zip(&pngs) {
-        if img.width != img.height || img.width == 0 || img.width > 256 {
-            return Err(format!("invalid icon frame {}x{}", img.width, img.height).into());
-        }
+    for (img, data) in frames.iter().zip(&encoded) {
         let dim = if img.width == 256 { 0 } else { img.width as u8 };
         out.extend_from_slice(&[dim, dim, 0, 0]); // width, height, palette size, reserved
         out.extend_from_slice(&1u16.to_le_bytes()); // planes
         out.extend_from_slice(&32u16.to_le_bytes()); // bits per pixel
-        out.extend_from_slice(&u32::try_from(png.len())?.to_le_bytes());
+        out.extend_from_slice(&u32::try_from(data.len())?.to_le_bytes());
         out.extend_from_slice(&u32::try_from(offset)?.to_le_bytes());
-        offset += png.len();
+        offset += data.len();
     }
-    for png in &pngs {
-        out.extend_from_slice(png);
+    for data in &encoded {
+        out.extend_from_slice(data);
     }
     Ok(out)
 }
@@ -1012,6 +1249,55 @@ mod tests {
         img
     }
 
+    /// Decodes a DIB produced by [`encode_dib`]; checks every header field, the exact length, the
+    /// AND mask (set exactly where alpha is 0, padding bits clear) and returns the pixels.
+    fn decode_dib(dib: &[u8]) -> Image {
+        let u32_at = |at: usize| u32::from_le_bytes(dib[at..at + 4].try_into().unwrap());
+        let u16_at = |at: usize| u16::from_le_bytes(dib[at..at + 2].try_into().unwrap());
+        assert_eq!(u32_at(0), BITMAPINFOHEADER_LEN, "biSize");
+        let (width, double_height) = (u32_at(4), u32_at(8));
+        assert_eq!(double_height % 2, 0, "biHeight must cover the XOR and the AND bitmap");
+        let height = double_height / 2;
+        assert_eq!((u16_at(12), u16_at(14), u32_at(16)), (1, 32, BI_RGB), "planes, bpp, compression");
+        let stride = width as usize * 4;
+        let mask_stride = and_mask_stride(width);
+        let (xor_len, and_len) = (stride * height as usize, mask_stride * height as usize);
+        assert_eq!(u32_at(20) as usize, xor_len + and_len, "biSizeImage");
+        assert!(dib[24..40].iter().all(|&b| b == 0), "resolution and colour table fields must be 0");
+        assert_eq!(dib.len(), 40 + xor_len + and_len, "DIB length");
+        let (xor, and) = dib[40..].split_at(xor_len);
+        let mut img = Image::new(width, height);
+        for y in 0..height {
+            // Bottom-up: the first stored row is the bottom one.
+            let (src, mask) = ((height - 1 - y) as usize * stride, (height - 1 - y) as usize * mask_stride);
+            for x in 0..width {
+                let i = src + x as usize * 4;
+                let px = [xor[i + 2], xor[i + 1], xor[i], xor[i + 3]];
+                let bit = and[mask + x as usize / 8] & (0x80 >> (x % 8)) != 0;
+                assert_eq!(bit, px[3] == 0, "AND mask bit at ({x}, {y}) for alpha {}", px[3]);
+                img.set_pixel(x, y, px);
+            }
+            for x in width as usize..mask_stride * 8 {
+                assert_eq!(and[mask + x / 8] & (0x80 >> (x % 8)), 0, "AND mask padding bit {x} in row {y}");
+            }
+        }
+        img
+    }
+
+    /// Decodes one icon frame, PNG or DIB; frames up to [`DIB_MAX_SIZE`] must be DIBs, larger
+    /// ones PNG.
+    fn decode_frame(data: &[u8], size: u32) -> Image {
+        let img = if size <= DIB_MAX_SIZE {
+            assert!(!data.starts_with(&PNG_SIGNATURE), "{size} px frame must be a DIB, not PNG");
+            decode_dib(data)
+        } else {
+            assert!(data.starts_with(&PNG_SIGNATURE), "{size} px frame must be PNG");
+            decode_png(data)
+        };
+        assert_eq!((img.width, img.height), (size, size));
+        img
+    }
+
     fn noisy_image(w: u32, h: u32) -> Image {
         let mut img = Image::new(w, h);
         let mut state = 0x1234_5678u32;
@@ -1059,6 +1345,37 @@ mod tests {
     }
 
     #[test]
+    fn dib_round_trips() {
+        // Widths below, at and above one mask DWORD (32 px), and every DIB size of the icons.
+        for (w, h) in [(1, 1), (3, 5), (16, 16), (20, 20), (24, 24), (32, 32), (33, 7), (40, 40), (48, 48)] {
+            let img = noisy_image(w, h);
+            assert!(img.rgba.as_chunks::<4>().0.iter().any(|px| px[3] == 0), "{w}x{h}: no transparent pixel to mask");
+            assert_eq!(decode_dib(&encode_dib(&img)), img, "{w}x{h}");
+        }
+        let logo = render(20, &logo_layers(20, Variant::Stopped));
+        assert_eq!(decode_dib(&encode_dib(&logo)), logo);
+    }
+
+    #[test]
+    fn dib_layout_is_bottom_up_bgra_with_alpha_mask() {
+        // Top row: opaque red, fully transparent; bottom row: half-transparent blue, opaque white.
+        let mut img = Image::new(2, 2);
+        img.set_pixel(0, 0, [255, 0, 0, 255]);
+        img.set_pixel(1, 0, [0, 0, 0, 0]);
+        img.set_pixel(0, 1, [0, 0, 255, 128]);
+        img.set_pixel(1, 1, [255, 255, 255, 255]);
+        let dib = encode_dib(&img);
+        assert_eq!(&dib[..16], &[40, 0, 0, 0, 2, 0, 0, 0, 4, 0, 0, 0, 1, 0, 32, 0]);
+        assert_eq!(&dib[16..24], &[0, 0, 0, 0, 24, 0, 0, 0]); // BI_RGB, 16 colour + 8 mask bytes
+        assert_eq!(&dib[40..48], &[255, 0, 0, 128, 255, 255, 255, 255], "bottom row first, as BGRA");
+        assert_eq!(&dib[48..56], &[0, 0, 255, 255, 0, 0, 0, 0], "then the top row");
+        assert_eq!(&dib[56..], &[0, 0, 0, 0, 0b0100_0000, 0, 0, 0], "mask: bottom row opaque, top right clear");
+        // Mask rows are DWORD padded: 1 to 32 px take 4 bytes per row, 33 to 64 px take 8.
+        assert_eq!((and_mask_stride(1), and_mask_stride(32), and_mask_stride(33), and_mask_stride(48)), (4, 4, 8, 8));
+        assert_eq!(encode_dib(&Image::new(20, 20)).len(), 40 + 20 * 20 * 4 + 20 * 4);
+    }
+
+    #[test]
     fn paeth_matches_spec() {
         assert_eq!(paeth(10, 20, 10), 20);
         assert_eq!(paeth(20, 10, 10), 20);
@@ -1091,6 +1408,27 @@ mod tests {
         let lens = Shape::Intersect(vec![c, Shape::circle(p2(16.0, 10.0), 5.0)]);
         assert!(lens.sd(p2(13.0, 10.0)) < 0.0);
         assert!(lens.sd(p2(8.0, 10.0)) > 0.0 && lens.sd(p2(19.0, 10.0)) > 0.0);
+
+        // Square, both windings, and a concave "L" whose notch is outside.
+        let square = vec![p2(0.0, 0.0), p2(10.0, 0.0), p2(10.0, 10.0), p2(0.0, 10.0)];
+        let reversed: Vec<P2> = square.iter().rev().copied().collect();
+        for poly in [Shape::Polygon(square), Shape::Polygon(reversed)] {
+            assert!((poly.sd(p2(5.0, 5.0)) + 5.0).abs() < 1e-5);
+            assert!((poly.sd(p2(5.0, 1.0)) + 1.0).abs() < 1e-5);
+            assert!((poly.sd(p2(13.0, 5.0)) - 3.0).abs() < 1e-5);
+            assert!((poly.sd(p2(13.0, 14.0)) - 5.0).abs() < 1e-5, "distance to a corner");
+        }
+        let l = Shape::Polygon(vec![
+            p2(0.0, 0.0),
+            p2(4.0, 0.0),
+            p2(4.0, 6.0),
+            p2(10.0, 6.0),
+            p2(10.0, 10.0),
+            p2(0.0, 10.0),
+        ]);
+        assert!(l.sd(p2(2.0, 2.0)) < 0.0 && l.sd(p2(8.0, 8.0)) < 0.0);
+        assert!((l.sd(p2(7.0, 3.0)) - 3.0).abs() < 1e-5, "the notch is outside");
+        assert_eq!(Shape::Polygon(vec![p2(0.0, 0.0), p2(1.0, 1.0)]).sd(p2(0.5, 0.5)), f32::INFINITY);
     }
 
     #[test]
@@ -1154,27 +1492,42 @@ mod tests {
     }
 
     #[test]
-    fn eye_fits_inside_the_shield() {
+    fn plane_trail_and_slash_fit_inside_the_shield() {
         for size in NORMAL_SIZES {
             let g = Geom::for_size(size);
             let inner = Shape::offset(g.shield(), -0.5);
-            let (open, closed) = (g.almond(), g.closed_eye());
-            // Every sample of the open or the closed eye keeps half a pixel of shield around it.
+            let mut parts = vec![("plane", plane_for(size).outline())];
+            parts.extend(trail_for(size).into_iter().map(|dash| ("trail", dash)));
+            if OFF_SIZES.contains(&size) {
+                parts.push(("stopped plane", stopped_plane(size).outline()));
+                parts.push(("slash", slash_for(size).0));
+            }
+            // Every sample of every part keeps half a pixel of shield around it.
             let n = size * 4;
             for yi in 0..n {
                 for xi in 0..n {
                     let p = p2((xi as f32 + 0.5) / 4.0, (yi as f32 + 0.5) / 4.0);
-                    if open.sd(p) < 0.0 || closed.sd(p) < 0.0 {
-                        assert!(inner.sd(p) < 0.0, "{size}px: eye touches the shield edge at {p:?}");
+                    for (name, shape) in &parts {
+                        if shape.sd(p) < 0.0 {
+                            assert!(inner.sd(p) < 0.0, "{size}px: {name} touches the shield edge at {p:?}");
+                        }
                     }
                 }
             }
-            assert!(g.pupil_r < g.iris_r && g.iris_r * 2.0 <= g.eye_h * 1.2, "{size}px: iris proportions");
+            let trail = trail_for(size).len();
+            let expected = match size {
+                16 => 0,
+                20..=40 => 1,
+                48 | 64 => 2,
+                _ => 3,
+            };
+            assert_eq!(trail, expected, "{size}px: trail dashes");
         }
     }
 
     #[test]
     fn rendered_frames_look_sane() {
+        let bright = |px: [u8; 4]| px[..3].iter().all(|&v| v > 200) && px[3] == 255;
         for (variant, sizes) in [(Variant::Normal, &NORMAL_SIZES[..]), (Variant::Stopped, &OFF_SIZES[..])] {
             for &size in sizes {
                 let img = render(size, &logo_layers(size, variant));
@@ -1183,27 +1536,58 @@ mod tests {
                     assert!(img.pixel(x, y)[3] < 128, "{size}px {variant:?}: corner ({x}, {y}) must be clear");
                 }
                 let g = Geom::for_size(size);
-                let at = |x: f32, y: f32| img.pixel(x as u32, y as u32);
-                // Shield body between the eye and the tip.
-                let body = at(g.eye.x, (g.eye.y + g.eye_h * 0.5 + g.tip) * 0.5);
+                let at = |p: P2| img.pixel(p.x as u32, p.y as u32);
+                // Shield body in the lower half, clear of the plane: right of the centre line in the
+                // normal icon (the trail is on the left), left of it in the stopped one (the slash
+                // runs to the bottom right).
+                let side = match variant {
+                    Variant::Normal => 0.25,
+                    Variant::Stopped => -0.25,
+                };
+                let body_at =
+                    p2((g.left + g.right) * 0.5 + (g.right - g.left) * side, g.shoulder + (g.tip - g.shoulder) * 0.45);
+                let body = at(body_at);
                 assert_eq!(body[3], 255, "{size}px {variant:?}: shield body must be opaque");
+                let plane = match variant {
+                    Variant::Normal => plane_for(size),
+                    Variant::Stopped => stopped_plane(size),
+                };
+                assert!(plane.outline().sd(body_at) > 1.0, "{size}px {variant:?}: body sample hits the plane");
+                let marks = match variant {
+                    Variant::Normal => trail_for(size),
+                    Variant::Stopped => vec![slash_for(size).0],
+                };
+                assert!(
+                    marks.iter().all(|s| s.sd(body_at) > 1.0),
+                    "{size}px {variant:?}: body sample hits the trail or slash"
+                );
+                assert!(body[0] < 200, "{size}px {variant:?}: shield body must not be white {body:?}");
                 match variant {
                     Variant::Normal => {
                         assert!(body[2] > body[0] + 60, "{size}px: shield must be blue {body:?}");
-                        let pupil = at(g.eye.x, g.eye.y);
-                        assert!(
-                            pupil.iter().take(3).map(|&v| u32::from(v)).sum::<u32>() < 250,
-                            "{size}px pupil {pupil:?}"
-                        );
-                        let white = at(g.eye.x - g.eye_w * 0.36, g.eye.y);
-                        assert!(white.iter().take(3).all(|&v| v > 200), "{size}px: eye white {white:?}");
+                        // Centroid of the upper wing.
+                        let wing = at((plane.n + plane.l + plane.fu) * (1.0 / 3.0));
+                        assert!(bright(wing), "{size}px: upper wing must be white {wing:?}");
+                        // Middle of the dash nearest the plane.
+                        let dash_mid = match trail_for(size).first() {
+                            Some(Shape::Arc { c, r, a0, a1, .. }) => {
+                                Some(*c + p2(((a0 + a1) * 0.5).cos(), ((a0 + a1) * 0.5).sin()) * *r)
+                            }
+                            Some(Shape::Segment { a, b, .. }) => Some((*a + *b) * 0.5),
+                            _ => None,
+                        };
+                        assert_eq!(dash_mid.is_some(), size > 16, "{size}px: trail");
+                        if let Some(mid) = dash_mid {
+                            let dash = at(mid);
+                            assert!(bright(dash), "{size}px: trail must be white {dash:?}");
+                        }
                     }
                     Variant::Stopped => {
-                        let grey =
-                            |px: &[u8]| px.iter().take(3).max().unwrap() - px.iter().take(3).min().unwrap() <= 30;
-                        assert!(img.rgba.chunks_exact(4).all(grey), "{size}px: stopped icon must be grey");
-                        let lid = at(g.eye.x, g.eye.y + g.eye_h * 0.17);
-                        assert!(lid[0] > 200 && lid[3] == 255, "{size}px: closed eye {lid:?}");
+                        let grey = |px: &[u8; 4]| px[..3].iter().max().unwrap() - px[..3].iter().min().unwrap() <= 30;
+                        assert!(img.rgba.as_chunks::<4>().0.iter().all(grey), "{size}px: stopped icon must be grey");
+                        let Shape::Segment { a, b, .. } = slash_for(size).0 else { unreachable!() };
+                        let slash = at((a + b) * 0.5);
+                        assert!(bright(slash), "{size}px: slash must be white {slash:?}");
                     }
                 }
             }
@@ -1212,19 +1596,22 @@ mod tests {
 
     #[test]
     fn ico_container_is_valid_and_embeddable() {
-        // A synthetic 256 px frame keeps the test fast; it still exercises the "0 means 256" rule.
+        // Synthetic 64 and 256 px frames keep the test fast; they still exercise the DIB / PNG
+        // boundary and the "0 means 256" rule.
         let mut frames: Vec<Image> = [16u32, 48].iter().map(|&s| render(s, &logo_layers(s, Variant::Normal))).collect();
+        frames.push(noisy_image(64, 64));
         frames.push(noisy_image(256, 256));
         let ico = encode_ico(&frames).unwrap();
-        assert_eq!(&ico[..6], &[0, 0, 1, 0, 3, 0]);
+        assert_eq!(&ico[..6], &[0, 0, 1, 0, 4, 0]);
         let parsed = build_script::res::parse_ico(&ico).unwrap();
-        assert_eq!(parsed.iter().map(|i| i.width).collect::<Vec<_>>(), vec![16, 48, 0]);
+        assert_eq!(parsed.iter().map(|i| i.width).collect::<Vec<_>>(), vec![16, 48, 64, 0]);
         for (img, frame) in parsed.iter().zip(&frames) {
-            assert_eq!((img.planes, img.bit_count), (1, 32));
-            assert_eq!(&decode_png(&img.data), frame);
+            assert_eq!((img.height, img.color_count, img.planes, img.bit_count), (img.width, 0, 1, 32));
+            assert_eq!(&decode_frame(&img.data, frame.width), frame);
         }
         assert!(encode_ico(&[Image::new(300, 300)]).is_err());
         assert!(encode_ico(&[Image::new(16, 8)]).is_err());
+        assert!(encode_ico(&[Image::new(0, 0)]).is_err());
     }
 
     #[test]
@@ -1236,9 +1623,10 @@ mod tests {
         assert_eq!(dims(&normal), vec![16, 20, 24, 32, 40, 48, 64, 128, 0]);
         assert_eq!(dims(&off), vec![16, 20, 24, 32, 40, 48]);
         for img in normal.iter().chain(&off) {
-            let decoded = decode_png(&img.data);
-            let expected = if img.width == 0 { 256 } else { u32::from(img.width) };
-            assert_eq!((decoded.width, decoded.height), (expected, expected));
+            // Small frames must be DIBs (no WIC in the tray), large ones PNG; see the module docs.
+            let size = if img.width == 0 { 256 } else { u32::from(img.width) };
+            assert_eq!((img.planes, img.bit_count), (1, 32));
+            decode_frame(&img.data, size);
         }
         let res = build_script::res::build_res(&[&normal, &off], b"version", b"manifest").unwrap();
         let parsed = build_script::res::parse_res(&res).unwrap();

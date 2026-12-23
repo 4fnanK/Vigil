@@ -111,6 +111,13 @@ pub(crate) enum Command {
     Console(ConsoleOptions),
     /// Print a live performance snapshot (the `/performance` screen as plain text).
     Performance,
+    /// Take a screenshot exactly the way `/screenshot` does (same helper, same reading of its
+    /// output) and print its size, desktop and the helper's time and memory; `out`: also save the
+    /// JPEG there. Measures what a screenshot costs without Telegram.
+    Screenshot {
+        wake: bool,
+        out: Option<PathBuf>,
+    },
     RestartHelper,
     /// Internal (not in the usage text): resolve the Wi-Fi SSID in a short-lived child process
     /// and print one JSON line (keeps COM/WinRT out of the service process).
@@ -204,6 +211,8 @@ pub(crate) fn parse(argv: &[String]) -> Result<Invocation, String> {
     let mut sid: Option<String> = None;
     let mut tailscale = false;
     let mut stdin_commands = false;
+    let mut wake = false;
+    let mut out: Option<PathBuf> = None;
     let mut positionals: Vec<String> = Vec::new();
 
     while let Some(raw) = a.next() {
@@ -254,6 +263,8 @@ pub(crate) fn parse(argv: &[String]) -> Result<Invocation, String> {
             // console mode is always dry-run; the flag is accepted for clarity
             "--dry-run" if cmd == "console" => {}
             "--stdin-commands" if cmd == "console" => stdin_commands = true,
+            "--wake" if cmd == "screenshot" => wake = true,
+            "--out" if cmd == "screenshot" => out = Some(PathBuf::from(a.value("--out", inline)?)),
             _ if !raw.starts_with('-') && matches!(cmd.as_str(), "features" | "audit" | "users") => {
                 positionals.push(raw)
             }
@@ -327,6 +338,7 @@ pub(crate) fn parse(argv: &[String]) -> Result<Invocation, String> {
         "ssid-helper" => Command::SsidHelper,
         "perf-helper" => Command::PerfHelper,
         "performance" | "perf" => Command::Performance,
+        "screenshot" => Command::Screenshot { wake, out },
         "uninstall-app" => Command::UninstallApp(UninstallAppOptions { yes, verbose }),
         other => return Err(format!("unknown command '{other}' (see 'Vigil.exe help')")),
     };
@@ -389,6 +401,10 @@ DIAGNOSTICS
   selftest [--tailscale]      Read-only health report (--tailscale also queries Tailscale)
   performance                 Live CPU, GPU, memory, temperature, disk and network snapshot
                               (the same as /performance in Telegram; measured over 1 second)
+  screenshot [--wake] [--out FILE]
+                              Capture the screen the way /screenshot does and show its size, the
+                              desktop and the memory the capture helper used; --out saves the
+                              JPEG to FILE, --wake turns the display on first
   console [--token-file F] [--stdin-commands] [--dry-run]
                               Run the service in the foreground (Ctrl+C or end of input stops).
                               Console mode ALWAYS simulates power/lock/logout/Tailscale up+down.
@@ -444,6 +460,17 @@ mod tests {
         assert!(!usage().contains("perf-helper"), "internal command stays out of the usage text");
         assert_eq!(cmd(&["performance"]), Command::Performance);
         assert_eq!(cmd(&["perf"]), Command::Performance);
+        assert_eq!(cmd(&["screenshot"]), Command::Screenshot { wake: false, out: None });
+        assert_eq!(
+            cmd(&["SCREENSHOT", "--wake", "--out", r"C:\t\s.jpg"]),
+            Command::Screenshot { wake: true, out: Some(PathBuf::from(r"C:\t\s.jpg")) }
+        );
+        assert_eq!(cmd(&["screenshot", "--out=s.jpg"]), Command::Screenshot { wake: false, out: Some("s.jpg".into()) });
+        assert!(p(&["screenshot", "--out"]).is_err());
+        assert!(p(&["screenshot", "now"]).unwrap_err().contains("unexpected argument"));
+        assert!(p(&["status", "--wake"]).unwrap_err().contains("unknown option"));
+        assert!(usage().contains("screenshot [--wake] [--out FILE]"));
+        assert!(!usage().contains("--screenshot"), "the helper mode stays out of the usage text");
         assert!(p(&["ssid-helper", "extra"]).is_err());
         assert!(!usage().contains("ssid-helper"), "internal command stays out of the usage text");
         assert!(usage().contains("uninstall-app") && !usage().contains("predator"));

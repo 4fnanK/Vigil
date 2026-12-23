@@ -6,8 +6,8 @@ Windows prompt (User Account Control), and the menu opens in a new window:
 
 ```
   ┌────────────────────────────────────────────────────────────────┐
-  │  VIGIL  ·  Manage                                      v2.0.0  │
-  │  Installed in C:\Program Files\Vigil  ·  version 2.0.0         │
+  │  VIGIL  ·  Manage                                      v2.1.0  │
+  │  Installed in C:\Program Files\Vigil  ·  version 2.1.0         │
   └────────────────────────────────────────────────────────────────┘
 
     Service       ● Running
@@ -60,6 +60,7 @@ $data = "$env:ProgramData\Vigil"
 - [No Windows login alerts](#no-windows-login-alerts)
 - [No SSH alerts](#no-ssh-alerts)
 - [Network and battery screens](#network-and-battery-screens)
+- [Screenshot is black, slow or fails](#screenshot-is-black-slow-or-fails)
 - [Remote Desktop and SSH over Tailscale](#remote-desktop-and-ssh-over-tailscale)
 - [Tailscale errors](#tailscale-errors)
 - [Tailscale app not running / stuck in NoState](#tailscale-app-not-running--stuck-in-nostate)
@@ -88,7 +89,7 @@ Tailscale summary, and the program and data folders. From PowerShell:
 & $exe selftest        # read-only: configuration, permissions, event-log access, Telegram reachability
 & $exe users list      # the paired Telegram accounts (id, role, date added, name)
 Get-Content "$data\logs\vigil.log" -Tail 60
-Get-Content "$data\logs\security.log" -Tail 30    # unauthorized messages, pairing attempts, IPC denials, user and feature changes
+Get-Content "$data\logs\security.log" -Tail 30    # unauthorized messages, pairing attempts, IPC denials, user and feature changes, screenshot requests
 ```
 
 `selftest --tailscale` also queries Tailscale.
@@ -119,14 +120,14 @@ start of a freshly downloaded copy with **Windows protected your PC**.
 
    ```powershell
    cd $env:USERPROFILE\Downloads
-   (Get-FileHash .\Vigil_2.0.0.exe -Algorithm SHA256).Hash
-   Get-Content .\SHA256SUMS.txt          # lines look like "<sha-256> *Vigil_2.0.0.exe"
+   (Get-FileHash .\Vigil_2.1.0.exe -Algorithm SHA256).Hash
+   Get-Content .\SHA256SUMS.txt          # lines look like "<sha-256> *Vigil_2.1.0.exe"
    ```
 
    Or as a single check (prints `True` when they match; use the name of the file you downloaded):
 
    ```powershell
-   $file = 'Vigil_2.0.0.exe'
+   $file = 'Vigil_2.1.0.exe'
    $expected = ((Select-String -Path .\SHA256SUMS.txt -Pattern 'Vigil_.*\.exe').Line -split '\s+')[0]
    (Get-FileHash ".\$file" -Algorithm SHA256).Hash -eq $expected
    ```
@@ -143,7 +144,9 @@ Setup verifies the installed `Vigil.exe` (SHA-256) after copying it.
 Remote-control tools are sometimes flagged by heuristics. Symptoms: the download disappears,
 setup stops with *Cannot read …*, *Cannot write …* or *The copy … is damaged*, the service fails
 to start (System log event 7000, *The system cannot find the file specified*), the tray icon is
-gone, or the Network screen says *the Wi-Fi helper could not be started*.
+gone, the Network screen says *the Wi-Fi helper could not be started*, or a screenshot fails with
+*Cannot start the screen capture helper*. (A program that reads the screen can attract
+heuristics; the screenshot helper is the same `Vigil.exe`, started with `--screenshot`.)
 
 1. Check the downloaded file against `SHA256SUMS.txt` (see above).
 2. Restore it from the antivirus quarantine, or download it again.
@@ -333,8 +336,9 @@ See [TELEGRAM_SETUP.md](TELEGRAM_SETUP.md#rotating-the-token) for rotating a lea
   `@username`; menu **5 Open the bot in Telegram** opens the right chat.
 - **Is the PC online?** While Windows reports no internet, the service waits for a network change,
   but at most 60 seconds, and then tries Telegram anyway. Commands are answered when it reconnects,
-  but state-changing commands older than 5 minutes and late state-changing button presses are
-  skipped (see [Queue and offline behaviour](#queue-and-offline-behaviour)).
+  but state-changing commands and screenshots older than 5 minutes, and late state-changing or
+  screenshot button presses, are skipped (see
+  [Queue and offline behaviour](#queue-and-offline-behaviour)).
 - **Is the token valid?** See [Bot token revoked, changed or invalid](#bot-token-revoked-changed-or-invalid-401-unauthorized).
 - **Does this network need a proxy, or block direct HTTPS?** `status` shows Telegram `offline`
   while browsing works, and `vigil.log` shows `Telegram getMe failed: …` or
@@ -664,7 +668,9 @@ Select-String -Path "$data\logs\vigil.log" -Pattern 'HTTP transport|HTTPS transp
 
    If the channel does not exist, the OpenSSH Server feature is not installed. "Maximum
    authentication attempts exceeded" alerts come from the `OpenSSH/Admin` channel, which is
-   optional.
+   optional. Vigil looks for a missing channel again once an hour and whenever the settings
+   change, so after installing OpenSSH Server, restart the Vigil service (or switch *SSH
+   Monitoring* off and on in `/features`) for SSH alerts to start at once.
 
 3. **sshd_config** (`%ProgramData%\ssh\sshd_config`):
    - `SyslogFacility` must **not** be `LOCAL0`. That value sends the logs to
@@ -705,13 +711,88 @@ text names the reason.
   - *the Wi-Fi helper could not be started* or *the Wi-Fi helper failed* means the child process
     did not run or gave no answer. Check that `Vigil.exe` is intact in the program folder, and
     that antivirus does not block it from starting itself. *Windows did not answer in time* means
-    the helper was stopped after 8 seconds; try again.
+    the helper was stopped after 15 seconds; try again. (The first lookup after a boot loads the
+    Wi-Fi libraries from disk and can take several seconds.)
   - *Windows location services are off* or *the WLAN AutoConfig service is not running* name the
     cause directly.
   - On some managed PCs, policy blocks the classic WLAN API. Turning on **Settings → Privacy &
     security → Location → Location services** for the device also unlocks that API. This is
     optional, and Vigil never changes the setting itself.
 - Vigil never collects BSSIDs or scan results, so no location permission is required.
+
+## Screenshot is black, slow or fails
+
+`/screenshot` captures what the **physical display** of the PC shows: every monitor in one image,
+including the lock screen, the sign-in screen and Windows security prompts. It is taken by a
+short-lived helper, `Vigil.exe --screenshot`, which the service starts in the session the monitor
+shows. Each attempt is written to `vigil.log`:
+
+```powershell
+Select-String -Path "$data\logs\vigil.log" -Pattern "screenshot" | Select-Object -Last 10
+```
+
+A successful capture logs `screenshot: 1920x1080, 302481 JPEG bytes, Desktop, 1 monitor(s),
+session 1; helper 2310 ms, …`, then `screenshot sent to user … as a photo`.
+
+**It takes a few seconds.** The display is switched off (by the power plan, or a laptop that is
+idle). That is expected: Windows redraws the screen much less often while the display is off, so
+reading it takes a few seconds instead of a fraction of a second. The picture is still correct and
+the display stays off. A plain `/screenshot` never turns the display on.
+
+**Screen Is Black.** Every pixel was black, so no picture was sent. Common causes:
+
+- The **laptop lid is closed**, or the **monitor is unplugged** or switched off at the power
+  button (not just asleep): there is no image at all. Open the lid or connect the monitor.
+- **Protected content** fills the screen: a DRM video in a browser or a streaming app, or a game
+  in **exclusive full-screen** mode. Windows hands such content to the monitor without letting
+  other programs read it. Switching the game to borderless or windowed mode helps.
+- A display that is merely **switched off** is not the cause: Windows keeps drawing the desktop
+  while the display is off, so that only makes the capture slower.
+
+**Wake Display and Retry** turns the display on, as a small mouse movement would, and takes the
+picture again after about 1.5 seconds. It is worth one try when you are not sure why the screen
+is black. Anyone at the PC will see the screen come on.
+
+**Screenshot Failed** names the reason:
+
+| Reason | Meaning | What to do |
+|---|---|---|
+| *Windows is switching users, try again in a few seconds.* | The monitor is just being handed from one session to another (fast user switching, a Remote Desktop session taking over or giving back the console) | Wait a few seconds and press **Try Again** |
+| *Cannot open the screen (…). Try again in a few seconds.* | The helper could not attach to the screen that receives input, typically during a sign-in, sign-out or switch | Try again; if it keeps failing, run the CLI check below |
+| *No display is active.* | Windows reports no monitor at all (a headless PC, or every display disconnected) | Connect a monitor (or a dummy plug on a headless PC) |
+| *The screen capture did not finish within 15 seconds.* | The helper was stopped at its time limit, usually with very large or many screens while the display is off | Try again; **Wake Display and Retry** makes the capture fast |
+| *The screen is too large to capture.* / *The screenshot is too large.* | The combined screen exceeds 32767 pixels on a side or 200 megapixels, or the JPEG exceeded 20 MB | Not expected with ordinary monitors; report it with the log lines |
+| *Screen capture failed: …* / *JPEG encoding failed: …* / *The screen capture helper failed.* / *The screen capture helper returned no valid image.* | Windows refused the capture or the encoding | Try again; run the CLI check below and look at `vigil.log` |
+| *Cannot start the screen capture helper: …* / *Cannot start Vigil.exe …* | Windows did not start `Vigil.exe --screenshot` | Check that `Vigil.exe` is intact and not blocked by antivirus ([Antivirus](#antivirus-quarantined-or-blocked-the-program)) |
+| *The photo could not be sent: …* | The picture was taken but the upload failed | Usually a network problem; try again. `/screenshot file` sends it as a file instead |
+| `A screenshot is already being taken.` | One screenshot is taken at a time | Wait for the first one to arrive |
+| `Screenshot is disabled` | The feature switch is off | Enable it in `/features` |
+
+**A /screenshot is ignored.** Like a power command, a `/screenshot` older than 5 minutes is not
+carried out (`Ignored /screenshot sent at … — older than 5 minutes`), and a Screenshot button
+press that Telegram delivers after Vigil was offline must be pressed again.
+
+**The photo is blurry or small text is hard to read.** Telegram recompresses photos and scales
+large ones down. Send `/screenshot file` for the original full-resolution JPEG.
+
+**Remote Desktop.** A Remote Desktop session is not on the monitor, so it is not captured; the
+picture shows the console (often the lock screen while someone is connected over Remote Desktop).
+
+**Check it on the PC.** The command line takes a screenshot exactly the way the bot does and
+prints what happened:
+
+```powershell
+& $exe screenshot                              # screen size, desktop, JPEG size, helper time and memory
+& $exe screenshot --out "$env:TEMP\shot.jpg"   # also saves the picture so you can look at it
+& $exe screenshot --wake                       # turns the display on first
+```
+
+From a normal or elevated prompt it runs in **your own session**, so it shows your desktop but
+cannot capture the lock screen or a security prompt (*Console mode cannot capture those screens
+(the installed service can).*). To test exactly what the service sees, run it as SYSTEM, for
+example with Sysinternals `psexec -s "C:\Program Files\Vigil\Vigil.exe" screenshot`.
+
+Vigil never stores a screenshot itself: only `--out` writes one, where you asked.
 
 ## Remote Desktop and SSH over Tailscale
 
@@ -780,9 +861,23 @@ was offline) are not executed.
 | *disconnect not allowed: always-on mode is enabled* | A Tailscale administrator policy (always-on) forbids disconnecting | Expected; change the policy if needed |
 | `Tailscale Management is disabled` | The feature switch is off | Enable it in `/features` |
 
-Health warnings reported by tailscaled are shown on the status screen (at most 3). Status is read
-with `tailscale status --json --peers=false`; an old CLI that does not know `--peers` is detected
-and queried with plain `status --json` instead.
+Health warnings reported by tailscaled are shown on the status screen (at most 3).
+
+**Where the status comes from.** Vigil reads it straight from the Tailscale service (tailscaled)
+through its local interface, the named pipe
+`\\.\pipe\ProtectedPrefix\Administrators\Tailscale\tailscaled` — the same one `tailscale.exe`
+uses. That takes a few milliseconds and starts no process. `tailscale.exe` is still used for
+`/tailscale up` and `/tailscale down`, and the version shown comes from its file.
+
+- *tailscale status failed: tailscaled is not running (the Tailscale service may still be
+  starting)* — the pipe does not exist: the `Tailscale` service is stopped or still starting. The
+  screen shows `🔴 Disconnected (Tailscale service stopped|starting)`. `/tailscale up` starts it.
+- `tailscale: the LocalAPI status read failed (…); asking tailscale.exe instead` in `vigil.log`
+  (a warning) — tailscaled was there but its reply could not be used (refused, unexpected, too
+  slow, or every pipe instance busy). Vigil then ran `tailscale status --json --peers=false` once,
+  as earlier versions did, so the status screen still works. An occasional line is harmless. If it
+  appears on every refresh, update Tailscale; the reason in parentheses says what went wrong. An
+  old CLI that does not know `--peers` is detected and queried with plain `status --json`.
 
 ## Tailscale app not running / stuck in NoState
 
@@ -915,13 +1010,14 @@ owner signs in. One icon runs per session; a second start does nothing.
   [A second user gets no alerts](#a-second-user-gets-no-alerts)), and `vigil.log`.
 - Commands you sent while the PC was offline are delivered by Telegram when it comes back. Telegram
   keeps them for up to 24 hours. Read-only commands are answered. `/shutdown`, `/restart`,
-  `/sleep`, `/hibernate`, `/lock`, `/logout`, `/tailscale up` and `/tailscale down` older than 5
-  minutes are **not executed**; you get
+  `/sleep`, `/hibernate`, `/lock`, `/logout`, `/tailscale up`, `/tailscale down`, `/screenshot`
+  and `/screenshot file` older than 5 minutes are **not executed**; you get
   `Ignored /lock sent at 14:02:11 — older than 5 minutes (sent while the PC was offline?)`.
 - Button presses carry no time stamp. Presses that Telegram had queued while Vigil was not
   polling (right after the service starts, or after more than 90 seconds without reaching Telegram)
-  are treated as late: power, confirm, lock, logout, Tailscale up/down, feature toggles and
-  removing a user are **not executed**, and the message changes to
+  are treated as late: power, confirm, lock, logout, Tailscale up/down, Screenshot and Wake
+  Display and Retry, feature toggles and removing a user are **not executed**, and the message
+  changes to
   `Ignored a button press that was queued while Vigil was offline. Press it again if you still want this.`
   with the button offered again. A late **Confirm** also discards that confirmation, so send the
   power command again. Navigation buttons and **Cancel** work normally.
@@ -1106,7 +1202,8 @@ Possible leftovers:
 ## Dry-run mode (safe testing)
 
 In dry-run mode the service **simulates** shutdown, restart, sleep, hibernate, lock, logout and
-Tailscale up/down, and replies with what it would have done. Everything else works normally.
+Tailscale up/down, and replies with what it would have done. Everything else works normally,
+including `/screenshot`, which changes nothing on the PC and so takes a real picture.
 
 ```powershell
 New-Item -ItemType File -Path "$env:ProgramData\Vigil\DRY_RUN" -Force | Out-Null
@@ -1162,6 +1259,11 @@ is deliberate: it releases its heap caches and gives back the pages it needed on
 Pages that are used again come back, mostly from memory, so the working set then grows a little.
 This is neither a leak nor a fault. The trim never runs on a timer, so an idle service is not woken
 for it. Private memory is the steadier figure to compare; `status` shows both.
+
+`/performance` and `/screenshot` run in separate short-lived processes (`Vigil.exe perf-helper`,
+`Vigil.exe --screenshot`) that exit when they are done, so their memory (about 2 MB and 2.7 MB
+private) never shows up in the service. During a screenshot upload the service briefly holds the
+JPEG (about 0.3 MB at 1920×1080) and frees it afterwards.
 
 ## Collecting diagnostics
 

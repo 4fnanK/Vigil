@@ -63,7 +63,7 @@ It then writes the release folder, `dist\` by default:
 
 | File | Content |
 |---|---|
-| `Vigil_<version>.exe`, for example `Vigil_2.0.0.exe` | The whole program in one file: setup and management menu, service, command-line tool and tray icon. The version comes from `Cargo.toml`. |
+| `Vigil_<version>.exe`, for example `Vigil_2.1.0.exe` | The whole program in one file: setup and management menu, service, command-line tool and tray icon. The version comes from `Cargo.toml`. |
 | `SHA256SUMS.txt` | The SHA-256 of every file in the folder, one `<hash> *<file>` line each |
 | `README.md`, `LICENSE` | Copied from the repository |
 
@@ -100,9 +100,19 @@ The program is a single executable, built from `src/bin/vigil.rs` (Cargo package
 | `Vigil.exe <command>` | The command-line tool (`help` lists the commands) |
 | `Vigil.exe tray` | The tray icon, started by the service in the owner's session |
 | `Vigil.exe --lock` | The lock helper, started by the service in a user's session |
+| `Vigil.exe --screenshot` | The screen capture helper for `/screenshot`, started by the service in the console session; it writes one JPEG to its standard output and exits |
 
-The libraries only the tray icon needs (`user32.dll`, `imm32.dll`, `gdi32.dll` and others) are
-delay-loaded (`DELAY_LOAD_DLLS` in `build.rs`), so the service does not load them.
+`build.rs` delay-loads 21 DLLs (`DELAY_LOAD_DLLS`), so each role maps only what it uses: the
+window, graphics and COM libraries (`user32.dll`, `imm32.dll`, `gdi32.dll`, `ole32.dll` and
+others) are never loaded by the service, and the network, TLS and event-log libraries
+(`ws2_32.dll`, `secur32.dll`, `crypt32.dll`, `wevtapi.dll` and others) are never loaded by the tray
+icon. A unit test in `build.rs` pins the list, so a change to it must be deliberate.
+
+The screenshot helper's JPEG encoding uses the `windows` crate (features `Win32_Graphics_Imaging`,
+`Win32_System_Com_StructuredStorage`, `Win32_System_Ole`, `Win32_System_Variant`) and
+`windows-core` directly; the wake-up mouse move uses the `windows-sys` feature
+`Win32_UI_Input_KeyboardAndMouse`. Like the Wi-Fi name lookup, this code runs only in a helper
+process, never in the service.
 
 ## Building with cargo
 
@@ -128,9 +138,14 @@ Two related notes:
   `C:\Program Files\Vigil\Vigil.exe` and protects the folder.
 - **Icons.** `assets\vigil.ico` (16 to 256 px) and `assets\vigil-off.ico` (16 to 48 px, used by the
   tray while the service is stopped), and the previews `assets\vigil-256.png` and
-  `assets\vigil-off-48.png`, are drawn from code by `cargo run --example icongen`: a blue shield
-  with an amber eye, and a grey shield with a closed eye for the stopped state. `build.rs` embeds
-  both icons into the executable.
+  `assets\vigil-off-48.png`, are drawn from code by `cargo run --example icongen`: a white paper
+  plane with a dashed trail on a blue shield, and a grey shield with the plane struck through for
+  the stopped state. `build.rs` embeds
+  both icons into the executable. Frames of 48 px and smaller are stored as uncompressed bitmaps
+  (DIBs) and the larger ones as PNG: Windows decodes a PNG icon frame through its image codecs,
+  which would stay loaded in the tray icon for good. Run `icongen` again after changing the
+  artwork, and `cargo test --example icongen` to check the result against the resource writer in
+  `build.rs`.
 
 ## Console mode
 
@@ -153,6 +168,10 @@ How it behaves:
   `quit` or `exit`.
 - **The installed service.** While it is running, the console refuses to use the default data
   folder.
+- **Screenshots** are real in console mode (they change nothing). The console runs as your own
+  account, so `/screenshot` captures your own session and cannot show the lock screen; the
+  installed service can. `cargo run --bin vigil -- screenshot --out shot.jpg` takes one without
+  Telegram and prints the helper's time and memory.
 
 To try the bot end to end, use a **separate test bot**. Two programs polling the same bot token
 get `409 Conflict` from Telegram, so never reuse the token of an installed copy that is running.
@@ -186,8 +205,10 @@ The tests use mocks and temporary folders. They **never** shut down, restart, sl
 lock or log off the PC, never change Tailscale, and never touch an installed copy of the service.
 
 Some tests are marked `#[ignore]` because they probe the real PC: event-log access, network,
-battery and Tailscale status, and HTTPS connections to api.telegram.org, badssl.com and httpbin.org
-without a bot token, which needs internet access. Run them with:
+battery and Tailscale status, a real screen capture (in process and through the helper, which
+needs an interactive desktop and a built `target\<profile>\vigil.exe`), and HTTPS connections
+to api.telegram.org, badssl.com and httpbin.org without a bot token, which needs internet
+access. Run them with:
 
 ```powershell
 cargo test --all-targets -- --include-ignored
@@ -262,10 +283,10 @@ Releases are built and published by `.github/workflows/release.yml`:
 3. The workflow then runs on `windows-latest`:
    - it runs `scripts\build.ps1` (all checks, tests and the release build);
    - it checks that `Vigil_X.Y.Z.exe version` matches the tag, and fails if, for example, the tag
-     is `v2.1.0` but `Cargo.toml` says `2.0.0`;
+     is `v2.2.0` but `Cargo.toml` says `2.1.0`;
    - it publishes the GitHub Release `Vigil vX.Y.Z` with the assets `Vigil_X.Y.Z.exe` and
      `SHA256SUMS.txt`. The release text comes from `.github/RELEASE_NOTES.md`; update it for the
      new version before you tag.
 
 To rebuild and publish an existing tag again, start the **Release** workflow by hand and enter the
-tag, for example `v2.0.0`.
+tag, for example `v2.1.0`.

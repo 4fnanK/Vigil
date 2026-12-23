@@ -129,13 +129,14 @@ checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 
 [[package]]
 name = "vigil"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "miniz_oxide",
  "schannel",
  "serde",
  "serde_json",
  "windows",
+ "windows-core",
  "windows-sys",
 ]
 

@@ -16,8 +16,13 @@ use serde::{Deserialize, Serialize};
 use super::EventDetails;
 
 const DEFAULT_CAPACITY: usize = 50;
-/// Minimum time between two writes of history.json while records keep arriving.
-pub const PERSIST_INTERVAL: Duration = Duration::from_secs(5);
+/// Minimum time between two writes of history.json while records keep arriving. A record after
+/// at least this long without a write is written at once (a single sign-in reaches the disk
+/// immediately); during a password spray — every failure is recorded, even when its alert is
+/// rate-limited — the 10–20 KB file is rewritten (temp file + flush + rename) at most twice a
+/// minute instead of every few seconds. A crash loses at most this window of history entries;
+/// the alerts themselves are queued durably on their own.
+pub const PERSIST_INTERVAL: Duration = Duration::from_secs(30);
 
 /// One stored entry. The details are flattened, so the file stays a plain array of
 /// `EventDetails` objects (older files load unchanged; `key` is simply absent there).
@@ -238,6 +243,18 @@ mod tests {
         assert!(!h2.record_keyed(ev("keyed", 99), Some("openssh:5:123")));
         assert_eq!(h2.recent(1)[0].user, "keyed");
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn write_policy() {
+        assert_eq!(PERSIST_INTERVAL, Duration::from_secs(30));
+        let t0 = Instant::now();
+        let mut g = Inner { entries: VecDeque::new(), dirty: true, last_write: None, last_error: None };
+        assert!(LoginHistory::write_due(&g, t0), "nothing written since open: at once");
+        g.last_write = Some(t0);
+        assert!(!LoginHistory::write_due(&g, t0 + Duration::from_secs(5)), "a burst is coalesced");
+        assert!(!LoginHistory::write_due(&g, t0 + PERSIST_INTERVAL - Duration::from_millis(1)));
+        assert!(LoginHistory::write_due(&g, t0 + PERSIST_INTERVAL), "after a quiet period: at once");
     }
 
     #[test]

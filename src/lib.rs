@@ -8,7 +8,9 @@
 //!   never shows a console window. It never monitors anything or talks to Telegram itself; it
 //!   only talks to the service over a secured local named pipe;
 //! * the `--lock` session helper (`LockWorkStation` in a user's session, started by the
-//!   service), and the short-lived `ssid-helper` / `perf-helper` child processes.
+//!   service), the `--screenshot [--wake]` screen capture helper (started by the service as
+//!   LocalSystem in the console session; JPEG on stdout, see [`sys::screenshot`]), and the
+//!   short-lived `ssid-helper` / `perf-helper` child processes.
 //!
 //! Design goals: near-zero idle CPU, a few MB of RAM, event-driven everything, no async runtime,
 //! native Win32 APIs (WinHTTP, wevtapi, WTS, SCM) instead of large frameworks.
@@ -43,6 +45,10 @@ pub fn app_main() -> i32 {
     let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
     if tray::model::is_lock_invocation(&args) {
         return tray::lock_main();
+    }
+    // Before anything else maps user32/gdi32/COM: the helper needs no logging or data directory.
+    if let Some(parsed) = sys::screenshot::parse_invocation(&args) {
+        return sys::screenshot::helper_main(parsed);
     }
     if tray::is_tray_invocation(&args) {
         return tray::main_entry();
