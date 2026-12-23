@@ -9,16 +9,17 @@
 //! 🟡 (in between), 🔒 (locked) and one marker on alert titles.
 //!
 //! Callback data scheme (all ≤ 64 bytes, see [`CallbackAction`]):
-//! `nav:<screen>` · `ft:<feature index>` · `pw:<power action>` · `act:lock|logout` ·
-//! `ts:up|down` · `cf:<nonce>` (confirm) · `cx:<nonce>` (cancel) · `um:ls` (user list) ·
-//! `um:rm:<telegram user id>` (remove a user, admins only).
+//! `nav:<screen>` · `ft:<feature index>` · `pw:<power action>` ·
+//! `act:lock|logout|screenshot|shotwake` · `ts:up|down` · `cf:<nonce>` (confirm) · `cx:<nonce>`
+//! (cancel) · `um:ls` (user list) · `um:rm:<telegram user id>` (remove a user, admins only).
 
 use super::types::{InlineKeyboardButton, InlineKeyboardMarkup};
 use crate::config::{AuthorizedUser, MAX_AUTHORIZED_USERS};
 use crate::features::{Feature, FeatureSet};
-use crate::notify::format::{esc, fmt_short_datetime, fmt_time_relative};
+use crate::notify::format::{esc, fmt_event_time, fmt_short_datetime, fmt_time_relative};
 use crate::notify::{EventDetails, NotificationKind};
 use crate::sys::perf::{DiskStats, GpuKind, MediaKind, PerfReport};
+use crate::sys::screenshot::CapturedDesktop;
 use crate::sys::{
     AcStatus, BatteryInfo, ConnectionType, InternetStatus, LOCK_VERIFY_TIMEOUT, LockReport, LockState, NetworkInfo,
     PowerAction, ServiceState, SessionInfo, SystemStatus, TailscaleOpResult, TailscaleStatus,
@@ -45,6 +46,8 @@ pub const UNKNOWN_BUTTON: &str = "Unknown button. Send /menu to open a fresh men
 pub const UNKNOWN_COMMAND: &str = "Unknown command. Send /help for the list of commands.";
 /// Reply when a Tailscale up/down is already running.
 pub const TAILSCALE_BUSY: &str = "A Tailscale operation is already running.";
+/// Reply when a screenshot is requested while another one is still being taken or sent.
+pub const SCREENSHOT_BUSY: &str = "A screenshot is already being taken.";
 /// Shown instead of running a state-changing button press that Telegram delivered from its
 /// backlog (pressed while Vigil was offline / not polling).
 pub const BACKLOG_IGNORED: &str =
@@ -131,6 +134,10 @@ pub enum CallbackAction {
     Logout,
     TailscaleUp,
     TailscaleDown,
+    /// Take a screenshot and send it as a photo.
+    Screenshot,
+    /// Wake the display, then take a screenshot (offered when the screen was black).
+    ScreenshotWake,
     /// Confirm the pending power action with this nonce.
     Confirm(String),
     /// Cancel the pending power action with this nonce.
@@ -164,6 +171,8 @@ impl CallbackAction {
             CallbackAction::Logout => "act:logout".into(),
             CallbackAction::TailscaleUp => "ts:up".into(),
             CallbackAction::TailscaleDown => "ts:down".into(),
+            CallbackAction::Screenshot => "act:screenshot".into(),
+            CallbackAction::ScreenshotWake => "act:shotwake".into(),
             CallbackAction::Confirm(n) => format!("cf:{n}"),
             CallbackAction::Cancel(n) => format!("cx:{n}"),
             CallbackAction::UsersRefresh => "um:ls".into(),
@@ -189,6 +198,8 @@ impl CallbackAction {
             "act" => match rest {
                 "lock" => Some(CallbackAction::Lock),
                 "logout" => Some(CallbackAction::Logout),
+                "screenshot" => Some(CallbackAction::Screenshot),
+                "shotwake" => Some(CallbackAction::ScreenshotWake),
                 _ => None,
             },
             "ts" => match rest {
@@ -208,8 +219,9 @@ impl CallbackAction {
     }
 
     /// Whether pressing this button changes something on the PC or in the settings (or starts
-    /// doing so, like opening a power confirmation). Such presses are refused when Telegram
-    /// delivers them from its backlog. Navigation and cancelling a confirmation are harmless.
+    /// doing so, like opening a power confirmation) or takes a screenshot. Such presses are
+    /// refused when Telegram delivers them from its backlog: a picture of the screen must not be
+    /// taken hours after the press. Navigation and cancelling a confirmation are harmless.
     pub fn changes_state(&self) -> bool {
         match self {
             CallbackAction::Nav(_) | CallbackAction::Cancel(_) | CallbackAction::UsersRefresh => false,
@@ -219,6 +231,8 @@ impl CallbackAction {
             | CallbackAction::Logout
             | CallbackAction::TailscaleUp
             | CallbackAction::TailscaleDown
+            | CallbackAction::Screenshot
+            | CallbackAction::ScreenshotWake
             | CallbackAction::Confirm(_)
             | CallbackAction::RemoveUser(_) => true,
         }
@@ -314,7 +328,7 @@ pub fn main_keyboard() -> InlineKeyboardMarkup {
         vec![btn("Shutdown", A::Power(PowerAction::Shutdown)), btn("Restart", A::Power(PowerAction::Restart))],
         vec![btn("Sleep", A::Power(PowerAction::Sleep)), btn("Hibernate", A::Power(PowerAction::Hibernate))],
         vec![btn("Lock", A::Lock), btn("Log Out", A::Logout)],
-        vec![nav_btn("Tailscale", Nav::Tailscale)],
+        vec![nav_btn("Tailscale", Nav::Tailscale), btn("Screenshot", A::Screenshot)],
         vec![nav_btn("Help", Nav::Help)],
     ])
 }
@@ -1089,6 +1103,10 @@ pub fn help_screen_with(confirm_secs: u64, stale_secs: u64, clean_after: Option<
          /battery — battery status\n\
          /history — last 10 login events\n\
          /features — switch features on or off\n\
+         \n<b>Screenshot</b>\n\
+         /screenshot — photo of everything the PC display shows, also the lock screen\n\
+         /screenshot file — the same picture as a file, in full resolution\n\
+         <i>Needs the {screenshot} feature.</i>\n\
          \n<b>Power</b>\n\
          /shutdown · /restart · /sleep · /hibernate\n\
          /cancel — cancel a pending confirmation\n\
@@ -1108,16 +1126,18 @@ pub fn help_screen_with(confirm_secs: u64, stale_secs: u64, clean_after: Option<
          {chat}\n\
          \n<b>Confirmation Policy</b>\n\
          Only shutdown, restart, sleep and hibernate ask for confirmation; a confirmation expires after {confirm} \
-         and can only be confirmed by the user who asked for it. Everything else (lock, logout, Tailscale, \
-         feature switches, removing a user) runs immediately.\n\
+         and can only be confirmed by the user who asked for it. Everything else (lock, logout, screenshots, \
+         Tailscale, feature switches, removing a user) runs immediately.\n\
          \n<b>Security</b>\n\
          Only paired Telegram accounts (checked by numeric user ID) can use this bot. Everyone else is \
-         refused and reported to every paired user. Commands that change something are ignored when they are \
-         older than {stale} (for example, sent while the PC was offline). Button presses that change something \
-         are ignored when Telegram delivers them late, after Vigil was offline — press them again.",
+         refused and reported to every paired user. Commands that change something or take a screenshot are \
+         ignored when they are older than {stale} (for example, sent while the PC was offline). Button presses \
+         that change something or take a screenshot are ignored when Telegram delivers them late, after Vigil \
+         was offline — press them again.",
         power = Feature::PowerManagement.label(),
         scope = POWER_MANAGEMENT_SCOPE,
         tailscale = Feature::TailscaleManagement.label(),
+        screenshot = Feature::Screenshot.label(),
         how_to_pair = HOW_TO_PAIR,
         chat = chat_help(clean_after),
         confirm = fmt_span_words(confirm_secs),
@@ -1316,6 +1336,94 @@ pub fn logout_result(r: &Result<String, String>) -> Screen {
     }
 }
 
+// ───────────────────────────── screenshot ─────────────────────────────
+
+/// What the caption of a screenshot shows.
+#[derive(Clone, Debug)]
+pub struct ScreenshotView {
+    pub computer: String,
+    /// Size of the picture in physical pixels (every monitor in one image).
+    pub width: u32,
+    pub height: u32,
+    pub monitors: u32,
+    /// The desktop that was showing (the lock and sign-in screens are captured too).
+    pub desktop: CapturedDesktop,
+    pub lock_state: LockState,
+    pub taken_unix: i64,
+}
+
+/// The photo caption: the heading with the computer, then `Screen:` (` · N monitors` only when
+/// there is more than one), `Showing:` (only when it is not the normal desktop), `State:` and
+/// `Taken:`.
+pub fn screenshot_caption(v: &ScreenshotView) -> String {
+    let mut s = String::with_capacity(200);
+    s.push_str("<b>Screenshot</b>");
+    if !v.computer.trim().is_empty() {
+        s.push_str(&format!(" · <code>{}</code>", esc(&v.computer, MAX_SHORT)));
+    }
+    s.push_str(&format!("\n\nScreen: {} × {}", v.width, v.height));
+    if v.monitors > 1 {
+        s.push_str(&format!(" · {} monitors", v.monitors));
+    }
+    if v.desktop != CapturedDesktop::Desktop {
+        s.push_str(&format!("\nShowing: {}", v.desktop.label()));
+    }
+    s.push_str(&format!("\nState: {}", lock_state_text(v.lock_state)));
+    s.push_str(&format!("\nTaken: {}", fmt_event_time(v.taken_unix)));
+    s
+}
+
+/// `screenshot-20261223-143025.jpg` (local time): the file name shown for a screenshot sent as a
+/// file.
+pub fn screenshot_file_name(taken_unix: i64) -> String {
+    let t = crate::util::time::to_local(taken_unix);
+    format!("screenshot-{:04}{:02}{:02}-{:02}{:02}{:02}.jpg", t.year, t.month, t.day, t.hour, t.minute, t.second)
+}
+
+/// `[New Screenshot] [Main Menu]` under a screenshot.
+pub fn screenshot_keyboard() -> InlineKeyboardMarkup {
+    InlineKeyboardMarkup::new(vec![vec![
+        btn("New Screenshot", CallbackAction::Screenshot),
+        nav_btn("Main Menu", Nav::Main),
+    ]])
+}
+
+/// No screenshot was taken, or it could not be sent (`reason` is a complete sentence).
+pub fn screenshot_failed(reason: &str) -> Screen {
+    let kb = InlineKeyboardMarkup::new(vec![vec![
+        btn("Try Again", CallbackAction::Screenshot),
+        nav_btn("Main Menu", Nav::Main),
+    ]]);
+    (format!("<b>Screenshot Failed</b>\n\nReason: {}", esc(reason, MAX_LONG)), Some(kb))
+}
+
+/// Every captured pixel was black (`detail` says why that can happen): offer a retry that wakes
+/// the display first. Waking is visible at the PC, so it is never done without being asked.
+pub fn screenshot_black(detail: &str) -> Screen {
+    let kb = InlineKeyboardMarkup::new(vec![
+        vec![btn("Wake Display and Retry", CallbackAction::ScreenshotWake)],
+        vec![nav_btn("Main Menu", Nav::Main)],
+    ]);
+    (
+        format!(
+            "<b>Screen Is Black</b>\n\n{}\n\n<i>Wake Display and Retry switches the display on before the \
+             capture; anyone at the PC will notice.</i>",
+            esc(detail, MAX_LONG)
+        ),
+        Some(kb),
+    )
+}
+
+/// `/screenshot` with an unknown argument.
+pub fn screenshot_usage() -> Screen {
+    (
+        "Usage: <code>/screenshot</code> for a photo, or <code>/screenshot file</code> for the picture as a file \
+         in full resolution."
+            .into(),
+        None,
+    )
+}
+
 // ───────────────────────────── misc ─────────────────────────────
 
 /// `Ignored /lock sent at 14:02:11 — older than 5 minutes (sent while the PC was offline?)`.
@@ -1331,7 +1439,8 @@ pub fn stale_text(command: &str, sent_unix: i64, now_unix: i64, stale_secs: u64)
 /// Replaces the message of a state-changing button press that was delivered from Telegram's
 /// backlog ([`BACKLOG_IGNORED`]). The keyboard offers the same button again so the user can
 /// repeat the press: the features toggles (with their current state) for `ft:*`, the Tailscale
-/// screen for `ts:*`, the user list for `um:rm:*`, the main menu for everything else.
+/// screen for `ts:*`, the user list for `um:rm:*`, the wake-and-retry button for
+/// `act:shotwake`, the main menu (which has a Screenshot button) for everything else.
 pub fn backlog_ignored_screen(action: &CallbackAction, features: &FeatureSet) -> Screen {
     let kb = match action {
         CallbackAction::ToggleFeature(_) => features_keyboard(features),
@@ -1342,6 +1451,10 @@ pub fn backlog_ignored_screen(action: &CallbackAction, features: &FeatureSet) ->
             btn("Users", CallbackAction::UsersRefresh),
             nav_btn("Back", Nav::Main),
         ]]),
+        CallbackAction::ScreenshotWake => InlineKeyboardMarkup::new(vec![
+            vec![btn("Wake Display and Retry", CallbackAction::ScreenshotWake)],
+            vec![nav_btn("Back", Nav::Main)],
+        ]),
         _ => main_keyboard(),
     };
     (BACKLOG_IGNORED.to_string(), Some(kb))
@@ -1390,6 +1503,8 @@ mod tests {
             CallbackAction::Logout,
             CallbackAction::TailscaleUp,
             CallbackAction::TailscaleDown,
+            CallbackAction::Screenshot,
+            CallbackAction::ScreenshotWake,
             CallbackAction::Confirm("0123456789abcdef0123456789abcdef".into()),
             CallbackAction::Cancel("0123456789abcdef0123456789abcdef".into()),
             CallbackAction::UsersRefresh,
@@ -1414,13 +1529,17 @@ mod tests {
             "nav:",
             "nav:xyz",
             "ft:",
-            "ft:10",
+            "ft:11",
             "ft:99",
             "ft:-1",
             "ft:01x",
             "ft:+1",
             "pw:reboot",
             "act:shutdown",
+            "act:shot",
+            "act:SCREENSHOT",
+            "act:screenshot:x",
+            "act:wake",
             "ts:restart",
             "cf:",
             "cf:XYZ",
@@ -1491,7 +1610,7 @@ mod tests {
                 vec!["pw:shutdown", "pw:restart"],
                 vec!["pw:sleep", "pw:hibernate"],
                 vec!["act:lock", "act:logout"],
-                vec!["nav:ts"],
+                vec!["nav:ts", "act:screenshot"],
                 vec!["nav:help"],
             ]
         );
@@ -1513,6 +1632,7 @@ mod tests {
                 "Lock",
                 "Log Out",
                 "Tailscale",
+                "Screenshot",
                 "Help"
             ]
         );
@@ -1627,13 +1747,20 @@ mod tests {
         assert!(s.contains("\n🟢 Windows Login Monitoring"));
         assert!(s.contains("\n🔴 Failed Login Notifications"));
         let kb = kb.unwrap();
-        assert_eq!(kb.inline_keyboard.len(), 6); // 9 toggles in rows of 2 + back
-        assert!(kb.inline_keyboard[..5].iter().all(|r| r.len() <= 2));
+        assert_eq!(kb.inline_keyboard.len(), 7); // 11 toggles in rows of 2 + back
+        assert!(kb.inline_keyboard[..6].iter().all(|r| r.len() <= 2));
         assert_eq!(kb.inline_keyboard[0][0].text, "🟢 Login Monitor");
         assert_eq!(kb.inline_keyboard[1][1].text, "🔴 Failed Logins");
         assert_eq!(kb.inline_keyboard[0][0].callback_data.as_deref(), Some("ft:0"));
-        assert_eq!(kb.inline_keyboard[5][0].callback_data.as_deref(), Some("nav:main"));
-        assert_eq!(kb.inline_keyboard[5][0].text, "Back");
+        // the newest feature comes last, so the older callback indexes keep their meaning
+        assert_eq!(
+            kb.inline_keyboard[5],
+            vec![btn("🟢 Screenshot", CallbackAction::ToggleFeature(Feature::Screenshot))]
+        );
+        assert_eq!(kb.inline_keyboard[5][0].callback_data.as_deref(), Some("ft:10"));
+        assert!(s.contains("\n🟢 Screenshot\n"), "{s}");
+        assert_eq!(kb.inline_keyboard[6][0].callback_data.as_deref(), Some("nav:main"));
+        assert_eq!(kb.inline_keyboard[6][0].text, "Back");
         assert_eq!(feature_toggled_text(Feature::SshMonitoring, false), "SSH Monitoring disabled");
     }
 
@@ -1822,6 +1949,8 @@ mod tests {
             CallbackAction::Logout,
             CallbackAction::TailscaleUp,
             CallbackAction::TailscaleDown,
+            CallbackAction::Screenshot,
+            CallbackAction::ScreenshotWake,
             CallbackAction::Confirm(nonce.clone()),
             CallbackAction::RemoveUser(5),
         ];
@@ -1834,6 +1963,8 @@ mod tests {
         assert_eq!(CallbackAction::Confirm(nonce.clone()).log_label(), "cf:…");
         assert_eq!(CallbackAction::Cancel(nonce).log_label(), "cx:…");
         assert_eq!(CallbackAction::Lock.log_label(), "act:lock");
+        assert_eq!(CallbackAction::Screenshot.log_label(), "act:screenshot");
+        assert_eq!(CallbackAction::ScreenshotWake.log_label(), "act:shotwake");
         assert_eq!(CallbackAction::ToggleFeature(Feature::SshMonitoring).log_label(), "ft:1");
     }
 
@@ -1849,6 +1980,8 @@ mod tests {
             (CallbackAction::TailscaleUp, "nav:ts"),
             (CallbackAction::TailscaleDown, "nav:ts"),
             (CallbackAction::RemoveUser(5), "um:ls"),
+            (CallbackAction::Screenshot, "act:screenshot"),
+            (CallbackAction::ScreenshotWake, "act:shotwake"),
         ];
         for (action, retry) in cases {
             let sc = backlog_ignored_screen(&action, &fs);
@@ -1962,7 +2095,15 @@ mod tests {
         assert!(help.contains("<i>Needs the Tailscale Management feature.</i>"), "{help}");
         assert!(help.contains("older than 5 minutes"));
         assert!(help.contains("expires after 1 minute"));
-        assert!(help.contains("Button presses that change something are ignored when Telegram delivers them late"));
+        assert!(help.contains(
+            "Button presses that change something or take a screenshot are ignored when Telegram delivers them late"
+        ));
+        assert!(help.contains("Commands that change something or take a screenshot are ignored when they are older"));
+        // screenshots run at once, need their feature, and the command list matches bot.rs
+        assert!(help.contains("Everything else (lock, logout, screenshots, Tailscale, feature switches"), "{help}");
+        assert!(help.contains("\n<b>Screenshot</b>\n/screenshot — "), "{help}");
+        assert!(help.contains("\n/screenshot file — the same picture as a file, in full resolution\n"), "{help}");
+        assert!(help.contains("<i>Needs the Screenshot feature.</i>"), "{help}");
         let (features, _) = features_screen(&FeatureSet::default());
         assert!(features.contains("Power Management covers shutdown, restart, sleep, hibernate, lock and logout."));
         // DRY-RUN simulates power, lock, logout and Tailscale up/down (sys::RealSystem)
@@ -2205,6 +2346,11 @@ mod tests {
             lock_result(&Err("x".into())),
             logout_result(&Err("x".into())),
             power_cancelled(PowerAction::Sleep),
+            screenshot_failed("x"),
+            screenshot_black("x"),
+            screenshot_usage(),
+            (screenshot_caption(&shot_view()), Some(screenshot_keyboard())),
+            backlog_ignored_screen(&CallbackAction::ScreenshotWake, &FeatureSet::default()),
         ];
         for sc in &screens {
             for d in datas(sc) {
@@ -2434,6 +2580,97 @@ mod tests {
         assert_eq!(logout_result(&Err("x".into())).0, "<b>Log Out Failed</b>\nx");
     }
 
+    fn shot_view() -> ScreenshotView {
+        ScreenshotView {
+            computer: "MY-PC".into(),
+            width: 1920,
+            height: 1080,
+            monitors: 1,
+            desktop: CapturedDesktop::Desktop,
+            lock_state: LockState::Unlocked,
+            taken_unix: T,
+        }
+    }
+
+    #[test]
+    fn screenshot_caption_layout() {
+        let when = fmt_event_time(T);
+        assert_eq!(
+            screenshot_caption(&shot_view()),
+            format!("<b>Screenshot</b> · <code>MY-PC</code>\n\nScreen: 1920 × 1080\nState: Unlocked\nTaken: {when}")
+        );
+        // several monitors, the lock screen, locked
+        let locked = ScreenshotView {
+            width: 3840,
+            monitors: 2,
+            desktop: CapturedDesktop::SecureDesktop,
+            lock_state: LockState::Locked,
+            ..shot_view()
+        };
+        assert_eq!(
+            screenshot_caption(&locked),
+            format!(
+                "<b>Screenshot</b> · <code>MY-PC</code>\n\nScreen: 3840 × 1080 · 2 monitors\nShowing: Lock or sign-in \
+                 screen\nState: 🔒 Locked\nTaken: {when}"
+            )
+        );
+        let saver = screenshot_caption(&ScreenshotView { desktop: CapturedDesktop::ScreenSaver, ..shot_view() });
+        assert!(saver.contains("\nShowing: Screen saver\n"), "{saver}");
+        // the computer name is escaped and bounded; no name, no code block
+        let evil = screenshot_caption(&ScreenshotView { computer: format!("<b>{}", "x".repeat(500)), ..shot_view() });
+        assert!(evil.starts_with("<b>Screenshot</b> · <code>&lt;b&gt;x"), "{evil}");
+        assert!(evil.chars().count() < MAX_CAPTION_CHARS, "{evil}");
+        let anon = screenshot_caption(&ScreenshotView { computer: " ".into(), ..shot_view() });
+        assert!(anon.starts_with("<b>Screenshot</b>\n\nScreen: "), "{anon}");
+    }
+
+    /// Telegram's caption limit (the upload shortens longer captions, but ours never get there).
+    const MAX_CAPTION_CHARS: usize = crate::telegram::upload::MAX_CAPTION_LEN;
+
+    #[test]
+    fn screenshot_file_names() {
+        let t = crate::util::time::to_local(T);
+        let name = screenshot_file_name(T);
+        assert_eq!(
+            name,
+            format!(
+                "screenshot-{:04}{:02}{:02}-{:02}{:02}{:02}.jpg",
+                t.year, t.month, t.day, t.hour, t.minute, t.second
+            )
+        );
+        assert_eq!(name.len(), "screenshot-20261223-143025.jpg".len());
+        // what an upload accepts as a file name
+        assert!(name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.'), "{name}");
+    }
+
+    #[test]
+    fn screenshot_screens() {
+        assert_eq!(screenshot_keyboard().callback_datas(), vec!["act:screenshot", "nav:main"]);
+        assert_eq!(screenshot_keyboard().inline_keyboard[0][0].text, "New Screenshot");
+        assert_eq!(screenshot_keyboard().inline_keyboard[0][1].text, "Main Menu");
+
+        let (s, kb) = screenshot_failed("Windows is switching users, try again in a few <seconds>.");
+        assert_eq!(
+            s,
+            "<b>Screenshot Failed</b>\n\nReason: Windows is switching users, try again in a few &lt;seconds&gt;."
+        );
+        let kb = kb.unwrap();
+        assert_eq!(kb.callback_datas(), vec!["act:screenshot", "nav:main"]);
+        assert_eq!(kb.inline_keyboard[0][0].text, "Try Again");
+
+        let (s, kb) = screenshot_black("The screen is completely black.");
+        assert!(s.starts_with("<b>Screen Is Black</b>\n\nThe screen is completely black.\n\n<i>"), "{s}");
+        assert!(s.contains("anyone at the PC will notice"), "{s}");
+        let kb = kb.unwrap();
+        assert_eq!(kb.callback_datas(), vec!["act:shotwake", "nav:main"]);
+        assert_eq!(kb.inline_keyboard[0][0].text, "Wake Display and Retry");
+
+        let (s, kb) = screenshot_usage();
+        assert!(s.starts_with("Usage: <code>/screenshot</code>") && s.contains("<code>/screenshot file</code>"));
+        assert!(kb.is_none());
+        assert_eq!(SCREENSHOT_BUSY, "A screenshot is already being taken.");
+    }
+
     /// The help and every screen are plain: no "(immediate)" / "(asks for confirmation)" notes,
     /// no decorative emoji on headings or buttons, no ━ rules.
     #[test]
@@ -2465,6 +2702,10 @@ mod tests {
             logout_result(&Ok("m".into())),
             plain_text_hint(),
             clear_disabled(),
+            (screenshot_caption(&shot_view()), Some(screenshot_keyboard())),
+            screenshot_failed("The screen capture helper failed."),
+            screenshot_black("The screen is completely black."),
+            screenshot_usage(),
         ];
         let decorative = [
             "━", "🖥", "📊", "📈", "🌐", "🔋", "📜", "⚙️", "⏻", "💤", "🌙", "🚪", "🛡", "❓", "🔄", "⬅️", "🏠", "🧪",
@@ -2487,6 +2728,7 @@ mod tests {
             UNKNOWN_BUTTON,
             UNKNOWN_COMMAND,
             TAILSCALE_BUSY,
+            SCREENSHOT_BUSY,
             BACKLOG_IGNORED,
             ALREADY_PAIRED,
         ] {

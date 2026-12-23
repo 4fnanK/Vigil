@@ -1,4 +1,4 @@
-//! The ten individually switchable features.
+//! The eleven individually switchable features.
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -15,11 +15,12 @@ pub enum Feature {
     BatteryInfo,
     TailscaleManagement,
     PerformanceInfo,
+    Screenshot,
 }
 
 impl Feature {
     /// Display order (also the index used in Telegram callback data).
-    pub const ALL: [Feature; 10] = [
+    pub const ALL: [Feature; 11] = [
         Feature::LoginMonitoring,
         Feature::SshMonitoring,
         Feature::LoginNotifications,
@@ -30,6 +31,7 @@ impl Feature {
         Feature::BatteryInfo,
         Feature::TailscaleManagement,
         Feature::PerformanceInfo,
+        Feature::Screenshot,
     ];
 
     /// Stable machine key (settings file, IPC).
@@ -45,6 +47,7 @@ impl Feature {
             Feature::BatteryInfo => "battery_info",
             Feature::TailscaleManagement => "tailscale_management",
             Feature::PerformanceInfo => "performance_info",
+            Feature::Screenshot => "screenshot",
         }
     }
 
@@ -61,6 +64,7 @@ impl Feature {
             Feature::BatteryInfo => "Battery Information",
             Feature::TailscaleManagement => "Tailscale Management",
             Feature::PerformanceInfo => "Performance Information",
+            Feature::Screenshot => "Screenshot",
         }
     }
 
@@ -77,6 +81,7 @@ impl Feature {
             Feature::BatteryInfo => "Battery",
             Feature::TailscaleManagement => "Tailscale",
             Feature::PerformanceInfo => "Performance",
+            Feature::Screenshot => "Screenshot",
         }
     }
 
@@ -103,12 +108,12 @@ impl Feature {
 /// take their default, so the format is forward/backward compatible.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FeatureSet {
-    enabled: [bool; 10],
+    enabled: [bool; 11],
 }
 
 impl Default for FeatureSet {
     fn default() -> Self {
-        let mut enabled = [true; 10];
+        let mut enabled = [true; 11];
         for f in Feature::ALL {
             enabled[f.index()] = f.default_enabled();
         }
@@ -173,6 +178,9 @@ mod tests {
         }
         assert_eq!(Feature::from_key("Power-Management"), Some(Feature::PowerManagement));
         assert_eq!(Feature::from_key("nope"), None);
+        // New features are appended, so existing callback indexes and tray ids keep their meaning.
+        assert_eq!(Feature::Screenshot.index(), 10);
+        assert_eq!(Feature::Screenshot.key(), "screenshot");
     }
 
     #[test]
@@ -180,6 +188,7 @@ mod tests {
         let mut fs = FeatureSet::default();
         assert!(fs.is_enabled(Feature::LoginMonitoring));
         assert!(!fs.is_enabled(Feature::FailedLoginNotifications));
+        assert!(fs.is_enabled(Feature::Screenshot));
         assert!(fs.toggle(Feature::FailedLoginNotifications));
         assert!(fs.is_enabled(Feature::FailedLoginNotifications));
         assert!(!fs.set(Feature::FailedLoginNotifications, true));
@@ -191,6 +200,8 @@ mod tests {
         let fs: FeatureSet = serde_json::from_str(r#"{"ssh_monitoring":false,"unknown":true}"#).unwrap();
         assert!(!fs.is_enabled(Feature::SshMonitoring));
         assert!(fs.is_enabled(Feature::BatteryInfo));
+        // A settings file written before the Screenshot feature existed gets its default.
+        assert!(fs.is_enabled(Feature::Screenshot));
         let s = serde_json::to_string(&fs).unwrap();
         let back: FeatureSet = serde_json::from_str(&s).unwrap();
         assert_eq!(back, fs);
