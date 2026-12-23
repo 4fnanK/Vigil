@@ -138,8 +138,9 @@ Two related notes:
   `C:\Program Files\Vigil\Vigil.exe` and protects the folder.
 - **Icons.** `assets\vigil.ico` (16 to 256 px) and `assets\vigil-off.ico` (16 to 48 px, used by the
   tray while the service is stopped), and the previews `assets\vigil-256.png` and
-  `assets\vigil-off-48.png`, are drawn from code by `cargo run --example icongen`: a blue shield
-  with an amber eye, and a grey shield with a closed eye for the stopped state. `build.rs` embeds
+  `assets\vigil-off-48.png`, are drawn from code by `cargo run --example icongen`: a white paper
+  plane with a dashed trail on a blue shield, and a grey shield with the plane struck through for
+  the stopped state. `build.rs` embeds
   both icons into the executable. Frames of 48 px and smaller are stored as uncompressed bitmaps
   (DIBs) and the larger ones as PNG: Windows decodes a PNG icon frame through its image codecs,
   which would stay loaded in the tray icon for good. Run `icongen` again after changing the

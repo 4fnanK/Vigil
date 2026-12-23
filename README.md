@@ -1080,8 +1080,8 @@ entry in the registry, and there is at most one icon per session. The owner is t
 ran the setup, or another account set with `set-owner-sid`. If any other account starts the tray
 icon, it quietly exits.
 
-The icon is a blue shield with an amber eye. While the service is not running, it turns into a
-grey shield with a closed eye. The tooltip shows the service state, the Telegram connection and a
+The icon is a white paper plane with a dashed trail, climbing over a blue shield. While the
+service is not running, it turns into a grey shield with the plane struck through. The tooltip shows the service state, the Telegram connection and a
 Tailscale line, such as `Tailscale: service running · Connected · 100.64.0.5`.
 
 | Menu item | What it does |

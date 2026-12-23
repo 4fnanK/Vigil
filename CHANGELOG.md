@@ -37,6 +37,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - **Telegram screens:** a small set of emoji on titles, sections and the main menu, one each, in
   the same layout as the alerts (for example **📊 System Status**, **🧠 CPU** and **[🔌 Shutdown]**).
+- **New icon:** a white paper plane with a dashed trail climbs over a sky-blue shield: Vigil
+  watches the PC and reports to Telegram. While the service is not running, the tray shows a grey
+  shield with the plane struck through. The 16, 20, 24 and 32 px frames are tuned by hand, so the
+  plane stays sharp in the notification area.
 - **Helper processes start without a console.** Vigil's own helpers (lock, Wi-Fi name,
   performance, screenshot) and the Tailscale command-line tool no longer get a hidden console
   each. That saves a `conhost.exe` process of about 1.3 MB private memory per run.

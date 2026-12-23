@@ -16,6 +16,8 @@ and down for Remote Desktop and SSH from anywhere.
   of starting `tailscale.exe` each time.
 - **More reliable uploads** on slow connections: the time allowed for sending grows with the size
   of the file.
+- **New look:** a new icon, a paper plane climbing over the Vigil shield, and a few emoji on the
+  Telegram screens and the main menu (one per title, section or button).
 
 The full list is in [CHANGELOG.md](https://github.com/4fnanK/Vigil/blob/main/CHANGELOG.md).
 

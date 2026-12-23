@@ -2006,12 +2006,14 @@ remaining techniques remove smaller, steady costs.
 ## 18. Assets and build
 
 * **Icons**: `cargo run --example icongen` (`examples/icongen.rs`) renders the original Vigil
-  logo — a watchful eye on a shield: blue shield, white eye with an amber iris — from code only
-  (signed-distance shapes, 8×8 supersampling, no external art or fonts) to `assets/vigil.ico`
-  (16, 20, 24, 32, 40, 48, 64, 128, 256 px) and `assets/vigil-off.ico` ("service stopped": grey
-  shield, closed eye; 16–48 px), plus the previews `assets/vigil-256.png` and
-  `assets/vigil-off-48.png`. The 16–32 px frames use hand-hinted geometry so they stay crisp in
-  the notification area. Frames of 48 px and smaller are uncompressed 32-bit DIBs
+  logo — a white paper plane with a dashed trail climbing over a sky-to-royal-blue shield (a
+  generic paper plane, not Telegram's logo) — from code only (signed-distance shapes including
+  polygons, 8×8 supersampling, no external art or fonts) to `assets/vigil.ico` (16, 20, 24, 32,
+  40, 48, 64, 128, 256 px) and `assets/vigil-off.ico` ("service stopped": grey shield, grey plane
+  struck through by a white slash, no trail; 16–48 px), plus the previews `assets/vigil-256.png`
+  and `assets/vigil-off-48.png`. The 16–32 px frames use hand-hinted geometry (shield edges on the
+  pixel grid, a plane that fills the shield, one hand-placed trail dash from 20 px) so they stay
+  crisp in the notification area. Frames of 48 px and smaller are uncompressed 32-bit DIBs
   (`BITMAPINFOHEADER`, bottom-up BGRA with straight alpha, plus the 1-bit AND mask set exactly
   where alpha is 0); the 64, 128 and 256 px frames are 32-bit PNGs. user32 decodes a PNG frame
   through WIC, which maps `windowscodecs.dll` and `iconcodecservice.dll` for good, so the tray —
