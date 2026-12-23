@@ -5,12 +5,12 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 Watch and control your Windows PC from a private Telegram bot. Vigil is a small native Windows
-service, written in Rust and shipped as one file of about 2.4 MB. <!-- TODO measure 2.1.0 --> It
+service, written in Rust and shipped as one file of about 2.5 MB. It
 sends you an instant Telegram alert when someone signs in to the PC, whether at the keyboard, over
 Remote Desktop or over SSH. From your phone you can then check the PC, see its screen, lock it,
 shut it down, and, most usefully, **turn Tailscale on and off**, which makes the PC reachable for
 Remote Desktop and SSH from anywhere without port forwarding. At idle it uses about 2.4 MB of
-private memory and practically no CPU. <!-- TODO measure 2.1.0 -->
+private memory and practically no CPU.
 
 Licensed under the [MIT License](LICENSE).
 
@@ -75,7 +75,7 @@ Licensed under the [MIT License](LICENSE).
   token, manage users, uninstall. Vigil is also listed in **Settings → Apps → Installed apps**
   and can be removed there.
 - **Light:** no Electron, no .NET, no async runtime and no bundled TLS library. Everything is
-  event-driven, with about 5 wake-ups per minute at idle. <!-- TODO measure 2.1.0 -->
+  event-driven, with a few wake-ups per minute at idle.
 - **Built with security in mind:** there is no remote shell. Telegram input never reaches a shell
   or a command line. The bot token is encrypted with DPAPI, accounts are recognised by their
   numeric Telegram ID, and the bot only works in private chats.
@@ -1229,21 +1229,21 @@ the choice. See [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md).
 
 ## Resource usage
 
-The program is designed to stay out of the way. These figures are the measured idle footprint on
-a Windows 11 x64 PC: 10 minutes at idle, both login monitors active, Telegram online.
-
-<!-- TODO measure 2.1.0 -->
+The program is designed to stay out of the way. These figures were measured for version 2.1.0 on
+a Windows 11 x64 PC in normal use, with both login monitors active and Telegram online. Memory,
+threads and handles were sampled every 5 seconds for 3 minutes; wake-ups and CPU cycles were
+counted over 5 and 10 minutes.
 
 | Measure | `Vigil.exe` (service) | `Vigil.exe tray` |
 |---|---|---|
-| Private memory | ≈ 2.4 MB | ≈ 1.7 MB |
-| Working set | ≈ 3.3 MB on average | — |
-| Wake-ups (context switches) | ≈ 5 per minute | ≈ 5.7 per minute |
-| CPU cycles in 10 minutes | ≈ 18.5 million | ≈ 8 million |
-| CPU | effectively 0 %: under one 15.6 ms timer tick of CPU time in 10 minutes | effectively 0 % |
-| Threads | 7–10 | 1–4 |
-| Handles | ≈ 245 | — |
-| File size | ≈ 2.4 MB, one file for both | |
+| Private memory | ≈ 2.4 MB | ≈ 1.5 MB |
+| Working set | 1–14 MB, varying; at a typical moment about 4 MB, of which about 1 MB is the service's own memory and the rest shared Windows libraries | about 2–3.6 MB, of which about 0.6 MB is its own |
+| Wake-ups (context switches) | ≈ 3–6 per minute | ≈ 8 per minute, more while you use the desktop (messages from Windows to the icon) |
+| CPU cycles in 10 minutes | ≈ 8–27 million | ≈ 14 million |
+| CPU | effectively 0 %: no measurable CPU time in 3 minutes | effectively 0 % |
+| Threads | 7–11 | 1–4 |
+| Handles | ≈ 260–270 | ≈ 135–140 |
+| File size | ≈ 2.5 MB, one file for both | |
 
 The numbers on your PC depend on the hardware, the Windows build and the other software.
 `scripts\measure.ps1` measures the installed service and tray icon on your own PC: CPU, memory,

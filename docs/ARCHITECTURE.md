@@ -1303,7 +1303,8 @@ periodic refresh when the last trim is at least 5 min old, each time after
 event-log and random-number DLLs are delay-loaded (§1), so the tray never maps them (measured:
 about 0.2 MB private, 8 modules, one thread and 21 handles less), and its tray-sized icon frames
 are DIBs (§18), so it never loads `windowscodecs.dll` either (about 0.1 MB private and 2 modules
-less, peak working set 0.9–2.9 MB lower). <!-- TODO measure 2.1.0 -->
+less, peak working set 0.9–2.9 MB lower). Measured idle in 2.1.0: about 1.5 MB private, 1–4
+threads, about 135–140 handles (§17).
 
 Context menu (`model::build_menu`):
 ```
@@ -1910,14 +1911,18 @@ httpbin.org response, and TLS 1.3-only and TLS 1.2-only handshakes with the Bot 
 ## 17. Resource footprint
 
 ### Measured idle footprint
-Measured on a Windows 11 x64 PC, both services idle, both monitors on (figures from 2.0.0; the
-2.1.0 changes below lower the tray and the on-demand helpers, the service's idle path is
-unchanged): <!-- TODO measure 2.1.0 -->
+Measured for 2.1.0 on the owner's Windows 11 x64 PC (16 logical CPUs) in normal use, both
+monitors on, Telegram online: `scripts/measure.ps1` for 3 min (a sample every 5 s), context
+switches and cycle time from `NtQuerySystemInformation` over 5 and 10 min.
 
 | Process | Private bytes | Working set | Wake-ups | CPU | Handles |
 |---|---|---|---|---|---|
-| `Vigil.exe (service)` | ≈ 2.4 MB | ≈ 3.3 MB (avg) | ≈ 5 per minute | ≈ 18.5 M cycles per 10 min (effectively 0 %) | ≈ 245 |
-| `Vigil.exe tray` | | | ≈ 5.7 per minute | | |
+| `Vigil.exe (service)` | 2.35–2.56 MB | 1–14 MB; ≈ 4.3 MB at a typical moment, of which ≈ 1.1 MB private | 2.8–6.1 per minute | 3.9 M cycles per 5 min to 27 M per 10 min (0.00 s CPU time in 3 min) | 260–271 |
+| `Vigil.exe tray` | 1.46–1.55 MB | 2.2–3.6 MB, of which ≈ 0.6 MB private | ≈ 7.6 per minute with light desktop use, up to ≈ 20 with constant input (window messages) | 14 M cycles per 10 min | 136–140 |
+
+The service's working set changes because it is trimmed after activity (`maybe_trim`, below)
+and then refilled mostly from shared, already resident DLL pages when the next long poll
+completes.
 
 On demand (2.1.0, owner's PC): the `--screenshot` helper peaks at 2.7–2.9 MB private at
 1920×1080 and exits after the capture (§11); the service holds only the JPEG (about 0.3 MB) until
