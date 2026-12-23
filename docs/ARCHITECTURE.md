@@ -450,9 +450,11 @@ control characters → spaces, bidirectional-text controls removed, then `escape
 Style (`telegram/ui.rs`): the same `<emoji> <b>Title</b>` layout as the alerts (*Notification
 formats* below), then `Label: value` lines, sections separated by a blank line. Exactly one emoji
 goes in front of:
-* every screen title, matching its main-menu button: 🖥️ Vigil Remote Control, 📊 System Status,
-  ⚡ Live Performance, 🌐 Network Status, 🔋 Battery Status, 📜 Login History, ⚙️ Features,
-  🔗 Tailscale, ❓ Help, 👥 Telegram Users, 📸 Screenshot (photo caption), ⚠️ Confirm *Action*;
+* every screen title: 🖥️ Vigil Remote Control, 📊 System Status, ⚡ Live Performance,
+  🌐 Network Status, 🔋 Battery Status, 📜 Login History, ⚙️ Features, 🔗 Tailscale, ❓ Help,
+  👥 Telegram Users, 📸 Screenshot (photo caption), ⚠️ Confirm *Action* (a screen opened by a
+  main-menu navigation button, and the screenshot caption, carry that button's emoji; the power
+  buttons open the ⚠️ confirmation);
   results only where it adds meaning: ✅ Pairing Complete / Tailscale Up|Down Completed, ❌ on every
   *… Failed* title, and 🔒 PC Locked / 🟡 Lock Not Confirmed. Progress, notice and other result
   screens (Shutting Down, Dry Run, *… Unavailable*, Screen Is Black, *… is disabled*, Log Out,

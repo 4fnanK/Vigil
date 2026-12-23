@@ -321,8 +321,9 @@ pub struct MenuView {
     pub dry_run: bool,
 }
 
-/// The main menu keyboard: one emoji in front of every button (the screen it opens has the same
-/// emoji on its title).
+/// The main menu keyboard: one emoji in front of every button. The screens the navigation buttons
+/// open (and the screenshot caption) carry the button's emoji on their title; the power buttons
+/// open the ⚠️ confirmation.
 pub fn main_keyboard() -> InlineKeyboardMarkup {
     use CallbackAction as A;
     InlineKeyboardMarkup::new(vec![
@@ -1503,14 +1504,55 @@ mod tests {
         "❓ Help",
     ];
 
-    /// The emoji in `s` (variation selectors are not counted). Arrows, box-drawing characters and
+    /// The emoji in `s` (variation selectors are not counted): the emoji blocks, the emoji among
+    /// the arrows, geometric shapes and punctuation (▶ ◀ ▪ ◻ ↔ ↩ ⤴ ‼ ⁉ 〰 〽 ㊗ ㊙ …), and any
+    /// character followed by U+FE0F. The plain arrows `↑`/`↓`, box-drawing characters and
     /// punctuation such as `·`, `•`, `…`, `—`, `×` and `°` are not emoji.
     fn emoji_in(s: &str) -> Vec<char> {
-        s.chars()
-            .filter(|c| {
-                matches!(u32::from(*c), 0x2139 | 0x2300..=0x23FF | 0x2600..=0x27BF | 0x2B00..=0x2BFF | 0x1F000..=0x1FAFF)
+        let chars: Vec<char> = s.chars().collect();
+        chars
+            .iter()
+            .enumerate()
+            .filter(|&(i, &c)| {
+                c != '\u{FE0F}'
+                    && (chars.get(i + 1) == Some(&'\u{FE0F}')
+                        || matches!(
+                            u32::from(c),
+                            0x203C
+                                | 0x2049
+                                | 0x2139
+                                | 0x2194..=0x2199
+                                | 0x21A9..=0x21AA
+                                | 0x2300..=0x23FF
+                                | 0x25AA..=0x25AB
+                                | 0x25B6
+                                | 0x25C0
+                                | 0x25FB..=0x25FE
+                                | 0x2600..=0x27BF
+                                | 0x2934..=0x2935
+                                | 0x2B00..=0x2BFF
+                                | 0x3030
+                                | 0x303D
+                                | 0x3297
+                                | 0x3299
+                                | 0x1F000..=0x1FAFF
+                        ))
             })
+            .map(|(_, &c)| c)
             .collect()
+    }
+
+    #[test]
+    fn emoji_in_finds_text_default_emoji() {
+        for s in ["▶️ Up", "◀️ Back", "↩️ Back", "↪️", "↔️", "▪️", "◼️", "◽", "⤴️", "‼️", "⁉️", "〰️", "〽️", "㊗️", "㊙️"]
+        {
+            assert_eq!(emoji_in(s).len(), 1, "{s:?}");
+        }
+        // a character followed by U+FE0F is shown as an emoji
+        assert_eq!(emoji_in("©\u{FE0F} 1\u{FE0F}\u{20E3}"), vec!['©', '1']);
+        for s in ["↑ 1 KB/s · ↓ 2 KB/s", "├ Used: 5 GB", "└ 45°C", "a — b … c × d • e"] {
+            assert!(emoji_in(s).is_empty(), "{s:?}");
+        }
     }
 
     fn ts_full() -> TailscaleStatus {
@@ -2699,9 +2741,11 @@ mod tests {
 
     /// The emoji design, the same `<emoji> <b>Title</b>` layout as the alerts: exactly one emoji in
     /// front of every screen title, every section heading of the status and performance screens and
-    /// every main-menu button, and a menu button has the emoji of the screen it opens. Body lines
-    /// carry no emoji except the 🟢/🔴/🟡/🔒 state markers; the other buttons, the help and
-    /// Tailscale sections and the fixed notices have none. No "(immediate)" notes, no ━ rules.
+    /// every main-menu button. A navigation button (and Screenshot) has the emoji of the screen it
+    /// opens; the power buttons open the ⚠️ confirmation. Body lines carry no emoji except the
+    /// 🟢/🔴/🟡/🔒 state markers; the other buttons (feature toggles aside, which lead with 🟢/🔴),
+    /// the help and Tailscale sections and the fixed notices have none. No "(immediate)" notes, no
+    /// ━ rules.
     #[test]
     fn screens_follow_the_emoji_design() {
         const STATE_MARKERS: [char; 4] = ['🟢', '🔴', '🟡', '🔒'];
@@ -2719,13 +2763,23 @@ mod tests {
         let decoration =
             |s: &str| -> Vec<char> { emoji_in(s).into_iter().filter(|c| !STATE_MARKERS.contains(c)).collect() };
         let main = main_keyboard();
+        // buttons off the main menu: no emoji, except a feature toggle, which leads with its 🟢/🔴
         let plain_buttons = |kb: &Option<InlineKeyboardMarkup>| {
             for b in kb.iter().filter(|k| **k != main).flat_map(|k| k.inline_keyboard.iter().flatten()) {
-                assert!(decoration(&b.text).is_empty(), "emoji on button {:?}", b.text);
+                let toggle = matches!(
+                    CallbackAction::parse(b.callback_data.as_deref().unwrap_or_default()),
+                    Some(CallbackAction::ToggleFeature(_))
+                );
+                let label = match b.text.split_once(' ') {
+                    Some((dot, label)) if toggle && (dot == "🟢" || dot == "🔴") => label,
+                    _ => b.text.as_str(),
+                };
+                assert!(emoji_in(label).is_empty(), "emoji on button {:?}", b.text);
             }
         };
 
-        // main menu: exactly these buttons, one emoji each, the same emoji as the screen it opens
+        // main menu: exactly these buttons, one emoji each; a navigation button (and Screenshot)
+        // has the same emoji as the screen it opens
         let texts: Vec<&str> = main.inline_keyboard.iter().flatten().map(|b| b.text.as_str()).collect();
         assert_eq!(texts, MAIN_MENU_BUTTONS);
         let title_of = |nav: Nav| -> String {
@@ -2748,6 +2802,11 @@ mod tests {
             let opens = match CallbackAction::parse(b.callback_data.as_deref().unwrap_or_default()) {
                 Some(CallbackAction::Nav(nav)) => Some(title_of(nav)),
                 Some(CallbackAction::Screenshot) => Some(screenshot_caption(&shot_view())),
+                Some(CallbackAction::Power(action)) => {
+                    let (confirm, _) = confirm_screen(action, "PC", 60, "abc");
+                    assert!(confirm.starts_with("⚠️ <b>Confirm "), "{:?} opens\n{confirm}", b.text);
+                    None
+                }
                 _ => None,
             };
             if let Some(screen) = opens {

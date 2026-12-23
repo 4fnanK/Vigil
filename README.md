@@ -532,7 +532,8 @@ Uptime: 3h 12m
 | 📸 Screenshot | Sends a picture of the display as a new message (same as `/screenshot`) | No |
 | ❓ Help | Opens the help screen | No |
 
-Each screen a button opens has the button's emoji on its title.
+The screens opened by the navigation buttons (and the screenshot caption) carry the button's emoji
+on their title; the power buttons open the ⚠️ confirmation.
 
 In dry-run mode, the header also shows
 `Dry-run mode: power, lock, logout and Tailscale up/down are simulated.` (see
