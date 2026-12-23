@@ -649,10 +649,15 @@ fn query_user_token(session_id: u32) -> Result<OwnedHandle, WinError> {
 /// A primary token for a helper that runs as LocalSystem inside `session_id` (the screenshot
 /// helper, the technique Chromium's remote-desktop host uses for its capturer): this process's
 /// own token, filtered by `CreateRestrictedToken(DISABLE_MAX_PRIVILEGE)` — every privilege except
-/// SeChangeNotify removed, so a compromised helper holds no SeDebug/SeTcb/SeImpersonate/
-/// SeAssignPrimaryToken — and moved into the session with `SetTokenInformation(TokenSessionId)`.
+/// SeChangeNotify removed — and moved into the session with `SetTokenInformation(TokenSessionId)`.
 /// No SIDs are disabled or restricted, so desktop access (Winlogon included) is unchanged. As a
 /// filtered copy of our own token it is assignable to a new process without further privileges.
+///
+/// Removing the privileges is defence in depth, not a boundary: the token is still SYSTEM and
+/// Administrators at System integrity, so code running in the helper could regain everything
+/// (open this service process, rewrite the install folder or the service key). The helper is
+/// trusted because it takes no untrusted input: fixed arguments, no windows, no IME,
+/// System32-only DLL loads, the WIC JPEG encoder created by CLSID, output capped by this side.
 ///
 /// Moving a token into another session needs SeTcbPrivilege in the caller, which only LocalSystem
 /// holds: elsewhere this fails with `ERROR_NOT_ALL_ASSIGNED` (console/test mode).

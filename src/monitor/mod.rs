@@ -1968,6 +1968,11 @@ fn session_fallback(ctx: &AppContext, event_type: u32, session_id: u32) {
         Ok(_) => crate::log_info!("session notification fallback: event {event_type}, session {session_id}"),
         Err(e) => crate::log_error!("session notification fallback: cannot queue the alert: {e}"),
     }
+    // Recorded on the SCM event thread: the monitor thread's wait does not know about this entry,
+    // so a write held back by the history's coalescing window could wait for its next wake (up to
+    // 10 minutes). Session changes come a few times a day: write now (no-op when clean; errors are
+    // logged inside).
+    let _ = ctx.history.flush();
 }
 
 /// Fallback signal from the service control handler (SERVICE_CONTROL_SESSIONCHANGE). Used to

@@ -28,7 +28,11 @@
 //!   buffer) in [`UPLOAD_SLICE`] slices. Each slice must make progress within the send limit
 //!   (15 s), so a dead link fails as fast as for a small request, while the whole body gets a
 //!   budget that grows with its size ([`super::http::send_limit`]), so a slow but working uplink
-//!   is not cut off.
+//!   is not cut off. A large body always goes out on a NEW connection: the retry above must
+//!   never send an upload twice (Telegram may already have posted the first copy when a reused
+//!   connection drops before the response, and an upload is processed for seconds, not
+//!   milliseconds), and a new connection cannot hit the idle-close race the retry exists for.
+//!   One extra handshake is small next to the upload; the connection is pooled afterwards.
 //! * Errors never contain the host or the path (the Telegram path carries the bot token), and the
 //!   plaintext request buffer is wiped after each write.
 
@@ -739,7 +743,8 @@ impl<D: Dialer> Engine<D> {
         }
         let t = Timeouts::for_request(timeout, body.len());
         let req = Request { host, port: self.port, path, user_agent: &self.user_agent, content_type, body };
-        let lease = self.acquire(host, &t)?;
+        // Large bodies (uploads) never reuse a connection, so they are never retried (module notes).
+        let lease = if body.len() > INLINE_BODY_MAX { self.dial_new(host, &t)? } else { self.acquire(host, &t)? };
         let reused = lease.reused;
         match self.run(lease, &req, &t, when) {
             Ok(resp) => Ok(resp),
@@ -1394,6 +1399,31 @@ mod tests {
         )
         .unwrap();
         assert_eq!(*e.dialer.content_types.lock().unwrap(), vec![CONTENT_TYPE_JSON.to_owned(), multipart.to_owned()]);
+    }
+
+    #[test]
+    fn a_large_body_goes_out_on_a_new_connection_and_is_never_resent() {
+        // Connection 1 serves the small request and stays idle; the upload must not reuse it, and
+        // when its own connection drops after the send it must not be sent again (duplicate photo).
+        let e = engine(vec![Ok((true, vec![OK, OK])), Ok((true, vec![Reply::NoBytes])), Ok((true, vec![OK]))]);
+        assert_eq!(post(&e).unwrap().body, vec![1]);
+        let upload = vec![7u8; INLINE_BODY_MAX + 1];
+        let multipart = "multipart/form-data; boundary=vigil-0123456789abcdef0123456789abcdef";
+        let err = e
+            .post(
+                "api.telegram.org",
+                "/botX/sendPhoto",
+                multipart,
+                &upload,
+                Duration::from_secs(5),
+                Interruptible::UntilSent,
+            )
+            .unwrap_err();
+        assert_eq!(err.phase, Phase::Exchange);
+        assert_eq!(e.dials.load(Ordering::Relaxed), 2, "one new connection, no retry");
+        // the idle connection is still there for the next small request
+        assert_eq!(post(&e).unwrap().body, vec![1]);
+        assert_eq!(served_by(&e), vec![1, 2, 1]);
     }
 
     #[test]

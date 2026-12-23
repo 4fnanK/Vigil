@@ -10,8 +10,12 @@
 //! kernel32 for it (see [`super::session::capture_console_screen`]).
 //!
 //! Service side ([`super::session::capture_console_screen`]): the helper runs in the console
-//! session (what the monitor shows) as a privilege-less LocalSystem, so it can open the Winlogon
-//! desktop (lock screen, sign-in screen, UAC prompts). Its stdout is read as bytes straight into
+//! session (what the monitor shows) as LocalSystem with every privilege removed, so it can open
+//! the Winlogon desktop (lock screen, sign-in screen, UAC prompts). Removing the privileges is
+//! defence in depth, not a security boundary (the token is still SYSTEM and Administrators at
+//! System integrity): the helper is trusted because it takes no untrusted input — fixed
+//! arguments, no windows and no IME, System32-only DLL loads, the WIC JPEG encoder created by
+//! its CLSID (no codec enumeration), output length-capped by the service. Its stdout is read as bytes straight into
 //! one buffer laid out for the multipart upload ([`JPEG_STDOUT`]: [`HEAD_ROOM`] free bytes, the
 //! JPEG, [`TAIL_ROOM`] spare capacity; at most [`MAX_JPEG_BYTES`]); the last stderr line is a
 //! JSON [`HelperReport`]; the exit code says what happened ([`HelperExit`]). [`capture_result`]
@@ -29,7 +33,9 @@
 //!    desktop that receives input — `Default`, or `Winlogon` for the lock screen, the sign-in
 //!    screen and UAC prompts — whose name is reported (`GetUserObjectInformationW(UOI_NAME)`).
 //! 4. With `--wake` only: `SetThreadExecutionState(ES_DISPLAY_REQUIRED)`, a relative mouse move
-//!    of +1 and -1 pixel, then 1.5 s for the panel to come back. Without it the helper never
+//!    of +1 and -1 pixel, then 1.5 s for the panel to come back, then the input desktop is
+//!    attached again (the wake can switch it, e.g. a secure screen saver exiting to the lock
+//!    screen, and a desktop that is no longer shown reads back black). Without it the helper never
 //!    touches display power or input: Windows keeps composing the desktop while the display is
 //!    off ("as if the display was powered on"), and a capture then already works.
 //! 5. `SetThreadDpiAwarenessContext(PER_MONITOR_AWARE_V2)` (the program's manifest says the same,
@@ -643,27 +649,10 @@ fn is_all_zero(bytes: &[u8]) -> bool {
 // Memory
 // ---------------------------------------------------------------------------------------------
 
-/// This process's `(peak working set, peak private bytes)` (`GetProcessMemoryInfo`; zeros when
-/// it fails). Reported by the helper and printed by `Vigil.exe screenshot`.
-pub fn own_peak_memory() -> (u64, u64) {
-    use windows_sys::Win32::System::ProcessStatus::{
-        GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
-    };
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
-    let mut c = PROCESS_MEMORY_COUNTERS_EX {
-        cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32,
-        ..Default::default()
-    };
-    // SAFETY: pseudo handle; `c` is a PROCESS_MEMORY_COUNTERS_EX whose size is passed in `cb`.
-    let ok = unsafe {
-        GetProcessMemoryInfo(
-            GetCurrentProcess(),
-            (&mut c as *mut PROCESS_MEMORY_COUNTERS_EX).cast::<PROCESS_MEMORY_COUNTERS>(),
-            c.cb,
-        )
-    };
-    if ok == 0 { (0, 0) } else { (c.PeakWorkingSetSize as u64, c.PeakPagefileUsage as u64) }
-}
+/// This process's `(peak working set, peak private bytes)` (zeros when the query fails). Reported
+/// by the helper and printed by `Vigil.exe screenshot`. Shared with the perf helper; it uses the
+/// kernel32 export `K32GetProcessMemoryInfo`, so psapi.dll never becomes an import of Vigil.exe.
+pub use super::perf::own_peak_memory;
 
 // ---------------------------------------------------------------------------------------------
 // Helper process
@@ -743,11 +732,20 @@ fn run_helper(args: HelperArgs, report: &mut HelperReport) -> Result<(), HelperF
     // Before the first user32 call: this process has no text input.
     // SAFETY: plain call; -1 = every thread of this process. Failure leaves the IME enabled.
     unsafe { ImmDisableIME(u32::MAX) };
-    let desktop = InputDesktop::attach()?;
-    report.desktop = desktop.name.clone();
+    // SendInput (for `--wake`) also needs the input desktop, so attach before waking.
+    let mut desktop = InputDesktop::attach()?;
     if args.wake {
         wake_display();
+        // The wake can switch the input desktop (a secure screen saver exits to the Winlogon
+        // lock screen), and a desktop that is no longer shown reads back black: attach to the
+        // current one again. The thread still owns no windows or hooks, so SetThreadDesktop is
+        // allowed; the new desktop is attached before the old handle is closed. If the switch
+        // is still in progress, keep the old one: the capture then shows what it can.
+        if let Ok(fresh) = InputDesktop::attach() {
+            desktop = fresh;
+        }
     }
+    report.desktop = desktop.name.clone();
     // SAFETY: plain call on this thread; returns the previous context (NULL when unsupported,
     // then the process-wide awareness from the manifest applies).
     unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };

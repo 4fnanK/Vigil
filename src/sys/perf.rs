@@ -416,7 +416,7 @@ pub fn perf_helper_main() -> i32 {
 }
 
 /// This process's peak working set and peak private (pagefile-backed) memory.
-fn own_peak_memory() -> (u64, u64) {
+pub fn own_peak_memory() -> (u64, u64) {
     use windows_sys::Win32::System::ProcessStatus::{
         K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
     };
