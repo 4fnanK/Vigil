@@ -36,7 +36,7 @@ Send these commands to @BotFather and pick your bot when asked:
 | `/setuserpic` | optional | You can use `assets/vigil-256.png` from the repository. |
 
 You do **not** need `/setcommands`. The service registers its command list (`/menu`, `/status`,
-`/network`, ...) by itself whenever it loads the token.
+`/screenshot`, `/network`, ...) by itself whenever it loads the token.
 
 ## 3. Keep the token secret
 
@@ -219,7 +219,7 @@ PC shows it too.
 in an elevated PowerShell in the folder with the download:
 
 ```powershell
-.\Vigil_2.0.0.exe setup --token-file .\token.txt --telegram-id 123456789 --yes
+.\Vigil_2.1.0.exe setup --token-file .\token.txt --telegram-id 123456789 --yes
 Remove-Item .\token.txt
 ```
 
@@ -246,6 +246,12 @@ Remove-Item .\token.txt
    [TROUBLESHOOTING.md](TROUBLESHOOTING.md#dry-run-mode-safe-testing).
 6. Send `/status`, then `/network`. Once the network reply arrives, your `/status` command and its
    reply disappear from the chat; that is the chat auto-clean (next section).
+7. Send **`/screenshot`**, or tap **Screenshot** in the menu. A photo of the PC's screen arrives
+   with the screen size and the time. It also works while the PC is locked or the monitor is off
+   (then it takes a few seconds longer); a closed laptop lid or an unplugged monitor gives
+   **Screen Is Black** with a **Wake Display and Retry** button instead. `/screenshot file` sends
+   the same picture as a full-resolution file. If it fails, see
+   [TROUBLESHOOTING → Screenshot is black, slow or fails](TROUBLESHOOTING.md#screenshot-is-black-slow-or-fails).
 
 ## 7. Keeping the chat clean
 
@@ -255,11 +261,11 @@ worth keeping.
 - **Kept:** Windows sign-ins, sign-outs and failed sign-ins (including the *Failed Login Alerts
   Suppressed* summary), SSH logins, failed SSH logins and closed SSH sessions, and security alerts
   such as *Unauthorized Access Attempt*, *New Telegram User Paired* and *Telegram User Removed*.
-- **Deleted automatically:** menus, status screens, command results, power confirmations once they
-  can no longer be confirmed, status notices (*Vigil Online*, *Vigil Going Offline*,
-  *Vigil Resumed*, *Feature Changed*, audit and monitor-gap notices) and the commands you type.
-  They go when you send your next message, or after 10 minutes without use. Pressing a button on
-  a menu keeps that menu alive for another 10 minutes.
+- **Deleted automatically:** menus, status screens, command results, screenshots, power
+  confirmations once they can no longer be confirmed, status notices (*Vigil Online*,
+  *Vigil Going Offline*, *Vigil Resumed*, *Feature Changed*, audit and monitor-gap notices) and
+  the commands you type. They go when you send your next message, or after 10 minutes without
+  use. Pressing a button on a menu keeps that menu alive for another 10 minutes.
 - **`/clear`** deletes all of them at once, including the `/clear` message, and cancels a pending
   power confirmation. It sends no reply.
 
@@ -288,12 +294,27 @@ More detail: [TROUBLESHOOTING → Old bot messages are not deleted](TROUBLESHOOT
   hour, and every paired account receives an **Unauthorized Access Attempt** alert with that
   account's numeric id, username, name and the first characters of its message (a pairing code in
   it is hidden).
-- Every paired account receives every alert and can use every command, including power actions.
-  Pair only people you would trust with the PC itself.
+- Every paired account receives every alert and can use every command, including power actions
+  and screenshots of the screen. Pair only people you would trust with the PC itself.
 - Bot chats are not end-to-end encrypted. Alerts and command replies pass through Telegram's
   servers. Vigil sends only what you see in the messages: computer name, user names, logon
-  method, source IP, network and battery summaries, and Tailscale status (address, hostname,
-  tailnet). It never collects passwords, Wi-Fi BSSIDs, browsing data or file contents.
+  method, source IP, network and battery summaries, Tailscale status (address, hostname,
+  tailnet), and screenshots when you ask for one. It never collects passwords, Wi-Fi BSSIDs,
+  browsing data or file contents.
+- **Screenshots** are taken only when a paired account sends `/screenshot` or presses a
+  Screenshot button, never on a schedule or with an alert. The picture shows whatever is on the
+  screen at that moment, including open documents, messages and notifications, so treat it like
+  any other look at the PC.
+  - It is sent once, only to the account that asked, and the chat auto-clean deletes it like any
+    other reply (with your next command, after 10 minutes without use, or with `/clear`).
+  - Vigil never writes it to disk or to a log; it exists only in memory until it is uploaded.
+  - Every request is recorded in `security.log` on the PC, with the Telegram id of the account
+    that asked.
+  - A `/screenshot` older than 5 minutes, or a Screenshot button press delivered after Vigil was
+    offline, is not carried out.
+  - The feature **Screenshot** turns it off completely: `/features` in Telegram, **Feature
+    Settings** in the tray menu, or `Vigil.exe features disable screenshot` in an elevated
+    prompt.
 - On the PC, `settings.json` keeps the numeric id, display name (`@username` or first name), role
   and date added of every paired account. For the chat auto-clean Vigil stores only message ids
   and times (`chat-cleanup.json`), never message text. Pairing codes exist only in memory.

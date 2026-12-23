@@ -5,12 +5,12 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 Watch and control your Windows PC from a private Telegram bot. Vigil is a small native Windows
-service, written in Rust and shipped as one file of about 2.4 MB. It sends you an instant
-Telegram alert when someone signs in to the PC, whether at the keyboard, over Remote Desktop or
-over SSH. From your phone you can then check the PC, lock it, shut it down, and, most usefully,
-**turn Tailscale on and off**, which makes the PC reachable for Remote Desktop and SSH from
-anywhere without port forwarding. At idle it uses about 2.4 MB of private memory and practically
-no CPU.
+service, written in Rust and shipped as one file of about 2.4 MB. <!-- TODO measure 2.1.0 --> It
+sends you an instant Telegram alert when someone signs in to the PC, whether at the keyboard, over
+Remote Desktop or over SSH. From your phone you can then check the PC, see its screen, lock it,
+shut it down, and, most usefully, **turn Tailscale on and off**, which makes the PC reachable for
+Remote Desktop and SSH from anywhere without port forwarding. At idle it uses about 2.4 MB of
+private memory and practically no CPU. <!-- TODO measure 2.1.0 -->
 
 Licensed under the [MIT License](LICENSE).
 
@@ -51,6 +51,10 @@ Licensed under the [MIT License](LICENSE).
 - **Live performance on demand:** `/performance` (and the end of `/status`) shows CPU, every GPU,
   memory, temperatures, every drive and the network, measured over one second like Task Manager.
   Nothing runs between calls.
+- **Screenshot on demand:** `/screenshot` sends a picture of everything the display shows, all
+  monitors in one image, including the lock and sign-in screen. It works while the monitor is off
+  and does not wake it. `/screenshot file` sends the full-resolution JPEG as a file. The picture
+  is never stored on the PC.
 - **Remote control from Telegram:** system status with the lock state and battery, network,
   battery and login history. Lock and log off run at once; the lock reply says whether Windows
   really locked the PC. Shutdown, restart, sleep and hibernate wait for a one-time confirmation
@@ -62,7 +66,8 @@ Licensed under the [MIT License](LICENSE).
 - **Works offline:** while the PC has no internet, alerts are kept on disk and delivered later
   with their original time. Commands and button presses that arrive late are not carried out.
 - **Tidy chat:** menus and replies delete themselves. Login, logout and security alerts stay.
-- **Ten feature switches,** which you can change from Telegram, the tray icon or the command line.
+- **Eleven feature switches,** which you can change from Telegram, the tray icon or the command
+  line.
 - **Tray icon** for your Windows account, with status, feature toggles, pairing and uninstall.
   The service starts it when you sign in.
 - **One file with guided setup:** double-click, confirm the UAC prompt, check Tailscale, paste the
@@ -70,7 +75,7 @@ Licensed under the [MIT License](LICENSE).
   token, manage users, uninstall. Vigil is also listed in **Settings → Apps → Installed apps**
   and can be removed there.
 - **Light:** no Electron, no .NET, no async runtime and no bundled TLS library. Everything is
-  event-driven, with about 5 wake-ups per minute at idle.
+  event-driven, with about 5 wake-ups per minute at idle. <!-- TODO measure 2.1.0 -->
 - **Built with security in mind:** there is no remote shell. Telegram input never reaches a shell
   or a command line. The bot token is encrypted with DPAPI, accounts are recognised by their
   numeric Telegram ID, and the bot only works in private chats.
@@ -171,23 +176,23 @@ files:
 
 | File | What it is |
 |---|---|
-| `Vigil_<version>.exe`, for example `Vigil_2.0.0.exe` | The whole program in one file: setup, service, management menu, command-line tool and tray icon |
+| `Vigil_<version>.exe`, for example `Vigil_2.1.0.exe` | The whole program in one file: setup, service, management menu, command-line tool and tray icon |
 | `SHA256SUMS.txt` | SHA-256 checksums of the release files |
 
 Check the download in PowerShell (use the version you downloaded):
 
 ```powershell
 cd $HOME\Downloads
-Get-FileHash .\Vigil_2.0.0.exe -Algorithm SHA256
+Get-FileHash .\Vigil_2.1.0.exe -Algorithm SHA256
 Get-Content .\SHA256SUMS.txt
 ```
 
-The hash must equal the one on the `Vigil_2.0.0.exe` line of `SHA256SUMS.txt` (upper or lower
+The hash must equal the one on the `Vigil_2.1.0.exe` line of `SHA256SUMS.txt` (upper or lower
 case does not matter). You can also compare them in one step; `True` means the file is intact:
 
 ```powershell
 $expected = ((Select-String -Path .\SHA256SUMS.txt -Pattern 'Vigil_.*\.exe').Line -split '\s+')[0]
-(Get-FileHash .\Vigil_2.0.0.exe -Algorithm SHA256).Hash -eq $expected
+(Get-FileHash .\Vigil_2.1.0.exe -Algorithm SHA256).Hash -eq $expected
 ```
 
 > **Windows SmartScreen.** The program is not code-signed, so Windows may show *"Windows protected
@@ -207,7 +212,7 @@ The full guide, including how to replace a token that leaked, is in
 
 ### 3. Run the setup
 
-Double-click `Vigil_2.0.0.exe`. It asks for administrator rights with the usual User Account
+Double-click `Vigil_2.1.0.exe`. It asks for administrator rights with the usual User Account
 Control (UAC) prompt. Its own small window is hidden while the prompt is open, and the setup
 continues in a new administrator window. If you decline the prompt, the window comes back, says
 so, and nothing on the PC is changed.
@@ -216,7 +221,7 @@ The setup starts with a short header that shows where the program and its settin
 
 ```
   ┌────────────────────────────────────────────────────────────────┐
-  │  VIGIL  ·  Setup                                       v2.0.0  │
+  │  VIGIL  ·  Setup                                       v2.1.0  │
   │  Sign-in alerts and remote control of this PC through Telegram │
   └────────────────────────────────────────────────────────────────┘
 
@@ -291,7 +296,7 @@ start the program again, and it continues where it stopped.
 only the token, and your numeric Telegram user ID:
 
 ```powershell
-.\Vigil_2.0.0.exe setup --token-file C:\path\token.txt --telegram-id 123456789 --yes
+.\Vigil_2.1.0.exe setup --token-file C:\path\token.txt --telegram-id 123456789 --yes
 ```
 
 Delete the token file afterwards. With `--yes` the setup never asks a question; a missing
@@ -317,8 +322,8 @@ prompt. On a PC where Vigil is already installed, you get this menu instead of t
 
 ```
   ┌────────────────────────────────────────────────────────────────┐
-  │  VIGIL  ·  Manage                                      v2.0.0  │
-  │  Installed in C:\Program Files\Vigil  ·  version 2.0.0         │
+  │  VIGIL  ·  Manage                                      v2.1.0  │
+  │  Installed in C:\Program Files\Vigil  ·  version 2.1.0         │
   └────────────────────────────────────────────────────────────────┘
 
     Service       ● Running
@@ -369,7 +374,7 @@ is not touched.
 
 Vigil 1.x used different internal names: the service `PredatorRemoteController`, the folders
 `C:\Program Files\Predator` and `%ProgramData%\Predator`, a separate tray program and a startup
-entry `PredatorTray`. To upgrade, start `Vigil_2.0.0.exe` like a new installation. The setup
+entry `PredatorTray`. To upgrade, start `Vigil_2.1.0.exe` like a new installation. The setup
 reports *An earlier version of Vigil is installed* and, after you confirm `Install Vigil now?`:
 
 1. stops and removes the old service;
@@ -428,7 +433,7 @@ It keeps:
 If the audit policy cannot be put back, the uninstall says so. The saved values then stay in
 `%ProgramData%\Vigil\audit-backup.json` (also when you chose to delete the data folder), and you
 can restore them later from an elevated prompt with the downloaded file:
-`.\Vigil_2.0.0.exe audit restore`.
+`.\Vigil_2.1.0.exe audit restore`.
 
 ---
 
@@ -455,6 +460,8 @@ A few general rules:
 | `/menu`, `/start` | Opens the control panel (main menu) | No | — |
 | `/status` | The system status: computer, lock state, battery, uptime, Windows version, Vigil version and running time, signed-in sessions, then the live performance block (see [Status screen](#status-screen)) | No | — (the battery line needs Battery Information, the live block Performance Information) |
 | `/performance`, `/perf` | Live performance: CPU, GPUs, memory, temperatures, drives, network (see [Performance screen](#performance-screen)) | No | Performance Information |
+| `/screenshot` | A picture of everything the display shows: all monitors as one image, also the lock or sign-in screen (see [Screenshot](#screenshot)) | No | Screenshot |
+| `/screenshot file` | The same picture as a JPEG file: full resolution, not recompressed by Telegram | No | Screenshot |
 | `/network` | Connection type, Wi-Fi name (SSID), IP address, internet state, VPN | No | Network Information |
 | `/battery` | Battery level, charging state, AC power, time left, battery saver | No | Battery Information |
 | `/history` | The last 10 login events (Windows and SSH) | No | — |
@@ -475,7 +482,7 @@ A few general rules:
 | `/help` | All commands, the confirmation rules and the security rules | No | — |
 
 Only shutdown, restart, sleep and hibernate ask for a confirmation. That is deliberate: lock,
-logout, Tailscale Up/Down, feature switches and removing a user all happen at once.
+logout, screenshots, Tailscale Up/Down, feature switches and removing a user all happen at once.
 
 If a feature is switched off, its commands and buttons reply with, for example,
 **Battery Information is disabled** / `Enable it in /features.` and offer the buttons
@@ -497,7 +504,7 @@ Uptime: 3h 12m
 [Shutdown]       [Restart]
 [Sleep]          [Hibernate]
 [Lock]           [Log Out]
-[Tailscale]
+[Tailscale]      [Screenshot]
 [Help]
 ```
 
@@ -518,6 +525,7 @@ Uptime: 3h 12m
 | Lock | Locks every active session at once and reports whether Windows locked the PC | No |
 | Log Out | Logs off the active user at once and reports the result | No |
 | Tailscale | Opens the Tailscale screen | No |
+| Screenshot | Sends a picture of the display as a new message (same as `/screenshot`) | No |
 | Help | Opens the help screen | No |
 
 In dry-run mode, the header also shows
@@ -534,7 +542,7 @@ State: Unlocked
 Battery: 85% · Charging
 Uptime: 3h 12m
 OS: Windows 11 Pro 25H2 (build 26200.7171)
-Vigil: v2.0.0 · running for 3h 11m
+Vigil: v2.1.0 · running for 3h 11m
 
 Sessions
 • alex · Console · Active · Unlocked
@@ -662,9 +670,69 @@ Locked 1 session: alex (Console)
 If Windows does not report the PC as locked within 5 seconds, the reply is **Lock Not Confirmed**
 with the state that was read, for example `State: Unlocked`.
 
+### Screenshot
+
+`/screenshot` and **Screenshot** send a picture of what the PC's display shows at that moment. The
+picture always arrives as a new message, with a caption:
+
+```
+Screenshot · DESKTOP-01
+
+Screen: 3840 × 1080 · 2 monitors
+Showing: Lock or sign-in screen
+State: 🔒 Locked
+Taken: 14:30:25 · 23 Dec 2026
+
+[New Screenshot] [Main Menu]
+```
+
+*Showing* appears only when the picture is not the normal desktop (the lock or sign-in screen, or
+the screen saver); the monitor count only with more than one monitor. A button press first shows
+*Taking a screenshot…*. One screenshot is taken at a time: a second request while one is still
+being taken or sent gets `A screenshot is already being taken.` When the capture fails, the reply
+is **Screenshot Failed** with the reason and **[Try Again] [Main Menu]**.
+
+- **What is captured.** The whole physical display: every monitor, joined into one image at its
+  real resolution (gaps between monitors of different sizes come out black). The picture shows
+  exactly what the monitor shows, including the lock screen, the sign-in screen when nobody is
+  signed in, and Windows security prompts (UAC). A Remote Desktop session is not on the monitor,
+  so it is not captured.
+- **Monitor off.** A screenshot also works while the display is switched off, for example by the
+  power plan after a few idle minutes, and it does not turn the display on. It only takes longer
+  then: Windows redraws the screen much less often while the display is off, so the picture takes
+  a few seconds instead of a fraction of a second.
+- **Black picture.** A completely black picture is not sent. It means that the laptop lid is
+  closed, the monitor is unplugged, or protected content (a DRM video, some full-screen games)
+  covers the screen. The reply is **Screen Is Black** with the explanation and the button
+  **Wake Display and Retry**, which turns the display on, as a small mouse movement would, and
+  takes the picture again. Anyone at the PC sees the screen come on. This button is the only thing
+  that ever wakes the display.
+- **Photo or file.** `/screenshot` sends a photo that Telegram shows right in the chat. Telegram
+  recompresses photos and may scale large ones down, so small text can become hard to read.
+  `/screenshot file` sends the same picture as a JPEG file (`screenshot-20261223-143025.jpg`), at
+  full resolution and unchanged. A picture beyond Telegram's photo limits (more than 10 MB, width
+  plus height above 10,000 pixels, or one side more than 20 times the other) is sent as a file
+  automatically.
+- **Cleaned up like every reply.** The [chat auto-clean](#chat-auto-clean) deletes the photo with
+  your next command, after 10 minutes without use, or with `/clear`.
+- **Never stored.** The picture exists only in memory: in the capture helper, and in the service
+  while it is uploaded. Vigil never writes it to disk or into a log.
+- **Logged.** Every request is recorded in `security.log`.
+- **Can be switched off.** The feature **Screenshot** (`screenshot`, on by default) turns it off:
+  `/screenshot` and its buttons are then refused. A `/screenshot` older than 5 minutes, and a
+  Screenshot button press that Telegram kept while Vigil was offline, are not carried out (see
+  [Late commands and button presses](#late-commands-and-button-presses)).
+
+**How light it is.** Nothing runs between requests. Each request starts a small helper process
+(the same program file, with a fixed internal argument) in the session the display shows. It reads
+the screen in strips, compresses them into a JPEG on the fly, hands the JPEG to the service and
+exits. At 1920×1080 the helper peaks at about 2.7 MB of private memory. The service never loads
+the graphics or image libraries; it only holds the finished JPEG (about 0.3 MB at 1920×1080) while
+it uploads it.
+
 ### Features screen
 
-The screen lists all ten features with 🟢 (on) or 🔴 (off), followed by one toggle button per
+The screen lists all eleven features with 🟢 (on) or 🔴 (off), followed by one toggle button per
 feature (for example **🟢 Login Monitor**), two per row, and **[Back]**. A tap switches the
 feature at once and shows a short notice such as *SSH Monitoring disabled*. No confirmation is
 needed.
@@ -681,6 +749,7 @@ needed.
 | Battery | Battery Information (`battery_info`) | On | `/battery` is refused and `/status` has no battery line |
 | Tailscale | Tailscale Management (`tailscale_management`) | On | `/tailscale` and its buttons are refused |
 | Performance | Performance Information (`performance_info`) | On | `/performance` is refused and `/status` has no live block |
+| Screenshot | Screenshot (`screenshot`) | On | `/screenshot` and its buttons are refused |
 
 `/features` keeps working even when every other feature is off.
 
@@ -776,15 +845,17 @@ screen has one button, **[Back]**.
 
 ### Late commands and button presses
 
-- **Late commands.** A command that changes something (`/shutdown`, `/restart`, `/sleep`,
-  `/hibernate`, `/lock`, `/logout`, `/tailscale up`, `/tailscale down`) is ignored when it is
-  older than 5 minutes (`stale_command_secs`), because it was probably sent while the PC was
-  offline. The bot replies, for example,
+- **Late commands.** A command that changes something or takes a screenshot (`/shutdown`,
+  `/restart`, `/sleep`, `/hibernate`, `/lock`, `/logout`, `/tailscale up`, `/tailscale down`,
+  `/screenshot`, `/screenshot file`) is ignored when it is older than 5 minutes
+  (`stale_command_secs`), because it was probably sent while the PC was offline. The bot replies,
+  for example,
   `Ignored /lock sent at 14:02:11 — older than 5 minutes (sent while the PC was offline?)`.
 - **Late button presses.** A button press carries no time stamp. Telegram may deliver presses it
   kept while Vigil was not listening, that is, in the first batch after a start or after more
   than 90 seconds without contact. Such presses are not carried out if they would change
-  something: power, Confirm, lock, logout, Tailscale Up/Down, feature switches or removing a user.
+  something or take a screenshot: power, Confirm, lock, logout, Tailscale Up/Down, Screenshot and
+  Wake Display and Retry, feature switches or removing a user.
   The message changes to `Ignored a button press that was queued while Vigil was offline. Press it
   again if you still want this.` and offers the button again. Navigation buttons and Cancel keep
   working as usual.
@@ -871,7 +942,7 @@ The online, offline and resumed notices can be turned off with `lifecycle_notifi
 
 Computer: DESKTOP-01
 Event: Service started
-Version: 2.0.0
+Version: 2.1.0
 Boot time: 27 Nov 2026, 08:00:12
 Time: 08:00:41 · 27 Nov 2026
 ```
@@ -885,7 +956,7 @@ The chat keeps only the messages worth looking back at.
 | Kept | Deleted automatically |
 |---|---|
 | Windows and SSH logins, logouts, closed sessions and failed logins, and the *suppressed* summary | Menus, status screens and all other bot replies |
-| Security alerts: unauthorized access attempt, Security log cleared, user paired, user removed | Results of commands such as lock, Tailscale Up/Down or feature switches |
+| Security alerts: unauthorized access attempt, Security log cleared, user paired, user removed | Results of commands such as lock, Tailscale Up/Down or feature switches, and screenshots |
 | | Power confirmations, once they can no longer be confirmed |
 | | Status notices (online, going offline, resumed, feature changed, audit policy, monitor gap) |
 | | Your own commands and texts in the bot chat |
@@ -1011,7 +1082,7 @@ Tailscale line, such as `Tailscale: service running · Connected · 100.64.0.5`.
 | **Pair Telegram User…** | Creates a 10-minute pairing code for a *User* account and shows the code and link. A notification appears when the account has paired, or when the code expired or was invalidated. |
 | **Telegram Users…** | Lists the paired accounts. To remove one, use `/users` in Telegram or the management menu. |
 | **Disable/Enable Login Monitoring, SSH Monitoring, Notifications, Power Management, Tailscale** | Quick switches, each labelled with what a click does. A check mark shows that the feature is on. *Notifications* is the *Login Notifications* feature. |
-| **Feature Settings ▸** | All ten features, with check marks |
+| **Feature Settings ▸** | All eleven features, with check marks |
 | **Start Service (admin)…** | Only shown while the service is not running. Starts it after a UAC prompt. |
 | **Restart Service** | Restarts the service. Greyed out unless it is running. |
 | **Uninstall Vigil…** | Removes Vigil after a UAC prompt, in a window that asks for confirmation first. See [Uninstalling](#uninstalling). |
@@ -1048,6 +1119,7 @@ text.
 | `features [list \| enable KEY \| disable KEY]` | Lists the feature switches, or changes one (*Administrator*). Keys are listed in [Features screen](#features-screen). |
 | `audit (status \| enable \| restore)` | *Administrator.* Shows the logon audit policy, turns on what login alerts need, or puts back the policy saved at installation |
 | `performance` | Prints the live performance snapshot, the same as `/performance` in Telegram. Needs no administrator rights. |
+| `screenshot [--wake] [--out FILE]` | Takes a screenshot exactly the way `/screenshot` does and prints the screen size and monitors, the captured desktop, the time and the helper's peak memory. `--out FILE` saves the JPEG (the only way Vigil ever writes a screenshot to disk); `--wake` turns the display on first. Needs no administrator rights. From a normal or elevated prompt it captures your own session, so it cannot show the lock screen; the service can. |
 | `selftest [--tailscale]` | A health report that changes nothing: configuration, permissions, event-log access and Telegram reachability. `--tailscale` also queries Tailscale. Run it elevated so it can check the protected data folder. |
 | `console [--token-file F] [--stdin-commands] [--dry-run]` | Runs the service in the foreground for testing. It **always** simulates power, lock, logout and Tailscale Up/Down. See [docs/BUILDING.md](docs/BUILDING.md#console-mode). |
 | `version` / `help` | Prints the version, or the usage text |
@@ -1070,13 +1142,13 @@ editor started as administrator, then restart the service: run `Vigil.exe stop` 
 
 | Key | Default | Meaning |
 |---|---|---|
-| `features` | see [Features screen](#features-screen) | On/off state of the ten features. Easier to change with `/features`, the tray icon or `features enable/disable`. |
-| `stale_command_secs` | `300` | Commands that change something and are older than this many seconds are ignored |
+| `features` | see [Features screen](#features-screen) | On/off state of the eleven features. Easier to change with `/features`, the tray icon or `features enable/disable`. |
+| `stale_command_secs` | `300` | Commands that change something or take a screenshot and are older than this many seconds are ignored |
 | `confirm_timeout_secs` | `60` | How long a shutdown, restart, sleep or hibernate confirmation stays valid |
 | `lifecycle_notifications` | `true` | Send the Vigil Online, Going Offline and Resumed notices |
 | `auto_clean_chat` | `true` | Delete short-lived chat messages automatically. With `false`, nothing is deleted and `/clear` only says that cleaning is off. |
 | `chat_clean_after_secs` | `600` | Seconds without use before a short-lived message is deleted. Values are limited to 60 seconds … 47 hours. |
-| `dry_run` | `false` | Only simulate power, lock, logout and Tailscale Up/Down. Read when the service starts. An empty file named `DRY_RUN` in the data folder does the same. |
+| `dry_run` | `false` | Only simulate power, lock, logout and Tailscale Up/Down. Screenshots change nothing and are real in this mode too. Read when the service starts. An empty file named `DRY_RUN` in the data folder does the same. |
 | `authorized_users` | `[]` | The paired accounts (`id`, `name`, `role`, `added_unix`). Manage them by pairing and removing accounts. |
 | `owner_windows_sid` | set by the setup | The Windows account that gets the tray icon (`set-owner-sid`) |
 | `bot_username` | from Telegram | The bot's username, used for links |
@@ -1101,7 +1173,8 @@ A complete file looks like this:
     "power_management": true,
     "ssh_monitoring": true,
     "tailscale_management": true,
-    "performance_info": true
+    "performance_info": true,
+    "screenshot": true
   },
   "dry_run": false,
   "stale_command_secs": 300,
@@ -1136,7 +1209,7 @@ the choice. See [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md).
 | `…\audit-backup.json` | The audit policy from before the installation, put back on uninstall |
 | `…\bookmarks\security.xml`, `openssh.xml`, `openssh-admin.xml` | Read positions in the event logs, so events that happen while the service is stopped are still reported |
 | `…\logs\vigil.log` | Operational log: at most 1 MiB plus one older copy. Tokens are removed from it. |
-| `…\logs\security.log` | Security log: unauthorized attempts, pairing, removals, power, lock, logout and Tailscale requests, feature changes. At most 1 MiB plus three older copies. |
+| `…\logs\security.log` | Security log: unauthorized attempts, pairing, removals, power, lock, logout, screenshot and Tailscale requests, feature changes. At most 1 MiB plus three older copies. |
 | `…\DRY_RUN` | Optional, empty file: turns on simulation mode |
 | Service `Vigil` | The Windows service (automatic start, LocalSystem) |
 | `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Vigil` | The entry in Settings → Apps → Installed apps. Its *Uninstall* runs `"C:\Program Files\Vigil\Vigil.exe" uninstall-app`. |
@@ -1149,6 +1222,8 @@ the choice. See [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md).
 
 The program is designed to stay out of the way. These figures are the measured idle footprint on
 a Windows 11 x64 PC: 10 minutes at idle, both login monitors active, Telegram online.
+
+<!-- TODO measure 2.1.0 -->
 
 | Measure | `Vigil.exe` (service) | `Vigil.exe tray` |
 |---|---|---|
@@ -1167,7 +1242,14 @@ threads and handles (see [docs/BUILDING.md](docs/BUILDING.md#measuring-the-footp
 
 `/performance` costs nothing while it is not used. A call starts a helper process for about one
 second, which peaks at about 2 MB of private memory and then exits. The service's own memory does
-not grow.
+not grow. Switching between the status and performance screens within 10 seconds reuses the last
+measurement instead of starting the helper again.
+
+`/screenshot` costs nothing while it is not used either, and the idle cost of the service is the
+same with or without it. A request starts the capture helper, a separate process that peaks at
+about 2.7 MB of private memory at 1920×1080 and exits right after the capture: well under a second
+later with the display on, a few seconds later while the display is off. The service only holds
+the finished JPEG, about 0.3 MB at 1920×1080, until it is uploaded.
 
 How it stays this small:
 
@@ -1181,12 +1263,18 @@ How it stays this small:
   direct TCP connection with Windows SChannel (TLS 1.2/1.3) and HTTP/1.1 keep-alive. There is no
   HTTP thread pool; WinHTTP is only a fallback for proxies and is not even loaded otherwise.
 - **Work on demand.** Network, battery and Tailscale information is read only when you ask for it.
-  The Wi-Fi name is looked up in a short-lived helper process, so COM and WinRT never load into the
-  service. The Tailscale status is read with `--peers=false`, so the reply stays small however big
-  your tailnet is.
+  The Wi-Fi name, the performance snapshot and screenshots are made in short-lived helper
+  processes, so COM, WinRT, the graphics and the image libraries never load into the service. The
+  helpers start without a console, so no `conhost.exe` is started with them.
+- **Tailscale status without a process.** The status comes straight from the Tailscale service's
+  local interface (a named pipe, a few milliseconds) and without the list of peers, so the reply
+  stays small however big your tailnet is. `tailscale.exe` is only started for Up and Down, or
+  once as a fallback when that read fails.
 - **Delay-loaded DLLs.** Libraries that are needed only for occasional work load the first time
   they are used. That includes the window and input-method libraries (`user32.dll`, `imm32.dll`,
-  `gdi32.dll`): the tray icon needs them, the service does not load them.
+  `gdi32.dll`): the tray icon needs them, the service does not load them. The network, TLS and
+  event-log libraries are delay-loaded too: the service loads them when it needs them, the tray
+  icon never does.
 - **Small binary.** `opt-level = "z"`, fat LTO, one codegen unit, stripped symbols and the C
   runtime linked in statically, so no Visual C++ Redistributable is needed.
 - **Memory given back after bursts.** The service trims its working set once after start-up and
@@ -1196,7 +1284,9 @@ How it stays this small:
   auto-clean list 500 messages; log files are capped at 1 MiB.
 - **A quiet tray icon.** Windows notifies the tray icon when the service starts or stops, so it
   does not poll. A safety refresh runs every 5 minutes, and the input-method machinery is switched
-  off.
+  off. It runs with EcoQoS except while a menu is open, gives memory back after menus, loads no
+  image codecs (its small icons are plain bitmaps) and opens the dashboard link through a separate
+  `explorer.exe`, so the browser-launch libraries never stay in it.
 
 ---
 
@@ -1212,6 +1302,10 @@ Vigil runs as **LocalSystem** and can shut down the PC, so it is built defensive
   or a command line. The only programs the service ever starts are Tailscale's own command-line
   tool and app with fixed arguments, and its own program file (the tray icon and short-lived
   helper modes).
+- **Screenshots** are taken only when a paired account asks, by a helper process stripped of all
+  Windows privileges. The picture goes only to the account that asked, is never written to disk, is
+  deleted from the chat by the auto-clean, and every request is logged. The **Screenshot** feature
+  switch turns it off.
 - **The bot token** is encrypted with DPAPI in a folder that only SYSTEM and Administrators can
   open, and it is never written to a log.
 - **The connection to Telegram** uses TLS 1.2/1.3 through Windows SChannel, with full certificate
@@ -1249,8 +1343,8 @@ without touching the PC, the test and measurement scripts, and how releases are 
 ## Troubleshooting
 
 See [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md). It covers a service that does not start,
-an invalid token, missing login or SSH alerts, Tailscale problems, proxies, a hidden tray icon,
-leftovers after an uninstall and safe testing in dry-run mode. A good first step is
+an invalid token, missing login or SSH alerts, black or failing screenshots, Tailscale problems,
+proxies, a hidden tray icon, leftovers after an uninstall and safe testing in dry-run mode. A good first step is
 `Vigil.exe status` and `Vigil.exe selftest`, run from an elevated PowerShell.
 
 ## Architecture

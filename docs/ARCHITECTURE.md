@@ -1,10 +1,10 @@
 # Vigil — Architecture
 
-This document describes how Vigil 2.0.0 is built: processes and threads,
+This document describes how Vigil 2.1.0 is built: processes and threads,
 data files, multi-user authorization and pairing, the Telegram protocol, the single-file setup,
-the event-log monitor, the HTTPS transport, the security model and the techniques that keep the
-idle footprint small. User-facing instructions are in the [README](../README.md),
-[docs/TELEGRAM_SETUP.md](TELEGRAM_SETUP.md) and [docs/TROUBLESHOOTING.md](TROUBLESHOOTING.md);
+the event-log monitor, the screenshot helper, the HTTPS transport, the security model and the
+techniques that keep the idle footprint small. User-facing instructions are in the
+[README](../README.md), [docs/TELEGRAM_SETUP.md](TELEGRAM_SETUP.md) and [docs/TROUBLESHOOTING.md](TROUBLESHOOTING.md);
 the short security policy is in [SECURITY.md](../SECURITY.md). References such as §7 point to
 sections of this document.
 
@@ -42,7 +42,8 @@ A Windows 10/11 x64 background service (`Vigil.exe`, service name `Vigil`, runs 
 * is controlled from Telegram (private chats only, authorization by numeric user id) with an
   inline-keyboard UI: status, network, battery, login history, feature toggles,
   shutdown/restart/sleep/hibernate (confirmation required), lock/logout (no confirmation),
-  Tailscale status/up/down (including the Tailscale app, §13), the list of paired accounts;
+  a screenshot of the physical display (no confirmation, §11), Tailscale status/up/down
+  (including the Tailscale app, §13), the list of paired accounts;
 * adds Telegram accounts through a one-time **pairing code** created on the PC itself (tray,
   setup menu or command line, §6) — or, for an administrator on the PC, by numeric id
   (`setup --telegram-id`, `set-owner`);
@@ -56,42 +57,61 @@ A Windows 10/11 x64 background service (`Vigil.exe`, service name `Vigil`, runs 
   monitoring or Telegram;
 * is one program file: released as `Vigil_<version>.exe`, installed as
   `C:\Program Files\Vigil\Vigil.exe`. The same file is the service, the setup and management
-  console, the command-line tool, the tray icon and the lock helper; it installs, updates and
-  uninstalls itself and lists itself in *Installed apps* (§9).
+  console, the command-line tool, the tray icon, the lock helper and the screenshot helper; it
+  installs, updates and uninstalls itself and lists itself in *Installed apps* (§9).
 
 **Top priorities: extremely low RAM, ~zero idle CPU, reliability, security.**
-No async runtime (no tokio). Native Win32 via `windows-sys` 0.61 (+ `windows` 0.62 *only* for the
-WinRT/NLM Wi-Fi SSID lookup, which runs in the `ssid-helper` child process, never in the service).
+No async runtime (no tokio). Native Win32 via `windows-sys` 0.61 (+ `windows` 0.62 and its
+`windows-core` *only* in short-lived child processes, never in the service: the WinRT/NLM Wi-Fi SSID
+lookup of `ssid-helper` and the WIC JPEG encoder of the `--screenshot` helper).
 `schannel` 0.1.30 (thin SChannel bindings on the same `windows-sys` 0.61) for the direct HTTPS
 transport (§16). `serde`/`serde_json` for JSON. Nothing else at runtime.
 
-`build.rs` delay-loads the DLLs that the service needs only on demand (or never):
-`winhttp` (HTTPS proxy fallback only, §16), `ole32`, `oleaut32`, `combase`,
-`api-ms-win-core-winrt-l1-1-0`, `wlanapi` (SSID helper only), `powrprof` (power), `version`
-(Tailscale CLI version), `userenv` (processes in a user session), `wtsapi32` (session queries),
-`shell32` (only the interactive setup's elevation prompt), `gdi32` (D3DKMT GPU statistics, only
-in the `perf-helper` child of `/performance`), and `user32` and `imm32` (only the tray icon, the
-`--lock` helper and the setup console of the same file use them, so the service never connects
-to the window manager). DLLs on the idle path
-(`kernel32`, `advapi32`, `wevtapi`, `iphlpapi`, `ntdll`, and for the direct HTTPS transport
-`ws2_32`, `secur32` and `crypt32`) stay static imports; a unit test in `build.rs` pins both
-lists (§18).
+`build.rs` delay-loads 21 DLLs (`DELAY_LOAD_DLLS`). `Vigil.exe` has several roles (service, tray
+icon, helpers, setup, command line), and a static import is mapped and initialised in every one of
+them, whether that role calls it or not:
+* **service only** — `crypt32`, `secur32`, `ws2_32` (direct HTTPS transport, DPAPI), `iphlpapi`
+  (connectivity watcher, `/network`), `wevtapi` (event-log monitor), `bcrypt`
+  (`BCryptGenRandom`). The service loads them on its idle path within seconds anyway; the tray
+  never maps them, and a helper maps only what it calls (the Wi-Fi and performance helpers use
+  `iphlpapi`). Measured in the tray: about 0.2 MB private and 8 modules less.
+* **on demand in the service** — `winhttp` (HTTPS proxy fallback only, §16), `powrprof` (power),
+  `version` (Tailscale CLI version), `userenv` (processes in a user session), `wtsapi32` (session
+  queries).
+* **helpers, tray and setup only** — the service code never calls them: `ole32`, `oleaut32`,
+  `combase`, `api-ms-win-core-winrt-l1-1-0`, `wlanapi` (SSID helper); `windowscodecs` (a guard:
+  the screenshot helper reaches WIC through COM, so it is not imported, and the entry keeps a
+  direct WIC import from ever becoming static); `shell32` (setup's elevation prompt, the tray);
+  `gdi32` (D3DKMT in the `perf-helper`, GDI capture in the `--screenshot` helper); `user32` and
+  `imm32` (tray icon, `--lock` and `--screenshot` helpers, setup console), so the service never
+  connects to the window manager.
+
+`combase` still ends up in the service: `wtsapi32` statically imports `api-ms-win-core-com` (and
+the WinRT API sets), so the first session query — at the latest the tray start at boot when an
+owner is configured — maps combase (plus winsta and shcore). Deliberately static: `kernel32`,
+`ntdll`, `advapi32`, `bcryptprimitives` (`ProcessPrng`) and the `api-ms-win-core-synch` API set
+(the standard library's locks). `psapi` is not imported at all: the memory and performance queries
+use the kernel32 exports `K32GetProcessMemoryInfo` / `K32GetPerformanceInfo`. Unit tests in
+`build.rs` pin both lists (§18).
 
 ## 2. Process and thread model (service)
 
 ```
-SCM dispatcher thread ── control handler (fast: copies control codes into a channel)
-main service thread  ── orchestrator: startup (EcoQoS on), waits for stop/preshutdown, shutdown
-                        sequence (EcoQoS off)
+main (dispatcher)    ── StartServiceCtrlDispatcherW; the control handler runs here and only
+                        queues the control (stop/preshutdown: SERVICE_STOP_PENDING at once), then
+                        starts an scm-event thread if none is running (§8)
+(start-up only)      ── ServiceMain: registers the handler, starts the runtime (EcoQoS on),
+                        reports SERVICE_RUNNING and returns, so the thread exits
 telegram-poller      ── blocking getUpdates through net::http::HttpClient (§16; 50 s long poll,
                         cut short by Shared::interrupt_long_poll on a connectivity change or
                         resume; timeout 0 while catching up on a backlog) →
                         Bot::handle_update_with(update, from_backlog) → chat sweep of every
                         user's chat (janitor, §12) after every successful cycle → memory-trim
                         check after a cycle without updates (§17)
-notify-sender        ── waits on ctx.sender_wake; delivers queue items in order to every paired
-                        user; backoff on failure; flushes coalesced queue writes before every
-                        wait (§17)
+notify-sender        ── waits on ctx.sender_wake (no timeout while the queue is empty and its acks
+                        are written; 1 h only after a failed ack write); delivers queue items in
+                        order to every paired user; backoff on failure; flushes coalesced queue
+                        writes before every wait (§17)
 monitor              ── WaitForMultipleObjects([ctx.stop, own stop, settings-changed,
                         security-signal, ssh-signal, ssh-admin-signal], next deadline or
                         INFINITE) → drain ONLY the signalled channels (EvtNext, 32 per batch,
@@ -101,34 +121,42 @@ ipc-server           ── ConnectNamedPipe loop; reads one request (≤ 4 KiB,
                         pairing, user list) on this thread
 ipc-worker (≤ 2)     ── TailscaleStatus / RestartService for authorized callers only
 (OS thread pool)     ── NotifyNetworkConnectivityHintChange callback → Shared::connectivity_changed
-(short-lived)        ── Tailscale up/down worker, sleep/hibernate worker, child-process pipe
-                        readers, offline-send helper (stop only)
+(short-lived)        ── scm-event (256 KiB; one per burst of SCM controls: resume, suspend,
+                        session changes, the stop sequence), Tailscale up/down worker,
+                        screenshot worker (256 KiB, one at a time, §11), sleep/hibernate worker,
+                        child-process pipe readers, offline-send helper (stop only)
 (no HTTP threads)    ── the direct HTTPS transport runs on the calling thread; WinHTTP's worker
                         pool exists only after the client was routed to WinHTTP (§16)
 ```
 Idle = every thread blocked in the kernel. Apart from the 50 s long poll, no periodic timer fires
 more often than once a minute: monitor watchdog (EventLog PID, sshd_config while SSH monitoring is
-on) every 5 min, audit-policy re-check every 10 min, bookmark refresh hourly — and none of them
-while both monitors are off. One-shot deadlines (subscription retry, stalled-queue retry after 60 s,
-a held console disconnect, the failed-login summary, the coalesced history write) only follow an
-event, and the monitor never waits less than 1 s. The working-set trim (§17) has no timer: it is
+on) every 5 min, audit-policy re-check every 10 min, bookmark refresh and the retry of an event log
+that does not exist (OpenSSH Server not installed) hourly — and none of them while both monitors
+are off. The sender has no idle timer at all. One-shot deadlines (subscription retry,
+stalled-queue retry after 60 s, a held console disconnect, the failed-login summary, the
+coalesced history write) only follow an event, and the monitor never waits less than 1 s. The working-set trim (§17) has no timer: it is
 decided at quiet points of the poller loop. The only exception is the start-up trim without a
 usable token, for which the poller's idle wait ends once at the trim's due time. Pairing codes
 (§6) live in memory and need no timer: an expired code is detected when it is used or queried.
 
 Child processes of the service (all created under `sys::process::SPAWN_LOCK`, never through a
-shell, fixed arguments): `tailscale.exe status --json --peers=false | up | down` (plain
-`status --json` only for a CLI without `--peers`), `Vigil.exe --lock` in a user session,
-`Vigil.exe ssid-helper` (8 s timeout), `Vigil.exe perf-helper` (12 s timeout, 64 KB output cap;
-`/performance` and `/status`), the detached `Vigil.exe restart-helper --data-dir <root>`, the tray
+shell, fixed arguments, all with `DETACHED_PROCESS`: no console, so no `conhost.exe` of about
+1.2–1.4 MB private per child; such a child must not start a console program of its own, and none
+does): `tailscale.exe up | down`, and `tailscale.exe status --json --peers=false` (plain
+`status --json` only for a CLI without `--peers`) only when the status read from tailscaled's
+LocalAPI pipe failed (§13); `Vigil.exe --lock` in a user session; `Vigil.exe --screenshot
+[--wake]` in the console session as a privilege-stripped LocalSystem, on the input desktop (15 s
+timeout, binary stdout capped at 20 MiB, exit code = result, §11); `Vigil.exe ssid-helper` (15 s
+timeout), `Vigil.exe perf-helper` (12 s timeout, 64 KB output cap; `/performance` and `/status`),
+the detached `Vigil.exe restart-helper --data-dir <root>`, the tray
 icon `Vigil.exe tray` in the owner's sessions (`service::tray_start`, §10; no wait), and the
 Tailscale app `tailscale-ipn.exe` (no arguments), started by `/tailscale up` in the active user's
 session with `session::launch_in_session` (no job, no wait, user environment; it keeps running on
 its own, §13). The interactive setup is a separate elevated console process, not the service;
 what it starts is listed in §9.
 
-Stopping: the orchestrator switches EcoQoS off (the stop has a hard time budget), sets
-`ctx.stop`, queues the "going offline" message durably and delivers it to every paired user on an
+Stopping (on the `scm-event` thread, §8): it switches EcoQoS off (the stop has a hard time
+budget), sets `ctx.stop`, queues the "going offline" message durably and delivers it to every paired user on an
 `offline-send` helper thread (3 s time limit per phase; it can reuse an idle kept-alive connection
 of the pool) while the monitors stop (`Monitors::stop` also queues a pending failed-login summary
 and writes `history.json`). The transport is deliberately **not** interrupted at stop: nothing
@@ -155,7 +183,7 @@ only, inherited by everything inside. See §19 for when an existing folder is tr
 | settings.json | config.rs | `authorized_users` (id, display name, role, added time), `owner_windows_sid` (tray owner), `bot_username`, feature switches, options (`dry_run`, `stale_command_secs`, `confirm_timeout_secs`, `lifecycle_notifications`, `auto_clean_chat`, `chat_clean_after_secs`) |
 | token.dat | secrets.rs | DPAPI-protected bot token (`PDT1` + scope byte `M`/`U` + blob); always written in machine scope |
 | queue.json | notify/queue.rs | pending outgoing notifications (≤ 1000), each with `delivered_to` (the recipients that have it); pushes written before they return, acks and delivery marks coalesced (≤ 1 write per 2 s, §17) |
-| history.json | notify/history.rs | last 50 login events (with dedupe keys); writes coalesced to ≤ 1 per 5 s |
+| history.json | notify/history.rs | last 50 login events (with dedupe keys); writes coalesced to ≤ 1 per 30 s (a record after 30 s without a write is written at once) |
 | telegram-state.json | service/poller.rs | `last_update_id`, `updated_unix`, `bot_id` (written by the poller and by the command line's direct pairing; a file without `bot_id` is adopted by the next poller start) |
 | chat-cleanup.json | telegram/janitor.rs | chat auto-clean list `{version, bot_id, entries:[{chat_id, message_id, sent_unix, active_unix}]}`, ≤ 500 entries, no message text (§12) |
 | bookmarks/security.xml, bookmarks/openssh.xml, bookmarks/openssh-admin.xml | monitor | event-log bookmarks (one subscription per channel) |
@@ -187,13 +215,13 @@ program file `Vigil.exe` (§9). There is no tray autostart entry: the service st
 |---|---|
 | `config` | `Settings`, `SettingsStore` (atomic writes, change listeners, re-read when another process replaced the file), `AuthorizedUser`, `UserRole`, `MAX_AUTHORIZED_USERS` |
 | `pairing` | `PairingSlot`: the single active one-time pairing code and its brute-force limits |
-| `features` | the ten feature switches (`Feature`, `FeatureSet`) |
+| `features` | the eleven feature switches (`Feature`, `FeatureSet`) |
 | `context` | `AppContext` shared by every service thread; `emit_event`, `emit_system`, `emit_security`, `emit_notice` |
 | `notify` | `EventDetails`, `Notification`, the persistent queue (`queue.rs`), the login history (`history.rs`), Telegram-HTML rendering (`format.rs`) |
 | `monitor` | event-log subscriptions and their supervisor (`mod.rs`, `eventlog.rs`), classification (`logon.rs`, `ssh.rs`, `xml.rs`), audit policy (`audit.rs`) |
-| `telegram` | Bot API client (`api.rs`), types, UI builders (`ui.rs`), dispatcher (`bot.rs`), chat janitor (`janitor.rs`) |
-| `net` | HTTPS facade (`http.rs`), direct SChannel client (`direct.rs`, `http1.rs`), transport decision (`proxy.rs`), WinHTTP fallback (`winhttp.rs`), connectivity hints (`connectivity.rs`) |
-| `sys` | allowlisted system operations behind `SystemActions`: power, sessions, network, battery, Tailscale, SCM queries, process spawning, privileges |
+| `telegram` | Bot API client (`api.rs`), image uploads (`upload.rs`), types, UI builders (`ui.rs`), dispatcher (`bot.rs`), chat janitor (`janitor.rs`) |
+| `net` | HTTPS facade (`http.rs`), direct SChannel client (`direct.rs`, `http1.rs`), multipart bodies built in place (`multipart.rs`), transport decision (`proxy.rs`), WinHTTP fallback (`winhttp.rs`), connectivity hints (`connectivity.rs`) |
+| `sys` | allowlisted system operations behind `SystemActions`: power, sessions, network, battery, performance, screen capture (`screenshot.rs`), Tailscale, SCM queries, process spawning, privileges |
 | `ipc` | named-pipe protocol (`IpcRequest`, `IpcResponse`) and client (`request`, `request_to_pid`) |
 | `secrets` | DPAPI token storage |
 | `paths`, `logging`, `util` | data paths and atomic writes, the logger, small helpers (signals, stop flag, backoff, time, randomness, Win32 handles) |
@@ -201,8 +229,10 @@ program file `Vigil.exe` (§9). There is no tray autostart entry: the service st
 | `tray` | the tray icon (`Vigil.exe tray`) and the `--lock` helper: Win32 part (`ui.rs`), pure decisions (`model.rs`), SCM notifications (`watch.rs`) |
 
 One binary: `src/bin/vigil.rs` calls `vigil::app_main` (`src/lib.rs`), which picks the role from
-the arguments: `--lock` → `tray::lock_main` (`LockWorkStation`, exit code = result), exactly
-`tray` → `tray::main_entry`, anything else → `service::main_entry` (SCM dispatcher, setup,
+the arguments: `--lock` → `tray::lock_main` (`LockWorkStation`, exit code = result),
+`--screenshot [--wake]` → `sys::screenshot::helper_main` (before anything maps user32, gdi32 or
+COM; no logging, no data directory; exit code = result, §11), exactly `tray` →
+`tray::main_entry`, anything else → `service::main_entry` (SCM dispatcher, setup,
 management menu or command line, §8/§9).
 
 Invariants that the rest of the code relies on:
@@ -237,10 +267,13 @@ Invariants that the rest of the code relies on:
   go through `logging::security_untrusted(source, msg)` (rate-limited per source and globally).
 * Never execute shell/PowerShell/CMD or any program path derived from Telegram input. The only
   child processes of the service: the discovered `tailscale.exe` (fixed argument lists:
-  `status --json --peers=false`, legacy `status --json`, bare `up`, bare `down`), the Tailscale
-  app `tailscale-ipn.exe` next to it (no arguments, `session::launch_in_session` only) and our own
-  program file with fixed arguments: `Vigil.exe --lock`, `Vigil.exe tray` (owner's sessions),
-  `Vigil.exe ssid-helper`, `Vigil.exe perf-helper` and `Vigil.exe restart-helper`. Every spawn
+  `status --json --peers=false` and legacy `status --json` as the LocalAPI fallback, bare `up`,
+  bare `down`), the Tailscale app `tailscale-ipn.exe` next to it (no arguments,
+  `session::launch_in_session` only) and our own program file with fixed arguments:
+  `Vigil.exe --lock`, `Vigil.exe --screenshot [--wake]` (console session), `Vigil.exe tray`
+  (owner's sessions), `Vigil.exe ssid-helper`, `Vigil.exe perf-helper` and
+  `Vigil.exe restart-helper`. Every child gets `DETACHED_PROCESS` (no console). The only request
+  ever sent to tailscaled's LocalAPI is `GET /localapi/v0/status?peers=false`. Every spawn
   holds `sys::process::SPAWN_LOCK`; handles are
   only made inheritable while that lock is held. The only foreign processes ever terminated are
   `tailscale-ipn.exe` instances whose image lies in the Tailscale install folder and
@@ -442,7 +475,8 @@ titles (§8).
 
 ### Stale commands and backlogged button presses
 State-changing commands (`/shutdown` `/restart` `/sleep` `/hibernate` `/lock` `/logout`
-`/tailscale up` `/tailscale down`) whose `message.date` is older than `settings.stale_command_secs`
+`/tailscale up` `/tailscale down`) and screenshots (`/screenshot`, `/screenshot file`;
+`Command::state_changing_label`) whose `message.date` is older than `settings.stale_command_secs`
 (300 s) are NOT executed; reply
 `Ignored /lock sent at 14:02:11 — older than 5 minutes (sent while the PC was offline?)`.
 A missing date counts as stale. Read-only commands are answered normally.
@@ -452,26 +486,31 @@ A callback query carries no timestamp. The poller therefore marks updates as *ba
 start, after the bot changed, or after more than 90 s without a successful getUpdates (monotonic
 and wall clock). Backlog batches are fetched with `timeout=0`, so they contain only updates that
 were already queued; catching up continues while a batch comes back full (100 updates). For a
-backlog update, state-changing callbacks — `act:lock`, `act:logout`, `ts:up`, `ts:down`, `ft:*`,
-`pw:*`, `cf:*` and `um:rm:*` (`CallbackAction::changes_state`) — are NOT executed: the callback is
+backlog update, state-changing and screenshot callbacks — `act:lock`, `act:logout`,
+`act:screenshot`, `act:shotwake`, `ts:up`, `ts:down`, `ft:*`, `pw:*`, `cf:*` and `um:rm:*`
+(`CallbackAction::changes_state`) — are NOT executed: the callback is
 answered, a warning is logged (nonces redacted), and the pressed message is edited (send as
 fallback) to
 `Ignored a button press that was queued while Vigil was offline. Press it again if you still want this.`
 with a keyboard offering the same button again (feature toggles for `ft:*`, `[Tailscale] [Back]`
-for `ts:*`, `[Users] [Back]` for `um:rm:*`, the main menu otherwise). A
+for `ts:*`, `[Users] [Back]` for `um:rm:*`, `[Wake Display and Retry]` `[Back]` for
+`act:shotwake`, the main menu (which has the Screenshot button) otherwise). A
 backlogged `cf:<nonce>` also takes and discards the matching pending confirmation. `nav:*`,
 `cx:*` and `um:ls` work normally. Messages ignore the flag (their date drives the stale rule).
 
 ### Commands
 `/start`, `/menu` → main menu · `/help` · `/status` (lock state, battery, sessions, then the
-live performance block) · `/performance` `/perf` (live performance, §11) · `/network` ·
+live performance block) · `/performance` `/perf` (live performance, §11) · `/screenshot` (photo)
+and `/screenshot file` or `/screenshot document` (the JPEG as a file; any other argument → usage
+text, §11) · `/network` ·
 `/battery` · `/history` · `/features` · `/shutdown` `/restart` `/sleep` `/hibernate`
 (confirmation) · `/lock` `/logout` (immediate; `/lock` is verified, see below) · `/cancel` ·
 `/clear` (delete every tracked short-lived message of this chat now, §12) · `/tailscale` (status +
 buttons) · `/tailscale status|up|down` · `/users` (paired accounts; admins can remove them) ·
 `/pair CODE` (only meaningful for a new account, §6).
-The `setMyCommands` list (`Bot::command_list`) registers `menu status performance network battery
-history features tailscale lock logout shutdown restart sleep hibernate cancel clear users pair help`
+The `setMyCommands` list (`Bot::command_list`) registers `menu status performance screenshot network
+battery history features tailscale lock logout shutdown restart sleep hibernate cancel clear users
+pair help`
 with plain descriptions (no "(immediate)" / "(asks for confirmation)" notes; the confirmation
 rule is explained in `/help`).
 Commands may have a `@botname` suffix (`/status@YourPcBot`) — it is stripped.
@@ -481,9 +520,9 @@ usage text. Plain text → `I only understand commands. Open the control panel w
 
 ### Confirmation policy (strict)
 ONLY shutdown, restart, sleep and hibernate require confirmation. Everything else (lock, logout,
-network, battery, Tailscale status/up/down, features, feature toggles, removing a user) executes
-immediately — no extra dialogs anywhere. The *Power Management* feature gates all six actions:
-shutdown, restart, sleep, hibernate, lock and logout.
+screenshots, network, battery, Tailscale status/up/down, features, feature toggles, removing a
+user) executes immediately — no extra dialogs anywhere. The *Power Management* feature gates all
+six actions: shutdown, restart, sleep, hibernate, lock and logout.
 
 Confirmation flow:
 1. `/shutdown` (or the Shutdown button) → if Power Management is disabled → rejection message.
@@ -557,7 +596,7 @@ Keyboard (callback data in parentheses):
 [Shutdown (pw:shutdown)] [Restart (pw:restart)]
 [Sleep (pw:sleep)] [Hibernate (pw:hibernate)]
 [Lock (act:lock)] [Log Out (act:logout)]
-[Tailscale (nav:ts)]
+[Tailscale (nav:ts)] [Screenshot (act:screenshot)]
 [Help (nav:help)]
 ```
 `State` is `LockState::from_sessions` over the active user sessions. Navigation edits the menu
@@ -583,7 +622,7 @@ Dry-run banner (main menu and status screen):
   Battery: 85% · Charging            (only with Battery Information on)
   Uptime: 3h 12m
   OS: Windows 11 Pro 25H2 (build 26200.7171)
-  Vigil: v2.0.0 · running for 3h 11m
+  Vigil: v2.1.0 · running for 3h 11m
 
   <b>Sessions</b>
   • alex · Console · Active · Unlocked
@@ -654,15 +693,32 @@ Dry-run banner (main menu and status screen):
   `You cannot remove your own account here. Ask another admin, or remove it on the PC
   (Vigil.exe → Telegram users, or 'Vigil.exe users remove ID').`, or the
   last-admin error. The list is edited in place afterwards.
-* **Help**: grouped list of commands (Information, Power, Session, Tailscale, Users, Chat), the
-  Power Management scope (all six actions), the Tailscale Management feature name, how a new
-  account is paired, a *Chat* section (`/clear` and, when auto-clean is on, "deleted
-  automatically when you send the next command or after <chat_clean_after_secs> without use …
-  Login, logout and security alerts are always kept"; when it is off, a note naming
-  `auto_clean_chat`), the *Confirmation Policy* (only the four power actions ask; a confirmation
-  can only be confirmed by the user who asked for it) and a *Security* note (only paired
-  accounts by numeric id, everyone else is reported to every paired user, stale commands, late
-  button presses must be pressed again).
+* **Screenshot** (`act:screenshot`, `/screenshot`, gated by Screenshot): always a new message, a
+  photo (or a document) whose caption is
+  ```
+  <b>Screenshot</b> · <code>DESKTOP-01</code>
+
+  Screen: 3840 × 1080 · 2 monitors         (" · N monitors" only for more than one)
+  Showing: Lock or sign-in screen          (only when it is not the normal desktop)
+  State: 🔒 Locked
+  Taken: 14:30:25 · 23 Dec 2026
+  ```
+  with `[New Screenshot (act:screenshot)] [Main Menu (nav:main)]`. The button is answered with
+  the toast `Taking a screenshot…` (`Waking the display…` for `act:shotwake`). One screenshot at a
+  time: while one is being taken or sent, a command gets `A screenshot is already being taken.`
+  and a button press the same text as an alert. Failure → `<b>Screenshot Failed</b>` +
+  `Reason: …` with `[Try Again (act:screenshot)] [Main Menu]`. All-black capture →
+  `<b>Screen Is Black</b>` + the explanation + an italic note that waking is visible at the PC,
+  with `[Wake Display and Retry (act:shotwake)]` / `[Main Menu]`. Details in §11.
+* **Help**: grouped list of commands (Information, Screenshot, Power, Session, Tailscale, Users,
+  Chat), the Power Management scope (all six actions), the Tailscale Management feature name, how a
+  new account is paired, a *Chat* section (`/clear` and, when auto-clean is on, "deleted
+  automatically when you send the next command or after <chat_clean_after_secs> without use … Login,
+  logout and security alerts are always kept"; when it is off, a note naming `auto_clean_chat`), the
+  *Confirmation Policy* (only the four power actions ask; a confirmation can only be confirmed by
+  the user who asked for it; screenshots run at once) and a *Security* note (only paired accounts by
+  numeric id, everyone else is reported to every paired user, stale commands, late button presses
+  must be pressed again).
 
 ### Notification formats (`notify::format`)
 `render_event`:
@@ -698,9 +754,10 @@ HH:MM and HH:MM") when the window closes or with the next failure.
 
 ## 8. Service runtime
 
-* **`main_entry`** (reached from `vigil::app_main` for every argument list except `tray` and
-  `--lock`, §4): first `SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32)` (§9). No
-  arguments → run under the SCM (`StartServiceCtrlDispatcherW`); when that fails with
+* **`main_entry`** (reached from `vigil::app_main` for every argument list except `tray`,
+  `--lock` and `--screenshot`, §4): first
+  `SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32)` (§9). No arguments → run under the SCM
+  (`StartServiceCtrlDispatcherW`); when that fails with
   `ERROR_FAILED_SERVICE_CONTROLLER_CONNECT` (1063 — the program was not started by the SCM, e.g.
   a double-click) → the interactive setup (§9). `service` → SCM only (prints the usage on 1063).
   Subcommands (see `service/cli.rs` and `Vigil.exe help`):
@@ -713,7 +770,10 @@ HH:MM and HH:MM") when the window closes or with the next failure.
   without options),
   `set-owner-sid (--user NAME | --sid S)`, `features [list | enable KEY | disable KEY]`,
   `audit (status|enable|restore)`, `selftest [--tailscale]`, `performance` (the `/performance`
-  screen as plain text, no administrator rights needed),
+  screen as plain text, no administrator rights needed), `screenshot [--wake] [--out FILE]`
+  (§11: one capture through the same helper and the same reading of its output as `/screenshot`;
+  prints the screen, desktop, session, JPEG size, helper time and peak memory and this process's
+  peak; `--out` writes the JPEG — the only code path that ever writes a screenshot to disk),
   `console [--token-file F] [--stdin-commands] [--dry-run]`, `version`, `help`; common options
   `--data-dir DIR` and `--verbose`/`-v`. Internal (not in the usage text): `restart-helper`,
   `ssid-helper`, `perf-helper` and `setup --invoking-sid SID` (the elevated relaunch). `perf-helper` is dispatched like
@@ -746,15 +806,26 @@ HH:MM and HH:MM") when the window closes or with the next failure.
   restore makes the command return an error (non-zero exit) naming where the original values are
   kept. It does not delete the program files and does not stop running tray icons
   (`uninstall-app` does both, §9).
-* **Control handler** accepts STOP | PRESHUTDOWN | POWEREVENT | SESSIONCHANGE. POWEREVENT
-  PBT_APMRESUMEAUTOMATIC → `Runtime::on_resume` (interrupt + kick poller and sender, queue
-  `🟢 Vigil Resumed` at most once a minute); PBT_APMSUSPEND is only logged. SESSIONCHANGE →
-  `Runtime::on_session_change`: a `WTS_SESSION_LOGON` starts the tray in that session when it
-  belongs to the owner (`tray_start::start_trays(Some(session), 3 s)`), then
-  `monitor::on_session_change`.
-* **Fatal failures** (start failed, main thread panicked, `RegisterServiceCtrlHandlerExW` failed)
-  are written to the Application event log (source `Vigil`, event id 1000,
-  plus `OutputDebugStringW`) and end the process with service-specific exit codes 1 / 2 / 3.
+* **`ServiceMain`** (`service/scm.rs`) registers the control handler, reports
+  START_PENDING (with checkpoints during the start-up), runs `Runtime::start`, parks the runtime
+  in a static, reports SERVICE_RUNNING and **returns**, so its thread (whose 1 MiB stack the
+  start-up left committed) exits. There is no orchestrator thread.
+* **Control handler** accepts STOP | PRESHUTDOWN | POWEREVENT | SESSIONCHANGE. It runs on the
+  dispatcher (main) thread and only copies `(control, event type, session id)` into a queue — for
+  STOP / PRESHUTDOWN it reports SERVICE_STOP_PENDING first — and returns. The first event of a
+  burst starts a short-lived `scm-event` thread (256 KiB stack) that handles the queued events in
+  arrival order and exits when the queue is empty; when it cannot be created, the event is
+  handled on the dispatcher thread. POWEREVENT PBT_APMRESUMEAUTOMATIC → `Runtime::on_resume`
+  (interrupt + kick poller and sender, queue `🟢 Vigil Resumed` at most once a minute);
+  PBT_APMSUSPEND is only logged. SESSIONCHANGE → `Runtime::on_session_change`: a
+  `WTS_SESSION_LOGON` starts the tray in that session when it belongs to the owner
+  (`tray_start::start_trays(Some(session), 3 s)`), then `monitor::on_session_change`. STOP /
+  PRESHUTDOWN → the stop sequence on the `scm-event` thread, which ends the process. A panic
+  while handling a resume or session change is logged and the service keeps running.
+* **Fatal failures** (start failed, a panic in the start-up or the stop sequence,
+  `RegisterServiceCtrlHandlerExW` failed) are written to the Application event log (source
+  `Vigil`, event id 1000, plus `OutputDebugStringW`) and end the process with service-specific
+  exit codes 1 / 2 / 3.
 * **Startup**: `DataPaths::ensure_dirs` (as LocalSystem: atomic creation with the protected
   DACL); as LocalSystem `winsec::secure_data_dir(root, true)` (re-applies the ACL only when it
   drifted; it does not run the trust check); init logging; EcoQoS on
@@ -776,7 +847,7 @@ HH:MM and HH:MM") when the window closes or with the next failure.
   `WTS_SESSION_LOGON`, in each session (≠ 0, with a signed-in user) whose user SID equals
   `owner_windows_sid`, via `session::launch_in_session` (the user's token, not elevated,
   `DETACHED_PROCESS`, no console). It runs on a short-lived `tray-start` thread (128 KiB stack;
-  3 s delay after a sign-in so Explorer is up), so the SCM control loop is never held up. No
+  3 s delay after a sign-in so Explorer is up), so the `scm-event` thread is never held up. No
   owner configured, or console mode → nothing is started. A second start in a session with a
   running tray is harmless: the tray's per-session mutex makes it exit (§10).
 * **Connectivity hint**: `net::connectivity::current()` is advisory. While it says Disconnected or
@@ -813,10 +884,11 @@ HH:MM and HH:MM") when the window closes or with the next failure.
   30 min; a new `token.dat` is picked up then). After a handled batch the poller sets the
   activity mark (`Shared::note_activity`); after a cycle that returned no updates (the quiet
   point of the loop) it asks the `TrimPolicy` whether to trim the working set (§17).
-* **Sender** (`service/sender.rs`): loop on `ctx.queue.front()`; nobody paired → keep queued (wait
-  up to 30 min or until woken); compose the text (+ `late_delivery_note`); then one *delivery
-  pass* (`deliver_pass`) over every authorized account that is not yet in the item's
-  `delivered_to`:
+* **Sender** (`service/sender.rs`): loop on `ctx.queue.front()`; empty queue → wait on
+  `ctx.sender_wake` without a timeout once the acks are written (`ACK_RETRY_WAIT` = 1 h only while a
+  failed ack write must be retried); nobody paired → keep queued (wait up to 30 min or until woken);
+  compose the text (+ `late_delivery_note`); then one *delivery pass* (`deliver_pass`) over every
+  authorized account that is not yet in the item's `delivered_to`:
   * each success is recorded at once (`NotificationQueue::mark_delivered`, written like an ack) and
     a delivered `System` notice is handed to the chat janitor of that recipient's chat
     (`track_delivered`; login/logout/failed/SSH/security alerts are not, §12); an account removed
@@ -895,13 +967,15 @@ HH:MM and HH:MM") when the window closes or with the next failure.
   from the primary authorized account (`/network`) or a callback (`cb:nav:feat`, using a fresh
   menu message id) so the full dispatcher can be tested end-to-end. Console mode ALWAYS forces
   dry-run (power/lock/logout/Tailscale up+down are simulated); there is no flag to disable that.
+  Screenshots are never simulated (they change nothing); console mode is not LocalSystem, so the
+  capture helper runs in the console's own session and cannot capture the lock screen (§11).
   The IPC server is disabled when the pipe cannot be created (e.g. while the service runs).
 * **Network info** (`sys/network.rs`): route and interface classification run in-process; only on
-  Wi-Fi is `<exe dir>\Vigil.exe ssid-helper` started through
-  `process::run_with_timeout` (hidden, kill-on-close job, 8 s). The helper resolves the Wi-Fi
-  interface itself and tries WLAN API → WinRT `GetConnectedSsid` → NLM on its main thread. The
-  parent cleans and length-limits the reply (SSID ≤ 64 chars, note ≤ 200); any failure becomes
-  `ssid = None` plus a note.
+  Wi-Fi is `<exe dir>\Vigil.exe ssid-helper` started through `process::run_with_timeout` (hidden,
+  kill-on-close job, 15 s: a cold start after boot was measured at 7.99 s, right at the former 8 s).
+  The helper resolves the Wi-Fi interface itself and tries WLAN API → WinRT `GetConnectedSsid` → NLM
+  on its main thread. The parent cleans and length-limits the reply (SSID ≤ 64 chars, note ≤ 200);
+  any failure becomes `ssid = None` plus a note.
 
 ## 9. Single-file release and setup
 
@@ -996,8 +1070,8 @@ leftovers of 1.x, so they are removed too.
 ### Management menu (`menu.rs`)
 ```
   ┌────────────────────────────────────────────────────────────────┐
-  │  VIGIL  ·  Manage                                      v2.0.0  │
-  │  Installed in C:\Program Files\Vigil  ·  version 2.0.0         │
+  │  VIGIL  ·  Manage                                      v2.1.0  │
+  │  Installed in C:\Program Files\Vigil  ·  version 2.1.0         │
   └────────────────────────────────────────────────────────────────┘
 
     Service       ● Running
@@ -1139,16 +1213,20 @@ The release file is typically started — and elevated — from a download folde
   (secur32, crypt32, iphlpapi, wevtapi, …) never come from the executable's folder.
 * `shell32.dll` is delay-loaded: only setup's `ShellExecuteExW("runas")` (and the tray's
   `ShellExecuteW`) need it, so it is never mapped into the running service. The same holds for
-  `user32.dll` and `imm32.dll` (tray, lock helper and setup console only).
+  `user32.dll` and `imm32.dll` (tray, lock and screenshot helpers and setup console only) and
+  `gdi32.dll` (performance and screenshot helpers, tray).
+* The screenshot helper creates the WIC JPEG encoder by its class id (`CLSID_WICJpegEncoder`,
+  Microsoft's in-box encoder) and never enumerates codecs, so no third-party WIC codec DLL is ever
+  loaded into it (§11).
 * `install` and setup refuse to register a service whose folder contains loadable modules, and
   setup removes them from the program folder (above).
 
 ## 10. Tray
 
-`Vigil.exe tray` (`tray::main_entry`, the same program file as the service; `--lock` and `tray`
-are recognised in `app_main` before anything else, §4). The service starts it in the owner's
-sessions, as that user, not elevated, detached without a console (§8); a tray started from a
-terminal releases it at once (`FreeConsole`). There is no autostart entry; a tray closed with
+`Vigil.exe tray` (`tray::main_entry`, the same program file as the service; `--lock`,
+`--screenshot` and `tray` are recognised in `app_main` before anything else, §4). The service
+starts it in the owner's sessions, as that user, not elevated, detached without a console (§8); a
+tray started from a terminal releases it at once (`FreeConsole`). There is no autostart entry; a tray closed with
 *Exit Tray Application* comes back at the next sign-in or service start. Single instance per
 session (named mutex `Local\VigilTray`): a second start exits at once. A
 hidden top-level tool window (not message-only, so the `TaskbarCreated` broadcast reaches it) +
@@ -1196,12 +1274,23 @@ Event-driven refresh (`tray/watch.rs`, decisions in `tray/model.rs`):
 Footprint: `ImmDisableIME(-1)` at start (linked `raw-dylib` from the delay-loaded `imm32`, so
 the service never maps it; the tray takes no text
 input, so the IME / Text Services Framework is never loaded; measured: about 0.1–0.2 MB less
-private memory and 0.8–1.4 MB less working set). The tray trims its working set after start-up,
-after each menu or dialog, and after a periodic refresh when the last trim is at least 5 min old.
+private memory and 0.8–1.4 MB less working set). The tray runs with EcoQoS
+(`set_eco_qos(true)` at start), switched off while a menu or dialog is open so they respond at
+full speed. It trims its working set after start-up, after each menu or dialog, and after a
+periodic refresh when the last trim is at least 5 min old, each time after
+`release_heap_caches` (the heap gives its cached free blocks back first). The network, TLS,
+event-log and random-number DLLs are delay-loaded (§1), so the tray never maps them (measured:
+about 0.2 MB private, 8 modules, one thread and 21 handles less), and its tray-sized icon frames
+are DIBs (§18), so it never loads `windowscodecs.dll` either (about 0.1 MB private and 2 modules
+less, peak working set 0.9–2.9 MB lower). <!-- TODO measure 2.1.0 -->
 
 Context menu (`model::build_menu`):
 ```
-Open Dashboard                 (https://t.me/<bot_username>; greyed without a username)
+Open Dashboard                 (https://t.me/<bot_username>; greyed without a username;
+                                opened by a separate "<windir>\explorer.exe" "<url>"
+                                (CreateProcessW, +52 KB in the tray) instead of ShellExecuteW,
+                                which would map ~29 DLLs and ~2.5 MB private into the tray for
+                                good; ShellExecuteW only if explorer.exe cannot be started)
 Service Status                 (MessageBox; live TailscaleStatus only when the service answers,
                                 Tailscale Management is on and Tailscale is installed)
 Pair Telegram User…            (enabled while the service answers; IPC StartPairing, User role,
@@ -1214,7 +1303,7 @@ Disable|Enable SSH Monitoring      "Enable X" while off, greyed "Enable/Disable 
 Disable|Enable Notifications       state is unknown. Notifications = Login Notifications,
 Disable|Enable Power Management    Tailscale = Tailscale Management
 Disable|Enable Tailscale
-Feature Settings ▸             (all 10 features by name with check marks)
+Feature Settings ▸             (all 11 features by name with check marks)
 ───────────
 Start Service (admin)…         (only while stopped/paused/unknown; greyed when not installed;
                                 ShellExecute "runas" <this Vigil.exe> start)
@@ -1309,6 +1398,92 @@ Code: `monitor/mod.rs` (engine, `Supervisor`), `monitor/eventlog.rs` (wevtapi wr
   - WMI.
 * **Measured cost:** about 1.1 s per call. The helper peaks at about 2 MB of private memory. The
   service is unchanged at idle.
+* **Reuse between screens** (`PERF_REUSE` = 10 s in `sys/mod.rs`): a report sampled for the
+  status screen is reused by the performance screen and vice versa when it is younger than 10 s,
+  so Status → Performance → Status costs one helper run (about 1.1 s and a 2 MB process saved per
+  switch). **Refresh**, or the same screen opened again, always samples anew.
+
+### Screenshot (`/screenshot`, `sys/screenshot.rs`)
+
+One JPEG of everything the physical display shows, taken by a short-lived helper process,
+`Vigil.exe --screenshot [--wake]`. Nothing runs between requests, and the service never maps
+user32, gdi32, COM or windowscodecs for it: they live only in the helper, whose memory goes back
+to the OS when it exits.
+
+* **Where the helper runs** (`session::capture_console_screen`):
+  - In the **console session** (`WTSGetActiveConsoleSessionId`): what the monitor shows. A Remote
+    Desktop session is not captured. No console session (a user switch in progress) →
+    `Windows is switching users, try again in a few seconds.`
+  - As **LocalSystem with every privilege removed**: the service's own token filtered by
+    `CreateRestrictedToken(DISABLE_MAX_PRIVILEGE)` (only SeChangeNotify remains), moved into the
+    console session with `SetTokenInformation(TokenSessionId)` (needs the service's
+    SeTcbPrivilege). No SIDs are disabled, so the helper can open the Winlogon desktop: the lock
+    screen, the sign-in screen with nobody signed in, and UAC prompts.
+  - On `winsta0\default`, with the service's environment (no userenv), the system directory as
+    working directory, `DETACHED_PROCESS`, created suspended and offered to a kill-on-close job
+    like every child.
+  - Not LocalSystem (console mode, tests, the CLI from a normal prompt): `SetTokenInformation`
+    fails with `ERROR_NOT_ALL_ASSIGNED`, and the helper runs directly in our own session as the
+    current user, so it cannot capture the lock screen there.
+* **Helper, in order** (`helper_main`):
+  1. No crash dialog can appear (`SetErrorMode`, `catch_unwind`, silent panic hook); stdout must
+     be a pipe or file (a console → exit 2).
+  2. `ImmDisableIME(-1)` before the first user32 call.
+  3. `OpenInputDesktop` + `SetThreadDesktop`: the desktop that receives input — `Default`, or
+     `Winlogon` for the lock and sign-in screens and UAC — reported by name.
+  4. `--wake` only: `SetThreadExecutionState(ES_DISPLAY_REQUIRED)`, a relative mouse move of +1
+     and −1 pixel, 1.5 s wait. Without it the helper never touches display power or input:
+     Windows keeps composing the desktop while the display is off, and the capture works.
+  5. PerMonitorV2 DPI awareness, then the virtual screen: every monitor as one image in physical
+     pixels; gaps between monitors come out black.
+  6. Capture in bands of at most 1 MiB (`band_rows`; 176 rows at 1920 px): one top-down 24 bpp
+     DIB section, per band `BitBlt(SRCCOPY)` (no `CAPTUREBLT`), `GdiFlush`, `WritePixels`. Each
+     read waits for a DWM frame. While the display is off DWM composes far less often (measured
+     0.2–1.2 s per read); after one read slower than 100 ms the rest is read in at most 6
+     larger bands of at most 16 MiB (`slow_band_rows`), so a 4K or multi-4K screen stays inside
+     the helper's time limit.
+  7. Encoding: `CoInitializeEx(MTA)`, the encoder created by class
+     (`CoCreateInstance(CLSID_WICJpegEncoder, CLSCTX_INPROC_SERVER)`, never codec enumeration),
+     `WICBitmapEncoderNoCache`, quality 0.85, 24bppBGR (no conversion buffer). The encoder
+     writes ~64 KiB chunks in order into a write-through `IStream` over the stdout pipe
+     (`PipeStream`), so the helper never holds the whole JPEG.
+  8. Every captured byte 0 (lid closed, monitor unplugged, protected content) → exit 3 instead of
+     a black picture.
+  9. The last stderr line is a JSON report `{w,h,x,y,monitors,desktop,band_rows,bands,ms,
+     peak_private,peak_ws,error}`.
+* **Exit codes** (`HelperExit`; exit 0 if and only if stdout holds exactly one complete JPEG,
+  stdout is ignored otherwise): 0 OK, 1 internal error, 2 usage or console stdout, 3 black, 4 no
+  desktop, 5 no display, 6 capture failed, 7 encode failed, 8 output failed, 9 too large (a side
+  above 32767 px or more than 200 MP).
+* **Service side**: a 15 s time limit (`SCREENSHOT_HELPER_TIMEOUT`; the helper is killed with its
+  job after that). Stdout is read as bytes straight into one buffer laid out for the upload
+  (`JPEG_STDOUT`: 4 KiB head room for the multipart header, the JPEG, 64 bytes for the trailer;
+  starts at 512 KiB, at most `MAX_JPEG_BYTES` = 20 MiB), stderr capped at 4 KiB.
+  `capture_result` turns exit code, report and bytes into a `ScreenCapture` or a user-facing
+  `ScreenshotError` (`Black` or `Failed(reason)`); exit 4 in console mode explains that the lock
+  screen and security prompts need the installed service. Log line:
+  `screenshot: {w}x{h}, N JPEG bytes, {desktop}, N monitor(s), session N; helper N ms, peak
+  private N KB, peak working set N KB`. Never simulated in dry-run mode (it changes nothing).
+* **Bot** (`telegram/bot.rs`; screens in §7): gated by the Screenshot feature; stale and backlog
+  protection like a state-changing command (§7). One screenshot at a time (`shot_busy`), which
+  also bounds the memory. Security log
+  `screenshot requested via Telegram by user <id>[ (waking the display first)]`. The work runs on
+  a short-lived `screenshot` thread (256 KiB stack): `sendChatAction` (`upload_photo` /
+  `upload_document`), capture, caption, then `ImageUpload` takes over the buffer and frames the
+  multipart body around the JPEG in place (§16). `sendPhoto` within Telegram's photo limits
+  (1 byte to 10 MiB, width + height ≤ 10000, aspect ratio ≤ 20), otherwise — or for
+  `/screenshot file`, or after a 413 or a photo-specific 400 — `sendDocument`
+  (`screenshot-YYYYMMDD-HHMMSS.jpg`, ≤ 50 MiB). A 429 with `retry_after` ≤ 30 s is waited out
+  and sent once more. The sent message is tracked for the chat cleanup (§12); the buffer is
+  dropped and `release_heap_caches` runs when the worker ends. While it runs, the runtime does
+  not trim the working set (`screenshot_busy` counts as activity). Nothing is taken or sent once
+  the service is stopping.
+* **Never stored**: the picture exists only in the helper's pipe writes and the service's buffer
+  until the upload ends. No log line contains image data. Only `Vigil.exe screenshot --out FILE`
+  writes a JPEG, where the user asked for it.
+* **Measured** (owner's PC, 1920×1080 at 125 %, release build): display off 1.7–4.1 s, helper
+  peak private 2.7–2.9 MB, peak working set 20.2 MB (mostly shared DLL pages), JPEG 296 KB;
+  display on (design prototype) about 66 ms, 3.1 MB, 275–325 KB. The idle service is unchanged.
 
 ### Reading model
 * One **pull-mode** subscription per channel (`Security`, `OpenSSH/Operational`, `OpenSSH/Admin`),
@@ -1385,11 +1560,11 @@ chat with the bot, and what one user does never deletes anything in another user
   (`TrackedMessage {chat_id, message_id, sent_unix, active_unix}`), oldest first, at most 500
   (`MAX_TRACKED`; beyond that the oldest are forgotten, never deleted).
 * **Tracked** (only while `auto_clean_chat` is true): every reply the bot sends to a paired user
-  (menus, screens, results, confirmations, errors, hints, the pairing reply — an edit keeps the
-  message id), every message a paired user sends in their private chat (commands, text, the
-  `/pair` message), and delivered `System` notifications in each recipient's chat
-  (`is_ephemeral_kind` is true only for `NotificationKind::System`): *Vigil Online*,
-  *Vigil Going Offline*, *Vigil Resumed*, *Feature Changed*, *Audit Policy Insufficient*,
+  (menus, screens, results, confirmations, errors, hints, the pairing reply, screenshots sent as a
+  photo or a file — an edit keeps the message id), every message a paired user sends in their
+  private chat (commands, text, the `/pair` message), and delivered `System` notifications in each
+  recipient's chat (`is_ephemeral_kind` is true only for `NotificationKind::System`): *Vigil
+  Online*, *Vigil Going Offline*, *Vigil Resumed*, *Feature Changed*, *Audit Policy Insufficient*,
   *Login Monitor Gap*.
 * **Never tracked** (kept forever): `Login`, `Logout`, `FailedLogin` (including
   *Failed Login Alerts Suppressed*), `SshLogin`, `SshFailed`, `SshLogout`, `Security` (unauthorized
@@ -1456,7 +1631,8 @@ this work before anyone signs in (setup recommends it).
      `session::launch_in_session` — user token and environment, `winsta0\default`, no job, no
      inherited handle, not waited for. Nobody signed in → step skipped (ℹ️ "relying on Tailscale
      Unattended mode");
-  3. poll the status every 2 s for at most 30 s (`READY_WAIT`) until the backend has left
+  3. poll the status for at most 30 s (`READY_WAIT`) — every 0.5 s while the LocalAPI answers,
+     every 2 s after a read through `tailscale.exe` — until the backend has left
      `NoState`/`Starting` (while the app is still connecting, a logged-out placeholder without a
      profile also counts as transient);
   4. `Running` → done. `NeedsLogin` without node key and tailnet → refuse (no unowned
@@ -1476,10 +1652,26 @@ this work before anyone signs in (setup recommends it).
   3. stop the `Tailscale` service (30 s);
   4. wait ≤ 10 s for `tailscaled.exe` to exit and terminate leftovers;
   5. success = service stopped, no `tailscaled.exe`, app not running.
-* **Status**: `tailscale status --json --peers=false` (15 s); `TailscaleStatus.app_running` comes
-  from one process snapshot (no CLI call); the Telegram screen shows `App: 🟢 Running` /
-  `App: Not running`. The tray's refreshes (§10) never start the CLI; setup only reads the
-  status.
+* **Status** (`query_backend`): read from tailscaled's **LocalAPI** named pipe
+  `\\.\pipe\ProtectedPrefix\Administrators\Tailscale\tailscaled` — the endpoint the CLI itself talks
+  to. Only an administrator or SYSTEM can create a pipe under `ProtectedPrefix\Administrators`, so
+  whoever serves it is tailscaled, never a user process posing as it. The only request ever sent is
+  `GET /localapi/v0/status?peers=false` (`Host: local-tailscaled.sock`, `Connection: close`), parsed
+  by the same JSON reader as the CLI's output; one exchange is bounded by 5 s (`LOCALAPI_TIMEOUT`),
+  a busy pipe is waited for once for 1 s, the body is capped at 256 KiB. Measured: about 4 ms for
+  the first call, against 38–79 ms, ~50 MB peak commit and a conhost per `tailscale.exe` run.
+  - Missing pipe → final, transient error
+    `tailscale status failed: tailscaled is not running (the Tailscale service may still be
+    starting)`; no CLI is started (it would dial the same pipe).
+  - Any other failure (refusal, unexpected reply, time-out, busy) → warning
+    `tailscale: the LocalAPI status read failed (…); asking tailscale.exe instead` and one
+    `tailscale status --json --peers=false` (15 s) as the fallback.
+  - The version still comes from the version resource of `tailscale.exe`; up and down still use
+    the CLI.
+
+  `TailscaleStatus.app_running` comes from one process snapshot (no CLI call); the Telegram
+  screen shows `App: 🟢 Running` / `App: Not running`. The tray's refreshes (§10) never start the
+  CLI; setup only reads the status.
 * **Measured on an installed service:** `down` closed app and service in about 2 s; `up` started
   service and app and reached `Running` in about 6 s. Worst case with every time limit reached:
   about 1–2 minutes.
@@ -1566,7 +1758,8 @@ the reasons behind several design decisions above.
 
 Files: `net/http.rs` (facade `HttpClient`, `HttpError`, `HttpResponse`, `Interruptible`, backend
 `Selector`), `net/direct.rs` (direct client: pool, sockets, TLS), `net/http1.rs` (HTTP/1.1
-request head and response parsing, pure), `net/proxy.rs` (start decision from the environment
+request head and response parsing, pure), `net/multipart.rs` (a `multipart/form-data` body framed
+in place around an image, pure), `net/proxy.rs` (start decision from the environment
 and the registry, pure parts unit-tested), `net/winhttp.rs` (WinHTTP client; re-exports the
 facade types). `TelegramApi` owns one `HttpClient`, created with the token, shared by the poller,
 the sender, bot replies and the offline send.
@@ -1628,14 +1821,24 @@ and `Telegram bot token loaded (HTTP transport: <name>)` at INFO in either case.
 * **TLS:** one SChannel credential for all connections, acquired on first use (TLS 1.2 + 1.3;
   TLS 1.2 alone if the system refuses the mask), `Builder::domain(host)` → chain and name
   validation (§19). Handshake limit 15 s.
-* **HTTP/1.1:** `POST` with `Host`, `User-Agent`, `Content-Type: application/json`,
-  `Content-Length`, `Connection: keep-alive`; bodies ≤ 16 KiB go in the same TLS write as the head.
+* **HTTP/1.1:** `POST` with `Host`, `User-Agent`, `Content-Type`, `Content-Length`,
+  `Connection: keep-alive`. The content type is a parameter of `HttpClient::post(host, path,
+  content_type, body, timeout, when)` — `application/json` for every Bot API call,
+  `multipart/form-data; boundary=…` for uploads — and must be 1–256 bytes of visible ASCII and
+  spaces (anything else fails locally, on every backend). Bodies ≤ 16 KiB (`LARGE_BODY`) go in the
+  same TLS write as the head. A larger body is written straight from the caller's slice (never
+  copied; SChannel encrypts it in 16 KB records into its own reused buffer) in 64 KiB slices
+  (`UPLOAD_SLICE`); each slice must make progress within 15 s, so a dead link fails as fast as for
+  a small request.
   Responses: `Content-Length`, `chunked` (extensions and trailers accepted) or read-to-close
   (capped); 1xx skipped; reusable only for HTTP/1.1 without `Connection: close` and a
   self-delimited body read to the end.
 * **Time limits:** connect 15 s per address / 30 s total, handshake 15 s, send 15 s, all capped at
   the caller's `timeout`, which bounds the receive phase (long poll: 50 + 15 = 65 s; most other
-  calls 20 s, callback answers 10 s; the offline send at stop 3 s).
+  calls 20 s, callback answers 10 s; the offline send at stop 3 s). A body larger than 16 KiB gets
+  a send budget that grows with its size instead (`send_budget`: 15 s plus the body at 16 KiB/s,
+  at most 600 s; 400 KB → about 40 s, 2 MB → about 143 s), not capped by the caller's receive
+  timeout and shortened only by what a caller cut from the default 15 s.
 * **Pool:** at most `MAX_IDLE` = 3 idle connections, most recently used first, one per concurrent
   request (the long poll and the sender/bot replies run on different threads). An idle connection
   is dropped when it is older than `IDLE_LIMIT` = 30 s, older than the last interrupt, was marked
@@ -1662,8 +1865,10 @@ and `Telegram bot token loaded (HTTP transport: <name>)` at INFO in either case.
 Synchronous WinHTTP; one session at a time (for the mode in use), shared by all threads; every
 handle in an RAII guard and never closed from another thread. TLS 1.2/1.3, session-local
 connection pooling, HTTP/2 when offered, cookies and redirects disabled; resolve/connect/send
-limits 10/15/15 s capped at the caller's timeout. `interrupt()` has no effect on this backend: a
-long poll on a dead connection ends at its 65 s receive limit.
+limits 10/15/15 s capped at the caller's timeout. A body larger than 16 KiB gets the whole
+size-scaled `send_budget` as its send timeout (WinHTTP has no per-chunk progress limit).
+`interrupt()` has no effect on this backend: a long poll on a dead connection ends at its 65 s
+receive limit.
 
 ### Diagnostics
 `HttpClient::transport_name()` → `direct (SChannel)`, `WinHTTP (default proxy)` or
@@ -1684,12 +1889,19 @@ httpbin.org response, and TLS 1.3-only and TLS 1.2-only handshakes with the Bot 
 ## 17. Resource footprint
 
 ### Measured idle footprint
-Measured on a Windows 11 x64 PC, both services idle, both monitors on:
+Measured on a Windows 11 x64 PC, both services idle, both monitors on (figures from 2.0.0; the
+2.1.0 changes below lower the tray and the on-demand helpers, the service's idle path is
+unchanged): <!-- TODO measure 2.1.0 -->
 
 | Process | Private bytes | Working set | Wake-ups | CPU | Handles |
 |---|---|---|---|---|---|
 | `Vigil.exe (service)` | ≈ 2.4 MB | ≈ 3.3 MB (avg) | ≈ 5 per minute | ≈ 18.5 M cycles per 10 min (effectively 0 %) | ≈ 245 |
 | `Vigil.exe tray` | | | ≈ 5.7 per minute | | |
+
+On demand (2.1.0, owner's PC): the `--screenshot` helper peaks at 2.7–2.9 MB private at
+1920×1080 and exits after the capture (§11); the service holds only the JPEG (about 0.3 MB) until
+it is uploaded. The `perf-helper` peaks at about 2 MB. Vigil's own long-lived service threads
+are five: main (dispatcher), `telegram-poller`, `notify-sender`, `ipc-server`, `monitor`.
 
 `scripts/measure.ps1` samples CPU time, private bytes, working set, threads and handles of the installed service and of
 every tray icon (`Vigil.exe` in a user session) (read-only; it changes nothing).
@@ -1711,8 +1923,13 @@ remaining techniques remove smaller, steady costs.
 | Memory | `TrimPolicy` (pure, unit-tested) + `Shared::maybe_trim`: `HeapSetInformation(NULL, HeapOptimizeResources)` (release heap caches, Windows 8.1+), then `SetProcessWorkingSetSizeEx(-1, -1)` | `service/runtime.rs`, `util::win` |
 | Queue | Coalesced acks and delivery marks; synchronous, durable pushes; buffer shrink after bursts | `notify/queue.rs`, `service/sender.rs` |
 | Logging | Level check before formatting | §14; `logging.rs` |
-| Tray | `ImmDisableIME`; SCM notifications instead of a polling timer; 5 min safety refresh; `ipc::request_to_pid`; pairing check only while its own code is active | §10; `tray/` |
-| Build | `opt-level = "z"`, fat LTO, `codegen-units = 1`; delay-loaded DLLs (the window-manager DLLs too, so the service never maps them); static CRT | §18; `Cargo.toml`, `build.rs` |
+| Threads | `ServiceMain` returns after SERVICE_RUNNING; SCM controls are handled on a short-lived `scm-event` thread; the sender waits without a timeout while the queue is empty | §2, §8; `service/scm.rs`, `service/sender.rs` |
+| Helpers | Everything that maps COM, WinRT, GDI, WIC or the WLAN stack runs in a short-lived child (`ssid-helper`, `perf-helper`, `--screenshot`), all with `DETACHED_PROCESS` (no conhost, about 1.2–1.4 MB private and 7.8 MB working set saved per run); Tailscale status from the LocalAPI pipe instead of a `tailscale.exe` process | §2, §11, §13; `sys/process.rs`, `sys/session.rs` |
+| On demand | A performance report is reused between the status and performance screens for 10 s; the SSID helper limit is 15 s so a cold start does not fail and get repeated | §11, §8; `sys/mod.rs`, `sys/network.rs` |
+| Monitor | A missing event-log channel (OpenSSH Server not installed) is retried at the hourly tick and on settings change, not on the 5 s – 10 min backoff; held alerts do not wake the monitor every second while the Security log is behind; the event render buffer is kept at ≤ 8K units; `SeSecurityPrivilege` is enabled once and remembered; each event reads only the feature flags it needs | §11; `monitor/` |
+| Files | Login history written at most every 30 s (5 s before) during bursts; the queue's recent-keys buffer never grows past 256; the data-folder ACL is read with `GetKernelObjectSecurity` (no `ntmarta.dll`) | §3; `notify/`, `service/winsec.rs` |
+| Tray | `ImmDisableIME`; SCM notifications instead of a polling timer; 5 min safety refresh; `ipc::request_to_pid`; pairing check only while its own code is active; EcoQoS except in menus and dialogs; `release_heap_caches` before each trim; DIB icon frames (no WIC); Open Dashboard via a separate `explorer.exe` | §10; `tray/` |
+| Build | `opt-level = "z"`, fat LTO, `codegen-units = 1`; 21 delay-loaded DLLs (the window-manager DLLs and the service-only network, TLS and event-log DLLs too, so neither the service nor the tray maps what only the other needs); no `psapi`; static CRT | §1, §18; `Cargo.toml`, `build.rs` |
 
 ### Working-set trim rules (`TrimPolicy`)
 * Consulted only at quiet points of the poller loop — after a `getUpdates` cycle that returned no
@@ -1728,8 +1945,9 @@ remaining techniques remove smaller, steady costs.
   starting (measured on an installed service: about 13.7 MB → 3–5 MB).
 * **Burst trim** (`TrimKind::AfterBurst`): only when there was activity since the last trim, the
   last activity is at least 30 s old and the last trim at least `MIN_TRIM_INTERVAL` = 10 min ago.
-  Activity = handled updates (poller), deliveries (sender), and a Tailscale status refreshed
-  within the last 2 minutes (Tailscale workers, IPC). An idle service is never trimmed again.
+  Activity = handled updates (poller), deliveries (sender), a Tailscale status refreshed
+  within the last 2 minutes (Tailscale workers, IPC), and a screenshot being taken or sent
+  (never trimmed in the middle of an upload). An idle service is never trimmed again.
 * Why never periodic: a trim frees nothing, it moves pages to the standby/modified lists; pages
   that are touched again come back by (usually soft) fault. Trimming on a period would only buy
   fault churn. The heap-cache release before the trim is the part that can lower committed
@@ -1772,14 +1990,21 @@ remaining techniques remove smaller, steady costs.
   (16, 20, 24, 32, 40, 48, 64, 128, 256 px) and `assets/vigil-off.ico` ("service stopped": grey
   shield, closed eye; 16–48 px), plus the previews `assets/vigil-256.png` and
   `assets/vigil-off-48.png`. The 16–32 px frames use hand-hinted geometry so they stay crisp in
-  the notification area. Every frame is a 32-bit PNG; only the DEFLATE step uses `miniz_oxide`
-  (a dev-dependency, never linked into the release binary). `cargo test --example icongen`
-  checks the icons against the `.res` writer of `build.rs`.
+  the notification area. Frames of 48 px and smaller are uncompressed 32-bit DIBs
+  (`BITMAPINFOHEADER`, bottom-up BGRA with straight alpha, plus the 1-bit AND mask set exactly
+  where alpha is 0); the 64, 128 and 256 px frames are 32-bit PNGs. user32 decodes a PNG frame
+  through WIC, which maps `windowscodecs.dll` and `iconcodecservice.dll` for good, so the tray —
+  which loads 16–48 px frames up to 300 % scaling — would carry them for its whole life; a DIB is
+  decoded by user32 itself. The large frames are drawn by Explorer and stay PNG to keep the
+  executable small (`vigil.ico` 71 KB, `vigil-off.ico` 26 KB; the executable grew by 34 KB). Only
+  the DEFLATE step uses `miniz_oxide` (a dev-dependency, never linked into the release binary).
+  `cargo test --example icongen` checks the icons against the `.res` writer of `build.rs`, which
+  accepts both frame formats.
 * **Resources**: `build.rs` writes `.res` files directly (RT_ICON/RT_GROUP_ICON, RT_VERSION,
   RT_MANIFEST — no rc.exe; original file name `Vigil.exe`) and links them with
   `cargo:rustc-link-arg-bin=vigil=<path.res>`. A
   missing icon only produces a warning (so `icongen` can bootstrap); a corrupt one is an error.
-* **Linker options for `vigil`**: `/DELAYLOAD:<dll>` for the 14 DLLs in
+* **Linker options for `vigil`**: `/DELAYLOAD:<dll>` for the 21 DLLs in
   `DELAY_LOAD_DLLS` (§1), `/IGNORE:4199` (a delay-loaded DLL without imports in a test harness is
   informational only), `/DEPENDENTLOADFLAG:0x800` (§9) and `delayimp.lib`.
 * **Release profile** (`Cargo.toml`): `opt-level = "z"` (measured smaller than `"s"`: about
@@ -1919,8 +2144,8 @@ of a paired user, and Telegram itself.
 * Telegram-side denials use the same limiter: unauthorized messages and button presses are logged
   with source `tg:<user id>`, non-private chats and sender-less messages with `tg-chat:<chat id>`.
   Lines caused by paired users, an administrator or the service itself (feature changes,
-  lock/logout/power/Tailscale requests, pairing, removals, settings reloads) use the unlimited
-  `logging::security`. The operational log has its own flood guard (§14).
+  lock/logout/power/Tailscale and screenshot requests, pairing, removals, settings reloads) use
+  the unlimited `logging::security`. The operational log has its own flood guard (§14).
 
 ### Telegram authorization and replay
 * At most 20 accounts, identified by numeric id; private chat with `chat.id == from.id`;
@@ -1929,11 +2154,13 @@ of a paired user, and Telegram itself.
   administrator on the PC can also authorize an id directly (`setup --telegram-id`, `set-owner`).
   Pairing attempts are the only input processed before authorization, and every failure looks
   exactly like any other denial.
-* Messages carry a date: state-changing commands older than 300 s are refused (stale rule).
+* Messages carry a date: state-changing commands and screenshots older than 300 s are refused
+  (stale rule), so a `/screenshot` sent hours ago never shows a screen the requester did not ask
+  to see now.
 * Button presses carry no date: presses delivered from Telegram's backlog (first batch after start
   or bot change, or after a > 90 s gap) never execute state-changing actions, including removing
-  an account, and a backlogged confirmation is discarded (§7). This closes the "pressed Shutdown
-  yesterday, PC comes online today" case.
+  an account, nor take a screenshot, and a backlogged confirmation is discarded (§7). This closes
+  the "pressed Shutdown yesterday, PC comes online today" case.
 * Confirmations: one pending entry per user, random one-time nonce (16 bytes from
   `BCryptGenRandom`), taken atomically from the user's own entry only, 60 s lifetime, Power
   Management re-checked at confirm time, and refused when the account was removed or paired again
@@ -1996,6 +2223,42 @@ of a paired user, and Telegram itself.
   then terminates only that process.
 * The SSID lookup runs in `ssid-helper` so that COM/WinRT/WLAN code never runs inside the
   LocalSystem service; a crash there only costs the SSID line.
+* Every child gets `DETACHED_PROCESS`: no console is created, and a helper that is killed on
+  timeout leaves no `conhost.exe` behind.
+
+### Screenshot helper
+* **Least privilege.** The helper must run as LocalSystem in the console session to open the
+  Winlogon desktop (lock screen, sign-in screen, UAC prompts). It gets the service's own token
+  filtered with `CreateRestrictedToken(DISABLE_MAX_PRIVILEGE)`: every privilege except
+  SeChangeNotify is removed (no SeTcb, SeDebug, SeImpersonate, SeAssignPrimaryToken, SeBackup,
+  SeRestore, SeLoadDriver …). It keeps the SYSTEM identity (the Winlogon desktop's DACL needs it),
+  so what remains is SYSTEM's access granted by object DACLs; the defence there is that the helper
+  has no input, fixed arguments and loads no third-party code (below). Its stdout and stderr are
+  pipes read by the service.
+* **Fixed arguments.** The command line is exactly `"<own Vigil.exe>" --screenshot` or
+  `… --screenshot --wake`; the helper refuses anything else (exit 2). Nothing from Telegram reaches
+  it, only the choice between those two forms.
+* **No third-party code.** The JPEG encoder is created by class (`CLSID_WICJpegEncoder`,
+  `CLSCTX_INPROC_SERVER`), never through WIC codec enumeration, so a third-party codec registered
+  on the PC is never loaded into a LocalSystem process. user32, gdi32 and imm32 are delay-loaded
+  from System32 only (§9); the IME is disabled before the first user32 call.
+* **Bounded.** 15 s time limit and a kill-on-close job; stdout capped at 20 MiB and used only on
+  exit 0, and only when it is one complete JPEG, whose size is read from the JPEG itself; stderr
+  capped at 4 KiB, of which only the last JSON line is parsed as the report. The desktop name
+  maps to one of four fixed labels, and an error detail is reduced to one line and truncated
+  before it reaches a message.
+* **Memory only.** The picture is never written to disk or to a log: the helper streams it into
+  the pipe, the service holds it in one buffer until the upload ends and then drops it. Log lines
+  carry only its size and dimensions. `Vigil.exe screenshot --out FILE` (run by a user on the PC)
+  is the only code path that writes a JPEG.
+* **Who can ask.** Only paired accounts (§6), only in their private chat; the photo is sent once,
+  to the account that asked, and the chat cleanup deletes it like every reply (§12). The feature
+  switch Screenshot turns the command and its buttons off. Stale commands and backlogged presses
+  are not carried out (above). Every request is in `security.log` with the user id, including
+  whether the display was woken.
+* **No surprise wake-ups.** The display is woken only by **Wake Display and Retry**, which the
+  black-screen reply offers and which is visible at the PC. A plain request never changes display
+  power or input.
 * The Tailscale app is started only from the installed path (`tailscale-ipn.exe` next to the
   discovered `tailscale.exe`, an absolute path that must exist), with no arguments, with the
   session user's token and environment (never SYSTEM's), on `winsta0\default`, inheriting no

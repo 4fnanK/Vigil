@@ -31,6 +31,9 @@ the service, setup, command-line tool and tray icon (`vigil tray`) are the same 
 - Only shutdown, restart, sleep and hibernate may ask for confirmation in the bot. Every other
   action executes immediately — please keep it that way.
 - Telegram input must never reach a shell or a process command line.
+- Never write a screenshot to disk or to a log, and never send it to anyone but the account that
+  asked for it. Work that needs COM, WinRT, WIC or screen capture runs in a short-lived helper
+  process (like `perf-helper` or `--screenshot`), never in the service.
 
 ## Pull requests
 
