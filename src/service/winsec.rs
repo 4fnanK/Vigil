@@ -1246,13 +1246,38 @@ mod tests {
         sddl_string(psd, info).unwrap()
     }
 
+    /// `sddl` without the `ID` (inherited) marker in the flags of its entries.
+    fn without_id_marker(sddl: &str) -> String {
+        let mut out = String::with_capacity(sddl.len());
+        for (i, part) in sddl.split('(').enumerate() {
+            if i > 0 {
+                out.push('(');
+            }
+            // An entry is "type;flags;rights;object;inherited object;trustee)".
+            match part.split_once(';').and_then(|(kind, rest)| Some((kind, rest.split_once(';')?))) {
+                Some((kind, (flags, tail))) if i > 0 => {
+                    let kept: String = flags
+                        .as_bytes()
+                        .chunks(2)
+                        .filter(|f| *f != b"ID")
+                        .map(|f| std::str::from_utf8(f).unwrap())
+                        .collect();
+                    out.push_str(&format!("{kind};{kept};{tail}"));
+                }
+                _ => out.push_str(part),
+            }
+        }
+        out
+    }
+
     /// `path_sddl` reads the descriptor without MARTA and gives the same SDDL: byte-identical for
     /// a protected folder (the data-directory check), ordinary inherited folders and files, a
     /// system folder and a junction (neither reader follows it). The one difference is cosmetic:
-    /// for a file created in a folder whose DACL is protected but not auto-inherited (what
-    /// `create_dir_with_sddl` produces), MARTA marks the copied parent entries `ID` by comparing
-    /// them with the parent; the stored descriptor has the same entries without that marker. No
-    /// trust decision looks at `ID`.
+    /// for an entry created in a folder whose DACL is not auto-inherited (no `AI`), NTFS stores
+    /// the copied parent entries without the `ID` marker and MARTA adds it by comparing them with
+    /// the parent. That happens for a file in a folder made by `create_dir_with_sddl` (protected
+    /// but not auto-inherited), and for everything under a temp folder without `AI`, as on the
+    /// GitHub Actions runner. No trust decision looks at `ID`.
     #[test]
     fn path_sddl_matches_the_named_security_api() {
         let me = current_process_facts().unwrap().sid;
@@ -1276,21 +1301,35 @@ mod tests {
             assert!(ok.success(), "mklink /J");
         }
         let windir = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into()));
-        for p in [dir.clone(), base.clone(), base.join("sub"), base.join("sub").join("plain.txt"), link.clone(), windir]
-        {
-            let ours = path_sddl(&p).unwrap();
-            assert_eq!(ours, named_sddl(&p), "{}", p.display());
+        let child = dir.join("child.txt");
+        let plain = base.join("sub").join("plain.txt");
+        for p in [dir.clone(), child, base.clone(), base.join("sub"), plain, link.clone(), windir] {
+            let (ours, named) = (path_sddl(&p).unwrap(), named_sddl(&p));
+            if ours != named {
+                let auto_inherited = parse_sddl(&ours).dacl_flags.as_deref().is_some_and(|f| f.contains("AI"));
+                assert!(!auto_inherited, "{}: {ours} vs {named}", p.display());
+                assert_eq!(ours, without_id_marker(&named), "{}", p.display());
+            }
             assert!(ours.starts_with("O:") && ours.contains("D:"), "{ours}");
         }
         assert!(parse_sddl(&path_sddl(&dir).unwrap()).dacl_protected());
         assert!(!path_sddl(&link).unwrap().contains("D:P"), "the junction itself, not its protected target");
-        let child = dir.join("child.txt");
-        assert_eq!(path_sddl(&child).unwrap(), named_sddl(&child).replace("(A;ID;", "(A;;"));
         // a path that does not exist is an error, not an empty descriptor
         let missing = path_sddl(&base.join("missing")).unwrap_err();
         assert!(missing.contains("CreateFileW"), "{missing}");
         std::fs::remove_dir(&link).ok();
         std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn id_marker_is_removed_from_entry_flags_only() {
+        assert_eq!(
+            without_id_marker("O:BAD:(A;OICIID;FA;;;SY)(A;ID;0x1200a9;;;BU)(A;OICI;FA;;;S-1-5-21-1-2-3-1001)"),
+            "O:BAD:(A;OICI;FA;;;SY)(A;;0x1200a9;;;BU)(A;OICI;FA;;;S-1-5-21-1-2-3-1001)"
+        );
+        // Other flags, and entries without the marker, stay as they are.
+        assert_eq!(without_id_marker("O:SYD:PAI(A;CIIO;FA;;;CO)"), "O:SYD:PAI(A;CIIO;FA;;;CO)");
+        assert_eq!(without_id_marker("O:BAD:"), "O:BAD:");
     }
 
     #[test]
